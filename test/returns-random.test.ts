@@ -3,7 +3,10 @@
 // line comes back more often than it was sold; and, per customer and for those without an account,
 //   money in - money out = goods kept - owed - forgiven + what came back of forgiven goods -/+ what moved to another account,
 // with money out never above money in. Loyalty is on, with points used and offers taken: each customer's points = what
-// their bills earned less what they used, with what their returns gave and took back, and a wholly returned bill's all back.
+// their bills earned less what they used, with what their returns gave and took back, and a wholly returned bill's all back;
+// and = an account worked out here line by line from what is still out, a swapped line by its carried points alone. After
+// every round the offer due is worked out from which goods sold with one are still out, followed through the exchanges by
+// this file. The earn rate changes on the way, and at the end everything comes back and every account is at nothing.
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp, type App } from '../src/app.ts';
@@ -74,10 +77,16 @@ describe('random selling, returning, exchanging and everything around it, eight 
     const md = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', month: '2-digit', day: '2-digit' }).format(new Date());
     await q('update customer set birthday = $3, birthday_set_on = current_date - 30 where id in ($1, $2)', [customers[0], customers[1], md]);
     await q('update customer set anniversary = $2, anniversary_set_on = current_date - 30 where id = $1', [customers[0], md]);
-    const loyaltyOf = async (phone: string) =>
-      (ok(await k.owner.post('/customers/lookup', { phone })).customer as Body).loyalty as { points: number; offer: 'birthday' | 'anniversary' | null };
+    const loyaltyOf = async (phone: string) => {
+      const l = (ok(await k.owner.post('/customers/lookup', { phone })).customer as Body).loyalty as { points: number; offer: 'birthday' | 'anniversary' | null };
+      if (l.points < 0) count('below zero');
+      return l;
+    };
+    // Which bill's offer each line's goods were sold with, by bill and line, as the requests of this file made them.
+    const origins = new Map<string, (string | null)[]>();
     // Some of what they have, from the fewest that can be used; now and then more than they have.
-    const spend = (have: number, die: number) => (die < 0.5 && have >= 5 ? 5 + Math.floor((die * 2) * (have - 5)) : die < 0.53 ? have + 5 : undefined);
+    const spend = (have: number, die: number) =>
+      die < 0.5 ? (have >= 5 ? 5 + Math.floor(die * 2 * (have - 5)) : undefined) : die < 0.53 ? have + 5 : undefined;
 
     const rng = mulberry32(SEED);
     const int = (lo: number, hi: number) => lo + Math.floor(rng() * (hi - lo + 1));
@@ -124,14 +133,21 @@ describe('random selling, returning, exchanging and everything around it, eight 
         pay = { cash: money(total - 200n) };
         letGo = { note: '' };
       }
+      // Points can cover a whole bill: then nothing is paid in any way.
+      pay = Object.fromEntries(Object.entries(pay).filter(([, amount]) => amount !== '0.00'));
       const body = k.billBody(lines, {
         pay, customer: way === 'walkin' ? null : k.person(phones[who]!, 'x'), ...(letGo ? { letGo } : {}),
         seenTotal: money(total),
         seen: { pricesIncludeGst: true, roundBills: true, offer: has?.offer ?? null },
         ...(points === undefined ? {} : { points }),
       });
-      const made = allow(await k.owner.post('/bills', body, k.at(branch)), 'bill', ['NOT_ENOUGH_CREDIT', 'PRICE_CHANGED', 'CREDIT_LIMIT', 'NOT_ENOUGH_POINTS', 'VALIDATION']);
-      if (made) bills.push({ id: made.id, branch, exchange: false });
+      // A refusal for too few points only where points were asked: below zero stops nothing else.
+      const codes = ['NOT_ENOUGH_CREDIT', 'PRICE_CHANGED', 'CREDIT_LIMIT', 'VALIDATION', ...(points === undefined ? [] : ['NOT_ENOUGH_POINTS'])];
+      const made = allow(await k.owner.post('/bills', body, k.at(branch)), 'bill', codes);
+      if (made) {
+        bills.push({ id: made.id, branch, exchange: false });
+        origins.set(made.id, made.lines.map(() => (made.loyalty?.offer ? (made.id as string) : null)));
+      }
       if (made?.loyalty?.used > 0) count('used points');
       if (made?.loyalty?.offer) count('offer');
       return made;
@@ -191,12 +207,14 @@ describe('random selling, returning, exchanging and everything around it, eight 
       const customer = o.walkIn || state.account === 'live' ? null : { phone: phones[who]!, name: 'x', gstin: '', placeOfSupply: '', address: '' };
       const c = dice[0]! < 0.3 ? till : k.owner;
       let body: Body;
+      let asked: number | undefined;
       try {
         // The offer and points the screen would show: of the old bill's live customer, who is the new bill's.
         const l = state.loyalty;
-        const whole = back.length === (state.lines as Body[]).filter((x) => parseQty(x.left) > 0n).length && back.every(([no, qty]) => state.lines[no - 1].left === qty);
-        const offer = l && ((whole && !out.some((x) => x.swapOf !== undefined) ? l.offerIfAllBack : l.offer) ?? undefined);
+        const freed = l?.offerLines.every((no: number) => back.some(([n, qty]) => n === no && state.lines[n - 1].left === qty) && !out.some((x) => x.swapOf === no));
+        const offer = l && ((freed ? l.offerIfAllBack : l.offer) ?? undefined);
         const points = l ? spend(l.points, dice[1]!) : undefined;
+        asked = points;
         body = await exchangeForm(k, billId, back, out, { udhaar: o.udhaar, customer, give: null, ...(offer ? { offer } : {}), ...(points ? { points } : {}) }, c, branch);
       } catch (error) {
         // Cancelled, or returned from, since the form was read.
@@ -207,10 +225,14 @@ describe('random selling, returning, exchanging and everything around it, eight 
       const way = customer === null && state.account !== 'live' ? 'money' : give;
       body.rest = { give: parseMoney(body.seen.give) > 0n ? way : null, method: pick([...METHODS]) };
       const made = allow(await c.post(`/bills/${billId}/exchange`, body, k.at(branch)), 'exchange', [
-        'RETURN_CHANGED', 'ALREADY_CANCELLED', 'PRICE_CHANGED', 'RETURN_NOT_ALLOWED', 'CREDIT_LIMIT', 'NOT_ENOUGH_POINTS', 'VALIDATION',
+        'RETURN_CHANGED', 'ALREADY_CANCELLED', 'PRICE_CHANGED', 'RETURN_NOT_ALLOWED', 'CREDIT_LIMIT', 'VALIDATION', ...(asked ? ['NOT_ENOUGH_POINTS'] : []),
       ]);
       if (!made) return;
       bills.push({ id: made.bill.id, branch, exchange: true });
+      origins.set(
+        made.bill.id,
+        made.bill.lines.map((l: Body, i: number) => (l.swap ? origins.get(billId)![body.bill.lines[i].swapOf - 1]! : made.bill.loyalty?.offer ? made.bill.id : null)),
+      );
       if (made.bill.loyalty?.used > 0) count('used points in exchange');
       if (made.bill.loyalty?.offer) count('offer in exchange');
       if (made.bill.lines.some((l: Body) => l.swap)) count('swap');
@@ -311,6 +333,14 @@ describe('random selling, returning, exchanging and everything around it, eight 
         const price = pick(['10.50', '25', '37', '150']);
         return () => q('update variant set price = $2 where id = $1', [item.variant, price]);
       }
+      if (r < 0.975) {
+        const per = pick(['10', '20', '100']);
+        const pts = pick([1, 2, 5]);
+        return async () => {
+          await q('update shop_settings set earn_per = $1, earn_points = $2', [per, pts]);
+          count('rate change');
+        };
+      }
       const item = pick(items);
       const qty = String(int(1, 5));
       return async () => {
@@ -319,6 +349,72 @@ describe('random selling, returning, exchanging and everything around it, eight 
       };
     };
 
+    // Every line of every bill, with how much of it is still out.
+    const linesNow = () => q(`
+      select l.bill_id, l.line_no, l.qty::text as qty, l.swap, l.amount::text as amount, l.line_discount::text as line_discount, l.total::text as total,
+        l.points_used, l.points_earned, coalesce((select sum(r.qty) from bill_return_line r where r.bill_id = l.bill_id and r.line_no = l.line_no), 0)::text as back
+      from bill_line l order by l.bill_id, l.line_no`);
+    // The offer each customer is due: not one of which goods sold with it are still out.
+    const offersAsDue = async () => {
+      const lines = await linesNow();
+      const all = new Map((await q('select id, customer_id, offer_kind, cancelled_at from bill')).map((b) => [b.id as string, b]));
+      for (const [who, kinds] of [[0, ['birthday', 'anniversary']], [1, ['birthday']]] as const) {
+        const held = new Set(
+          lines.flatMap((l) => {
+            const from = origins.get(l.bill_id)?.[l.line_no - 1];
+            const sold = from ? all.get(from)! : null;
+            const out = all.get(l.bill_id)!.cancelled_at === null && parseQty(l.qty) > parseQty(l.back);
+            return out && sold && sold.customer_id === customers[who] ? [sold.offer_kind as string] : [];
+          }),
+        );
+        const due = kinds.find((kind) => !held.has(kind)) ?? null;
+        expect((await loyaltyOf(phones[who]!)).offer, `seed ${SEED}: offer of ${who}`).toBe(due);
+      }
+    };
+
+    // The account again, line by line, without the shared arithmetic: what is still out of each live bill.
+    const round = (value: bigint, part: bigint, of: bigint) => (of === 0n ? 0n : (2n * value * part + of) / (2n * of));
+    const account = async () => {
+      const lines = await linesNow();
+      const rows = await q(`select id, customer_id, rounded, total::text as total, short::text as short, own_paid::text as own_paid,
+        points_used, points_earned, earn_points, earn_per::text as earn_per from bill where cancelled_at is null and customer_id is not null`);
+      const points = new Map<string, bigint>();
+      for (const b of rows) {
+        const mine = lines.filter((l) => l.bill_id === b.id);
+        const own = mine.filter((l) => !l.swap);
+        expect([b.own_paid === null, own.length === mine.length], `seed ${SEED}: own paid of ${b.id}`).toEqual([own.length === mine.length, own.length === mine.length]);
+        let n = 0n;
+        let used = BigInt(b.points_used);
+        let earned = BigInt(b.points_earned);
+        for (const l of mine.filter((x) => x.swap)) {
+          const [qty, back] = [parseQty(l.qty), parseQty(l.back)];
+          used -= BigInt(l.points_used);
+          earned -= BigInt(l.points_earned);
+          n += BigInt(l.points_earned) - round(BigInt(l.points_earned), back, qty);
+          n -= BigInt(l.points_used) - round(BigInt(l.points_used), back, qty);
+        }
+        if (own.some((l) => parseQty(l.back) < parseQty(l.qty))) {
+          let [worth, all, goods, anyBack] = [0n, 0n, 0n, false];
+          for (const l of own) {
+            const [qty, back] = [parseQty(l.qty), parseQty(l.back)];
+            const net = parseMoney(l.amount) - parseMoney(l.line_discount);
+            worth += round(net, back, qty);
+            all += net;
+            goods += round(parseMoney(l.total), back, qty);
+            anyBack ||= back > 0n;
+          }
+          if (b.rounded) goods = round(goods, 1n, 100n) * 100n;
+          const left = parseMoney(b.own_paid ?? formatMoney(parseMoney(b.total) - parseMoney(b.short))) - goods;
+          const again = b.earn_per === null || left <= 0n ? 0n : (left / parseMoney(b.earn_per)) * BigInt(b.earn_points);
+          n += anyBack && again < earned ? again : earned;
+          n -= used - round(used, worth, all);
+        }
+        points.set(b.customer_id, (points.get(b.customer_id) ?? 0n) + n);
+      }
+      for (const [who, id] of customers.entries()) {
+        expect((await loyaltyOf(phones[who]!)).points, `seed ${SEED}: account of ${who}`).toBe(Number(points.get(id) ?? 0n));
+      }
+    };
     // Customers with several open bills from the start.
     for (let who = 0; who < customers.length; who++) {
       for (const item of [items[0]!, items[4]!, items[2]!]) await sell(branches[0]!, who, item, 2, 'udhaar');
@@ -326,6 +422,8 @@ describe('random selling, returning, exchanging and everything around it, eight 
     for (let round = 0; round < ROUNDS; round++) {
       const operations = Array.from({ length: 8 }, operation);
       await Promise.all(operations.map((op) => op()));
+      await offersAsDue();
+      await account();
     }
 
     // What the random operations reach depends on the order they land in. So that every kind happens whatever that order
@@ -334,7 +432,8 @@ describe('random selling, returning, exchanging and everything around it, eight 
     customers.push(await k.customerRow(phones[3]!, 'Four'));
     await q('update shop_settings set return_money = true');
     for (const [i, price] of [[2, '10.50'], [4, '150']] as const) await q('update variant set price = $2 where id = $1', [items[i]!.variant, price]);
-    const [main, dice] = [branches[0]!, [0.5, 0.5, 0.5]];
+    // 0.6: the script asks for no points of its own accord.
+    const [main, dice] = [branches[0]!, [0.6, 0.6, 0.6]];
     const plain = { udhaar: false, walkIn: true, extra: null, other: false, cheaper: false };
     const owed = (await sell(main, 3, items[2]!, 1, 'udhaar'))!;
     await exchange(owed.id, main, dice, 'money', 3, { ...plain, udhaar: true, walkIn: false });
@@ -354,11 +453,20 @@ describe('random selling, returning, exchanging and everything around it, eight 
     await exchange(spent.id, main, dice, 'money', 3, { ...plain, walkIn: false });
     await cancel({ id: (await sell(main, 3, items[2]!, 3, 'cash', 0.25))!.id, branch: main, exchange: false }, false, 3);
 
+    // Below zero: points earned on a bill, spent on a second, and the first comes back. And a bill without points then.
+    await q('update shop_settings set earn_per = 10, earn_points = 1');
+    const earner = (await sell(main, 3, items[4]!, 3, 'cash', 0.6))!;
+    await q('update shop_settings set earn_per = 1000'); // the second earns nothing back
+    await sell(main, 3, items[4]!, 3, 'cash', 0.4999999);
+    await takeBack(earner.id, main, [0.999999, 0.999999, 0.999999], 'money', 3);
+    expect((await loyaltyOf(phones[3]!)).points, `seed ${SEED}: below zero`).toBeLessThan(0);
+    expect(await sell(main, 3, items[2]!, 1, 'cash', 0.6)).not.toBeNull();
+
     // The run must have reached every case.
     for (const what of [
       'bill', 'return', 'typed credit', 'exchange', 'swap', 'exchange udhaar', 'paid the difference', 'money back in exchange',
       'credit from exchange', 'cancel', 'cancel exchange bill', 'had to keep', 'credit used', 'payment', 'write-off', 'reversal', 'refund',
-      'used points', 'offer',
+      'used points', 'offer', 'used points in exchange', 'rate change', 'below zero',
     ]) {
       expect(ran[what] ?? 0, `seed ${SEED}: ${what} never ran ${JSON.stringify(ran)}`).toBeGreaterThan(0);
     }
@@ -428,6 +536,15 @@ describe('random selling, returning, exchanging and everything around it, eight 
         from points_entry e join bill b on b.id = e.bill_id) x
       where x.type = 'use' and x.exchange_return_id is null and x.balance < 0`);
 
+    await account();
+    // A swap line carries something only to the same customer; where all that came back was swapped, all of it.
+    await none('points carried to another customer', `select n.id from bill n join bill_return r on r.id = n.exchange_return_id join bill o on o.id = r.bill_id
+      join bill_line l on l.bill_id = n.id where n.customer_id is distinct from o.customer_id and (l.points_used <> 0 or l.points_earned <> 0)`);
+    await none('an even swap carries all the return moves', `select r.id from bill_return r join bill o on o.id = r.bill_id
+      join bill n on n.exchange_return_id = r.id and n.customer_id = o.customer_id
+      join lateral (select coalesce(sum(qty) filter (where swap), 0) as qty, sum(points_used) as used, sum(points_earned) as earned from bill_line where bill_id = n.id) c on true
+      where c.qty = (select sum(qty) from bill_return_line where return_id = r.id) and (c.used <> r.points_back or c.earned <> r.points_taken)`);
+
     // Money, per customer and for those without an account. Kept credit and exchange money can move to another account.
     const rows = await q(`
       with moved as (
@@ -458,5 +575,33 @@ describe('random selling, returning, exchanging and everything around it, eight 
       expect(paidIn! - out!, `seed ${SEED}: money of ${row.id} ${JSON.stringify(row)}`).toBe(goods! - owed! - forgiven! - movedIn! + movedOut!);
       expect(out! <= paidIn! + movedIn!, `seed ${SEED}: handed out ${row.id} ${JSON.stringify(row)}`).toBe(true);
     }
-  }, 90_000);
+
+    // Everything comes back: nothing is left on any account, and each offer is due again.
+    await q('update shop_settings set return_money = true, return_exchange = true, return_credit = true, return_days = null');
+    const full = [0.999999, 0.999999, 0.999999];
+    for (const b of bills) await takeBack(b.id, b.branch, full, 'money', 0);
+    expect((await linesNow()).length).toBeGreaterThan(0);
+    await none('a line still out', `select l.bill_id from bill_line l join bill b on b.id = l.bill_id where b.cancelled_at is null
+      and l.qty > coalesce((select sum(r.qty) from bill_return_line r where r.bill_id = l.bill_id and r.line_no = l.line_no), 0)`);
+    await account();
+    for (const [who] of customers.entries()) expect((await loyaltyOf(phones[who]!)).points, `seed ${SEED}: all back, ${who}`).toBe(0);
+    await offersAsDue();
+
+    // With nothing out, one offer goes along a chain: swapped, swapped again, then that bill cancelled or taken back.
+    for (const cancelled of [false, true]) {
+      let last = (await sell(main, 1, items[4]!, 1, 'cash'))!;
+      expect(last.loyalty.offer, `seed ${SEED}: the chain starts with the offer`).not.toBeNull();
+      for (let n = 0; n < 2; n++) {
+        const before = bills.length;
+        await exchange(last.id, main, dice, 'money', 1, { ...plain, walkIn: false });
+        expect(bills.length).toBe(before + 1);
+        last = ok(await k.owner.get(`/bills/${bills.at(-1)!.id}`, k.at(main)));
+        expect(last.lines[0].swap).toBe(true);
+        await offersAsDue();
+      }
+      if (cancelled) await cancel({ id: last.id, branch: main, exchange: true }, false, 1);
+      else await takeBack(last.id, main, full, 'money', 1);
+      await offersAsDue();
+    }
+  }, 180_000);
 });

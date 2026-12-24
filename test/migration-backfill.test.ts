@@ -418,6 +418,7 @@ describe('returning, exchanging and cancelling the bills of part 2a', () => {
     await q(`update branch set gstin = '', gst_state_code = '' where shop_id = '${shop!.id}'`);
     await q(`update shop set theme = '{"primary": "#7c4a1e", "background": "#ffffff"}' where id = '${shop!.id}'`);
     await q(`update variant set price = ${PRICE} where id = '${variant}'`);
+    await q(`update product set gst_rate = 0 where shop_id = '${shop!.id}'`);
     const [customer] = await q(`insert into customer (shop_id, phone, name) values ('${shop!.id}', '9876543210', 'Asha') returning id`);
     const seller = JSON.stringify({ name: 'alpha', currency: 'INR', branchName: 'Main', branchCode: 'MN', address: '', phone: '', gstin: '', stateCode: '' });
 
@@ -470,7 +471,7 @@ describe('returning, exchanging and cancelling the bills of part 2a', () => {
     const perms = ['bill.create', 'bill.history', 'bill.return', 'bill.cancel', 'bill.discount'] as const;
     await helpers.seedStaff(shop!.id, { userId: 'till', perms: [...perms], branchIds: [shop!.branch] });
     till = await helpers.loginAs(app, 'alpha', 'till');
-    k = { shop: { shopId: shop!.id, branchId: shop!.branch }, owner: till } as never;
+    k = { shop: { shopId: shop!.id, branchId: shop!.branch }, owner: till, at: () => ({ 'x-branch-id': shop!.branch }) } as never;
     at = { 'x-branch-id': shop!.branch };
   });
 

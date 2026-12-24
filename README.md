@@ -153,7 +153,7 @@ Then, the Owner:
 
 ### Updating to part 2b: returns and loyalty
 
-Part 2b adds returns, exchanges and loyalty. Its migrations are `0009` to `0014`, which follow `0008`. The same steps apply: stop the API and the UI, back up, run `pnpm db:migrate`, start the new API, then build and start the new UI. `0009`, `0011`, `0012` and `0013` add the tables and columns, and `0010` and `0014` add their grants and row-level security. Rows you already have keep their meaning: they only get the starting values of the new columns. Earlier bills can be returned, exchanged and cancelled like new ones, but they earn no points.
+Part 2b adds returns, exchanges and loyalty. Its migrations are `0009` to `0015`, which follow `0008`. The same steps apply: stop the API and the UI, back up, run `pnpm db:migrate`, start the new API, then build and start the new UI. `0009`, `0011`, `0012`, `0013` and `0015` add the tables and columns, and `0010` and `0014` add their grants and row-level security. Rows you already have keep their meaning: they only get the starting values of the new columns. Earlier bills can be returned, exchanged and cancelled like new ones, but they earn no points.
 
 Then, the Owner:
 

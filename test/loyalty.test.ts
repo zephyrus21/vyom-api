@@ -603,7 +603,9 @@ describe('points carried by swapped goods are kept apart from the new bill\'s ow
     await set({ earnPer: '100' });
     const made = await exchange(bill.id, [[1, '10']], [{ item: ring, qty: '10', swapOf: 1 }, { item: ring, qty: '10' }]);
     expect(await points()).toBe(110);
-    expect((await take(made.bill.id, [[2, '10']])).loyalty).toEqual({ back: 0, taken: 100, balance: 10 });
+    // Part of the added goods first: 6,000 of their 10,000 is left.
+    expect((await take(made.bill.id, [[2, '4']])).loyalty).toEqual({ back: 0, taken: 40, balance: 70 });
+    expect((await take(made.bill.id, [[2, '6']])).loyalty).toEqual({ back: 0, taken: 60, balance: 10 });
   });
 
   it('carries the line\'s share on through a chain, back exactly in parts', async () => {
@@ -643,6 +645,13 @@ describe('the offer follows the goods it was given on', () => {
     const made = await exchange(bill.id, [[1, '1']], [{ item: ring, swapOf: 1 }]);
     expect(await offer()).toBeNull();
     await take(made.bill.id, [[1, '1']]);
+    expect(await offer()).toBe('birthday');
+  });
+
+  it('is free when the bill that swapped the goods is cancelled', async () => {
+    const bill = await birthdayBill();
+    const made = await exchange(bill.id, [[1, '1']], [{ item: ring, swapOf: 1 }]);
+    await cancel(made.bill.id);
     expect(await offer()).toBe('birthday');
   });
 
