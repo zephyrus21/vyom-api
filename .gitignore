@@ -1,0 +1,6 @@
+node_modules
+.env*
+!.env.example
+.superpowers
+.gstack/
+docs/superpowers

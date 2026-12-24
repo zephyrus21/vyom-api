@@ -1,0 +1,1185 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
+import type { RouteOptions } from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp, type App } from '../src/app.ts';
+import { closeDb, withPlatform, withShop } from '../src/db/client.ts';
+import { activityLog, branch } from '../src/db/schema.ts';
+import { parseMoney } from '../src/shared/decimal.ts';
+import type { ErrorCode } from '../src/shared/errors.ts';
+import type { PermissionKey } from '../src/shared/permissions.ts';
+import {
+  OWNER_PASSWORD,
+  asSuperuser,
+  loginAs,
+  resetDb,
+  seedShop,
+  seedStaff,
+  type Client,
+  type Reply,
+} from './helpers.ts';
+
+// Shop A's people act on the routes. Shop B is the victim: every id and every value below is its own.
+type Run = 'owner' | 'manager';
+type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill';
+
+type Case = {
+  route: string;
+  // Tells apart several cases on one route. Keeps test names unique.
+  label?: string;
+  runs: Run[];
+  // Set when the case sends shop B's id (in the path, the body or a header). That id must be refused like an unknown one.
+  victim?: Victim;
+  status: number;
+  code?: ErrorCode;
+  send: (client: Client, run: Run, id: string) => Promise<Reply>;
+};
+
+const BOTH: Run[] = ['owner', 'manager'];
+// Routes whose parameter names no record, so nothing in them can name another shop's row. Only these may lack a victim case.
+// POST /lists/:kind takes a kind (categories, units or reasons), not an id.
+const NAMES_NO_RECORD = ['POST /lists/:kind'];
+const OWNER_ONLY: Run[] = ['owner'];
+const MANAGER_PERMISSIONS: PermissionKey[] = [
+  'store.settings',
+  'store.status',
+  'staff.manage',
+  'stock.view',
+  'items.create',
+  'items.edit',
+  'items.delete',
+  'stock.in',
+  'stock.out',
+  'stock.expiry',
+  'activity.view',
+  'customers.view',
+  'customers.edit',
+  'credit.receive',
+  'credit.manage',
+  'bill.create',
+  'bill.history',
+  'bill.cancel',
+];
+const LOGO = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)]);
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// Shop B's logo. Its bytes differ from shop A's, so a response carrying them can only come from shop B.
+const VICTIM_LOGO = Buffer.concat([PNG_SIGNATURE, Buffer.from('victim-logo-bytes-7Q4X')]);
+const PASSWORD_BODY = 'hijacked-pw-1';
+// Shop B's photo: its bytes must not come back to shop A, in the body or as a raw payload.
+const VICTIM_PHOTO = Buffer.concat([PNG_SIGNATURE, Buffer.from('victim-photo-bytes-3Z9K')]);
+// A request key that shop B and shop A both store. Shop A's repeat must replay shop A's answer, never shop B's.
+const VICTIM_REQUEST_KEY = randomUUID();
+const VICTIM_REPLY = randomUUID();
+const A_REPLY = randomUUID();
+// A valid product body: the product routes refuse after validation, so a refusal needs a body that passes it.
+const productBody = (extra: Record<string, unknown> = {}) => ({
+  name: 'Hijacked',
+  categoryId: null,
+  unitId: aPcsUnit,
+  hsn: '',
+  gstRate: '5',
+  tracksExpiry: false,
+  lowStockLevel: null,
+  packSize: null,
+  pieceUnitId: null,
+  optionNames: [],
+  details: [],
+  variants: [{ optionValues: [], price: '1', piecePrice: null, barcode: '' }],
+  ...extra,
+});
+
+const VICTIM_PHONE = '9765432108';
+const VICTIM_BARCODE = '00990011';
+const billFor = (variantId: string) => ({
+  requestKey: randomUUID(),
+  kind: 'normal',
+  lines: [{ variantId, inPieces: false, qty: '1', discount: null, seen: { price: '10', gstRate: '0' } }],
+  discount: null,
+  customer: null,
+  payments: { cash: '10' },
+  seenTotal: '10',
+  seen: { pricesIncludeGst: true, roundBills: true },
+});
+// A customer of shop A, for sending shop B's entry under a customer of one's own.
+let aCustomerId = '';
+
+const SHOP_B = {
+  slug: 'marigold-harbour',
+  name: 'Marigold Harbour Works',
+  tagline: 'Sweets from the far quay',
+  branchName: 'Harbour Lane Outlet',
+  branchCode: 'QZX',
+  address: '14 Tidewater Quay Road',
+  phone: '9123456780',
+  gstin: '19ABCDE1234F1Z5',
+  ownerName: 'Quillon Varga',
+  ownerUserId: 'quillon.varga',
+  staffName: 'Ysolde Penrose',
+  staffUserId: 'ysolde.penrose',
+  logNote: 'Sentinel ledger 7Q4X',
+};
+
+// Every route with access "shop" needs at least one case here. A missing route fails the coverage test, and so does a case with no route.
+const CASES: Case[] = [
+  { route: 'GET /me', runs: BOTH, status: 200, send: (c) => c.get('/me') },
+  {
+    route: 'POST /me/password',
+    runs: BOTH,
+    status: 204,
+    send: (c, run) => c.post('/me/password', { current: OWNER_PASSWORD, next: `changed-${run}-pw` }),
+  },
+  { route: 'PATCH /shop', runs: BOTH, status: 200, send: (c) => c.patch('/shop', { name: 'Renamed Shop A' }) },
+  { route: 'PUT /shop/logo', runs: BOTH, status: 200, send: (c) => c.put('/shop/logo', LOGO, { 'content-type': 'image/png' }) },
+  { route: 'DELETE /shop/logo', runs: BOTH, status: 200, send: (c) => c.del('/shop/logo') },
+  { route: 'GET /branches', runs: BOTH, status: 200, send: (c) => c.get('/branches') },
+  { route: 'POST /branches', runs: OWNER_ONLY, status: 201, send: (c) => c.post('/branches', { name: 'Second Counter', code: 'SC', address: '', phone: '' }) },
+  {
+    route: 'PATCH /branches/:id',
+    runs: BOTH,
+    victim: 'branch',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/branches/${id}`, { name: 'Hijacked' }),
+  },
+  {
+    route: 'POST /branches/:id/archive',
+    runs: OWNER_ONLY,
+    victim: 'branch',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/branches/${id}/archive`, { archived: true }),
+  },
+  {
+    route: 'POST /branch/status',
+    runs: BOTH,
+    victim: 'branch',
+    status: 403,
+    code: 'BRANCH_NOT_ALLOWED',
+    send: (c, _run, id) => c.post('/branch/status', { isOpen: false }, { 'x-branch-id': id }),
+  },
+  { route: 'GET /staff', runs: BOTH, status: 200, send: (c) => c.get('/staff') },
+  {
+    route: 'POST /staff',
+    runs: BOTH,
+    victim: 'branch',
+    status: 403,
+    code: 'BRANCH_NOT_ALLOWED',
+    send: (c, run, id) =>
+      c.post('/staff', { userId: `hire.${run}`, name: 'New Hire', password: OWNER_PASSWORD, permissions: [], branchIds: [id] }),
+  },
+  {
+    route: 'PATCH /staff/:id',
+    label: 'B owner, name',
+    runs: BOTH,
+    victim: 'owner',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/staff/${id}`, { name: 'Hijacked' }),
+  },
+  {
+    route: 'PATCH /staff/:id',
+    label: 'B owner, password',
+    runs: BOTH,
+    victim: 'owner',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/staff/${id}`, { password: PASSWORD_BODY }),
+  },
+  {
+    route: 'PATCH /staff/:id',
+    label: 'B staff, name',
+    runs: BOTH,
+    victim: 'staff',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/staff/${id}`, { name: 'Hijacked' }),
+  },
+  {
+    route: 'PATCH /staff/:id',
+    label: 'B staff, password',
+    runs: BOTH,
+    victim: 'staff',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/staff/${id}`, { password: PASSWORD_BODY }),
+  },
+  {
+    route: 'PATCH /staff/:id',
+    label: 'B staff, name and password',
+    runs: BOTH,
+    victim: 'staff',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/staff/${id}`, { name: 'Hijacked', password: PASSWORD_BODY }),
+  },
+  {
+    route: 'PATCH /staff/:id',
+    label: 'B staff, B branch in branchIds',
+    runs: BOTH,
+    victim: 'branch',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/staff/${victimIds.staff}`, { branchIds: [id] }),
+  },
+  {
+    route: 'PATCH /staff/:id',
+    label: 'A staff, B branch in branchIds',
+    runs: BOTH,
+    victim: 'branch',
+    status: 403,
+    code: 'BRANCH_NOT_ALLOWED',
+    send: (c, _run, id) => c.patch(`/staff/${helperId}`, { branchIds: [id] }),
+  },
+  {
+    route: 'POST /staff/:id/archive',
+    label: 'B staff',
+    runs: OWNER_ONLY,
+    victim: 'staff',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/staff/${id}/archive`, { archived: true }),
+  },
+  {
+    route: 'POST /staff/:id/archive',
+    label: 'B owner',
+    runs: OWNER_ONLY,
+    victim: 'owner',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/staff/${id}/archive`, { archived: true }),
+  },
+  {
+    route: 'DELETE /staff/:id',
+    label: 'B staff',
+    runs: OWNER_ONLY,
+    victim: 'staff',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/staff/${id}`),
+  },
+  {
+    route: 'DELETE /staff/:id',
+    label: 'B owner',
+    runs: OWNER_ONLY,
+    victim: 'owner',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/staff/${id}`),
+  },
+  {
+    route: 'POST /products',
+    runs: BOTH,
+    victim: 'branch',
+    status: 403,
+    code: 'BRANCH_NOT_ALLOWED',
+    send: (c, _run, id) => c.post('/products', productBody({ requestKey: randomUUID() }), { 'x-branch-id': id }),
+  },
+  {
+    route: 'GET /products',
+    runs: BOTH,
+    status: 200,
+    send: (c) => c.get('/products?sort=name&offset=0&search=Victim', { 'x-branch-id': aBranchId }),
+  },
+  { route: 'GET /products/summary', runs: BOTH, status: 200, send: (c) => c.get('/products/summary', { 'x-branch-id': aBranchId }) },
+  {
+    route: 'GET /product-details/labels',
+    runs: BOTH,
+    status: 200,
+    send: (c) => c.get('/product-details/labels', { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'GET /products/:id',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/products/${id}`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'PUT /products/:id',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.put(`/products/${id}`, productBody({ version: 0 }), { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'DELETE /products/:id',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/products/${id}`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /stock/in',
+    runs: BOTH,
+    victim: 'variant',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) =>
+      c.post('/stock/in', { requestKey: randomUUID(), variantId: id, qty: '1', inPieces: false, expiryDate: null, source: '', notes: '' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /stock/out',
+    runs: BOTH,
+    victim: 'variant',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) =>
+      c.post('/stock/out', { requestKey: randomUUID(), variantId: id, qty: '1', inPieces: false, reasonId: randomUUID(), isLoss: false, notes: '' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /stock/shortage/clear',
+    runs: BOTH,
+    victim: 'variant',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post('/stock/shortage/clear', { requestKey: randomUUID(), variantId: id, notes: '', seen: { packs: '0', loose: '0' } }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'GET /products/:id/batches',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/products/${id}/batches`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'GET /products/:id/history',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/products/${id}/history`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'PATCH /stock/batches/:id',
+    runs: BOTH,
+    victim: 'batch',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/stock/batches/${id}`, { version: 1, expiryDate: '2027-06-01' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /stock/batches/:id/write-off',
+    runs: BOTH,
+    victim: 'batch',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/stock/batches/${id}/write-off`, { version: 1 }, { 'x-branch-id': aBranchId }),
+  },
+  { route: 'GET /lists', runs: BOTH, status: 200, send: (c) => c.get('/lists') },
+  { route: 'POST /lists/:kind', runs: OWNER_ONLY, status: 201, send: (c) => c.post('/lists/categories', { name: 'Hijacked' }) },
+  {
+    route: 'PATCH /lists/:kind/:id',
+    label: 'B category',
+    runs: OWNER_ONLY,
+    victim: 'list',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/lists/categories/${id}`, { name: 'Hijacked' }),
+  },
+  {
+    route: 'DELETE /lists/:kind/:id',
+    label: 'B category',
+    runs: OWNER_ONLY,
+    victim: 'list',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/lists/categories/${id}`),
+  },
+  {
+    route: 'PUT /lists/:kind/order',
+    label: 'B category',
+    runs: OWNER_ONLY,
+    victim: 'list',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.put('/lists/categories/order', { ids: [id] }),
+  },
+  {
+    route: 'PATCH /lists/:kind/:id',
+    label: 'B unit',
+    runs: OWNER_ONLY,
+    victim: 'unit',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/lists/units/${id}`, { name: 'Hijacked', allowsDecimals: true }),
+  },
+  {
+    route: 'PATCH /lists/:kind/:id',
+    label: 'B reason',
+    runs: OWNER_ONLY,
+    victim: 'reason',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/lists/reasons/${id}`, { name: 'Hijacked', isLoss: true }),
+  },
+  {
+    route: 'DELETE /lists/:kind/:id',
+    label: 'B unit',
+    runs: OWNER_ONLY,
+    victim: 'unit',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/lists/units/${id}`),
+  },
+  {
+    route: 'DELETE /lists/:kind/:id',
+    label: 'B reason',
+    runs: OWNER_ONLY,
+    victim: 'reason',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/lists/reasons/${id}`),
+  },
+  {
+    route: 'PUT /lists/:kind/order',
+    label: 'B unit',
+    runs: OWNER_ONLY,
+    victim: 'unit',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.put('/lists/units/order', { ids: [id] }),
+  },
+  {
+    route: 'PUT /lists/:kind/order',
+    label: 'B reason',
+    runs: OWNER_ONLY,
+    victim: 'reason',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.put('/lists/reasons/order', { ids: [id] }),
+  },
+  { route: 'GET /shop/settings', runs: BOTH, status: 200, send: (c) => c.get('/shop/settings') },
+  {
+    route: 'PATCH /shop/settings',
+    runs: BOTH,
+    status: 200,
+    // Different from shop A's starting values, so the PATCH really changes them and a leak would show.
+    send: (c) =>
+      c.patch('/shop/settings', { usesOptions: false, usesExpiry: false, usesPacks: false, pricesIncludeGst: false, lowStockLevel: '2.5', expiringSoonDays: 3 }),
+  },
+  {
+    route: 'PUT /products/:id/photo',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.put(`/products/${id}/photo`, LOGO, { 'content-type': 'image/png' }),
+  },
+  {
+    route: 'DELETE /products/:id/photo',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/products/${id}/photo`),
+  },
+  {
+    route: 'GET /products/:id/photo',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/products/${id}/photo?v=1`),
+  },
+  {
+    route: 'POST /products/import/preview',
+    runs: BOTH,
+    status: 200,
+    send: (c, run) => c.post('/products/import/preview', `Name,Unit,Sell price\nPreview by ${run},pcs,10`, { 'content-type': 'text/csv', 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /products/import',
+    runs: BOTH,
+    status: 201,
+    send: (c, run) =>
+      c.post(`/products/import?key=${randomUUID()}`, `Name,Unit,Sell price\nImported by ${run},pcs,10`, { 'content-type': 'text/csv', 'x-branch-id': aBranchId }),
+  },
+  { route: 'GET /products/import/template', runs: BOTH, status: 200, send: (c) => c.get('/products/import/template') },
+  // Shop B's number is not found by shop A, so this answers that there is no such customer.
+  { route: 'GET /billing/products', runs: BOTH, status: 200, send: (c) => c.get('/billing/products?offset=0&search=Victim', { 'x-branch-id': aBranchId }) },
+  {
+    route: 'GET /billing/scan',
+    runs: BOTH,
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c) => c.get(`/billing/scan?barcode=${VICTIM_BARCODE}`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /billing/lines',
+    runs: BOTH,
+    status: 200,
+    send: (c) => c.post('/billing/lines', { variantIds: [victimIds.variant] }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'PATCH /products/:id/hsn',
+    runs: BOTH,
+    victim: 'product',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/products/${id}/hsn`, { hsn: '1234' }),
+  },
+  {
+    route: 'POST /bills',
+    runs: BOTH,
+    victim: 'variant',
+    status: 409,
+    code: 'PRICE_CHANGED',
+    send: (c, _run, id) => c.post('/bills', billFor(id), { 'x-branch-id': aBranchId }),
+  },
+  { route: 'POST /customers/lookup', runs: BOTH, status: 200, send: (c) => c.post('/customers/lookup', { phone: VICTIM_PHONE }) },
+  { route: 'POST /customers/search', runs: BOTH, status: 200, send: (c) => c.post('/customers/search', { search: 'Victim', sort: 'name', offset: 0 }) },
+  { route: 'GET /customers/owing', runs: BOTH, status: 200, send: (c) => c.get('/customers/owing?sort=amount&offset=0') },
+  { route: 'POST /customers', runs: OWNER_ONLY, status: 201, send: (c) => c.post('/customers', { phone: VICTIM_PHONE, name: 'Same number' }) },
+  {
+    route: 'GET /customers/:id',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/customers/${id}`),
+  },
+  {
+    route: 'PATCH /customers/:id',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/customers/${id}`, { version: 1, name: 'Hijacked' }),
+  },
+  {
+    route: 'DELETE /customers/:id',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.del(`/customers/${id}`),
+  },
+  {
+    route: 'PUT /customers/:id/limit',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.put(`/customers/${id}/limit`, { limit: '1' }),
+  },
+  {
+    route: 'GET /customers/:id/entries',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/customers/${id}/entries`),
+  },
+  {
+    route: 'POST /customers/:id/payments',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/customers/${id}/payments`, { requestKey: randomUUID(), amount: '1', method: 'cash' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /customers/:id/opening',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/customers/${id}/opening`, { requestKey: randomUUID(), amount: '1', date: '2026-01-05' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /customers/:id/write-offs',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/customers/${id}/write-offs`, { requestKey: randomUUID(), amount: '1', reason: 'x' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /customers/:id/refunds',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/customers/${id}/refunds`, { requestKey: randomUUID(), amount: '1', method: 'cash' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /customers/:id/entries/:entryId/reverse',
+    label: 'B customer',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/customers/${id}/entries/${victimIds.entry}/reverse`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /customers/:id/entries/:entryId/reverse',
+    label: 'A customer, B entry',
+    runs: BOTH,
+    victim: 'entry',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/customers/${aCustomerId}/entries/${id}/reverse`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'GET /bills/:id',
+    runs: BOTH,
+    victim: 'bill',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/bills/${id}`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'GET /bills/:id/cancel',
+    runs: BOTH,
+    victim: 'bill',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/bills/${id}/cancel`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /bills/:id/cancel',
+    runs: BOTH,
+    victim: 'bill',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/bills/${id}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'give_back', method: 'cash', seenGiveBack: '0' }, { 'x-branch-id': aBranchId }),
+  },
+  { route: 'POST /bills/search', runs: BOTH, status: 200, send: (c) => c.post('/bills/search', { search: 'Victim' }, { 'x-branch-id': aBranchId }) },
+  {
+    route: 'POST /bills/search',
+    label: "shop B's customer",
+    runs: BOTH,
+    status: 200,
+    send: (c) => c.post('/bills/search', { customerId: victimIds.customer }, { 'x-branch-id': aBranchId }),
+  },
+  { route: 'GET /bills/summary', runs: BOTH, status: 200, send: (c) => c.get('/bills/summary?date=2026-01-05', { 'x-branch-id': aBranchId }) },
+  {
+    route: 'GET /customers/:id/entries/:entryId/receipt',
+    label: "shop B's customer",
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/customers/${id}/entries/${randomUUID()}/receipt`),
+  },
+  {
+    route: 'GET /customers/:id/entries/:entryId/receipt',
+    label: "shop B's entry",
+    runs: BOTH,
+    victim: 'entry',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/customers/${aCustomerId}/entries/${id}/receipt`),
+  },
+];
+
+type Route = { method: string; url: string; branch?: boolean };
+
+// A HEAD route whose path also has a GET: the automatic one, covered by that GET's case.
+const isAutoHead = (routes: Route[], r: Route) => r.method === 'HEAD' && routes.some((g) => g.method === 'GET' && g.url === r.url);
+
+// Returns the routes with no case, and the cases with no route.
+function coverage(routes: Route[], cases: string[]): { uncovered: string[]; stale: string[] } {
+  const have = new Set(routes.filter((r) => !isAutoHead(routes, r)).map((r) => `${r.method} ${r.url}`));
+  const want = new Set(cases);
+  return {
+    uncovered: [...have].filter((k) => !want.has(k)),
+    stale: [...want].filter((k) => !have.has(k)),
+  };
+}
+
+// Records every shop route as buildApp registers it. buildApp's onRoute hook reports each one.
+function collectingApp(routes: Route[], logStream: Writable): Promise<App> {
+  return buildApp({
+    logStream,
+    onRoute: (route: RouteOptions) => {
+      if (route.config?.access !== 'shop') return;
+      for (const method of [route.method].flat()) routes.push({ method, url: route.url, branch: route.config?.branch === true });
+    },
+  });
+}
+
+const silent = () => new Writable({ write: (_chunk, _encoding, callback) => callback() });
+
+let app: App;
+const routes: Route[] = [];
+const clients = {} as Record<Run, Client>;
+const victimIds = {} as Record<Victim, string>;
+// A staff member of shop A, not the manager, so the manager may edit them.
+let helperId = '';
+// Shop A's own branch, which its people act in, and its pcs unit, for the product bodies.
+let aBranchId = '';
+let aOwnerId = '';
+let aPcsUnit = '';
+// A second branch of shop A, which the manager is not assigned to.
+let otherBranchId = '';
+let victimShopId = '';
+let aShopId = '';
+let victimTokens: [label: string, value: string][] = [];
+let before: Awaited<ReturnType<typeof snapshotVictim>>;
+
+// The login rows of shop B's people: their app users, plus any auth user under shop B's login domain.
+const VICTIM_USERS =
+  "with victim_users as (select auth_user_id as id from app_user where shop_id = $1 union select id from auth_user where email like '%@' || $1::uuid::text || '.vyom.local')";
+
+// Every table that holds shop B's data, plus its login rows and sessions, read past row-level security.
+async function snapshotVictim(shopId: string) {
+  const q = (text: string) => asSuperuser(text, [shopId]);
+  return {
+    shop: await q('select * from shop where id = $1'),
+    branch: await q('select * from branch where shop_id = $1 order by id'),
+    app_user: await q('select * from app_user where shop_id = $1 order by id'),
+    user_branch: await q('select * from user_branch where shop_id = $1 order by user_id, branch_id'),
+    activity_log: await q('select * from activity_log where shop_id = $1 order by id'),
+    platform_log: await q('select * from platform_log where shop_id = $1 order by id'),
+    auth_user: await q(`${VICTIM_USERS} select * from auth_user where id in (select id from victim_users) order by id`),
+    auth_account: await q(`${VICTIM_USERS} select * from auth_account where user_id in (select id from victim_users) order by id`),
+    auth_session: await q(`${VICTIM_USERS} select * from auth_session where user_id in (select id from victim_users) order by id`),
+    shop_settings: await q('select * from shop_settings where shop_id = $1'),
+    category: await q('select * from category where shop_id = $1 order by id'),
+    unit: await q('select * from unit where shop_id = $1 order by id'),
+    stock_reason: await q('select * from stock_reason where shop_id = $1 order by id'),
+    product: await q('select * from product where shop_id = $1 order by id'),
+    product_photo: await q('select * from product_photo where shop_id = $1 order by product_id'),
+    variant: await q('select * from variant where shop_id = $1 order by id'),
+    stock: await q('select * from stock where shop_id = $1 order by branch_id, variant_id'),
+    stock_batch: await q('select * from stock_batch where shop_id = $1 order by id'),
+    stock_movement: await q('select * from stock_movement where shop_id = $1 order by id'),
+    request_key: await q('select * from request_key where shop_id = $1 order by key, scope'),
+    customer: await q('select * from customer where shop_id = $1 order by id'),
+    customer_entry: await q('select * from customer_entry where shop_id = $1 order by id'),
+    bill: await q('select * from bill where shop_id = $1'),
+    bill_counter: await q('select * from bill_counter where shop_id = $1'),
+  };
+}
+
+// Compared case-insensitively. Also finds shop B's logo bytes in the raw payload, which text matching cannot see.
+function leaks(reply: Reply): string[] {
+  const text = `${reply.body}\n${JSON.stringify(reply.headers)}`.toLowerCase();
+  const found = victimTokens.filter(([, value]) => text.includes(value.toLowerCase())).map(([label]) => label);
+  if (Buffer.from(reply.rawPayload).includes(VICTIM_LOGO)) found.push('logo bytes (raw)');
+  if (Buffer.from(reply.rawPayload).includes(VICTIM_PHOTO)) found.push('photo bytes (raw)');
+  return found;
+}
+
+// Status, type and body without the request id. A refusal for shop B's id must match one for an unknown id.
+function refusal(reply: Reply) {
+  const { requestId: _requestId, ...body } = JSON.parse(reply.body);
+  return { status: reply.statusCode, type: reply.headers['content-type'], body };
+}
+
+beforeAll(async () => {
+  await resetDb();
+  const a = await seedShop('shop-a');
+  aBranchId = a.branchId;
+  aOwnerId = a.ownerId;
+  aShopId = a.shopId;
+  const [{ id: aUnit }] = await asSuperuser("select id from unit where shop_id = $1 and name = 'pcs'", [a.shopId]);
+  aPcsUnit = aUnit as string;
+  const b = await seedShop(SHOP_B.slug, OWNER_PASSWORD, {
+    name: SHOP_B.name,
+    tagline: SHOP_B.tagline,
+    branch: {
+      name: SHOP_B.branchName,
+      code: SHOP_B.branchCode,
+      address: SHOP_B.address,
+      phone: SHOP_B.phone,
+      gstin: SHOP_B.gstin,
+      gstStateCode: '19',
+    },
+    owner: { userId: SHOP_B.ownerUserId, name: SHOP_B.ownerName },
+  });
+  const [{ id: secondBranchId }] = await withPlatform((tx) =>
+    tx.insert(branch).values({ shopId: a.shopId, name: 'Second', code: 'QB' }).returning({ id: branch.id }),
+  );
+  otherBranchId = secondBranchId;
+  const bStaff = await seedStaff(b.shopId, {
+    userId: SHOP_B.staffUserId,
+    name: SHOP_B.staffName,
+    branchIds: [b.branchId],
+  });
+  await seedStaff(a.shopId, { userId: 'manager', name: 'Manager', perms: MANAGER_PERMISSIONS, branchIds: [a.branchId] });
+  helperId = await seedStaff(a.shopId, { userId: 'helper', name: 'Helper', branchIds: [a.branchId] });
+  await withShop(b.shopId, (tx) =>
+    tx.insert(activityLog).values({ shopId: b.shopId, actor: b.ownerId, type: 'shop', notes: SHOP_B.logNote }),
+  );
+
+  // Shop B has a logo, so removing it cannot go unnoticed.
+  const victimLogoVersion = createHash('sha256').update(VICTIM_LOGO).digest('hex').slice(0, 12);
+  await asSuperuser('update shop set logo = $2, logo_type = $3, logo_version = $4 where id = $1', [
+    b.shopId,
+    VICTIM_LOGO,
+    'image/png',
+    victimLogoVersion,
+  ]);
+
+  app = await collectingApp(routes, silent());
+  clients.owner = await loginAs(app, 'shop-a', 'owner');
+  clients.manager = await loginAs(app, 'shop-a', 'manager');
+  // Shop B's people log in, so its sessions exist and can be compared.
+  await loginAs(app, SHOP_B.slug, SHOP_B.ownerUserId);
+  await loginAs(app, SHOP_B.slug, SHOP_B.staffUserId);
+
+  victimShopId = b.shopId;
+  victimIds.branch = b.branchId;
+  victimIds.owner = b.ownerId;
+  victimIds.staff = bStaff;
+  // Shop B's product, so a product id of another shop can be sent.
+  const [{ id: victimProduct }] = await asSuperuser(
+    "insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) select $1, 'Victim tea', id, 0, false from unit where shop_id = $1 and name = 'pcs' returning id",
+    [b.shopId],
+  );
+  const [{ id: victimVariant }] = await asSuperuser(
+    'insert into variant (shop_id, product_id, price, sort_order, barcode) values ($1, $2, 10, 1, $3) returning id',
+    [b.shopId, victimProduct, VICTIM_BARCODE],
+  );
+  // Shop B's batch, so a batch id of another shop can be sent.
+  const [{ id: victimList }] = await asSuperuser(
+    "insert into category (shop_id, name, sort_order) values ($1, 'Victim snacks', 1) returning id",
+    [b.shopId],
+  );
+  await asSuperuser("insert into product_photo (shop_id, product_id, bytes, type, version) values ($1, $2, $3, 'image/png', 7)", [
+    b.shopId,
+    victimProduct,
+    VICTIM_PHOTO,
+  ]);
+  victimIds.list = victimList as string;
+  const [{ id: victimUnit }] = await asSuperuser(
+    "insert into unit (shop_id, name, allows_decimals, sort_order) values ($1, 'Victim crate', true, 99) returning id",
+    [b.shopId],
+  );
+  const [{ id: victimReason }] = await asSuperuser(
+    "insert into stock_reason (shop_id, name, is_loss, sort_order) values ($1, 'Victim tally', false, 99) returning id",
+    [b.shopId],
+  );
+  // Distinctive settings for shop B: a response that carried them would show the 13.375 value.
+  await asSuperuser('update shop_settings set low_stock_level = 13.375, expiring_soon_days = 311, uses_options = false where shop_id = $1', [b.shopId]);
+  // Shop A's row is updated last, so an unscoped read returns shop B's row first.
+  await asSuperuser('update shop_settings set expiring_soon_days = 37 where shop_id = $1', [aShopId]);
+  victimIds.unit = victimUnit as string;
+  victimIds.reason = victimReason as string;
+  // Shop B's row goes in first and shop A's second, so a lookup that ignored the shop would find shop B's row first.
+  const requestScope = `POST /products ${aOwnerId} ${aBranchId}`;
+  await asSuperuser("insert into request_key (shop_id, key, scope, response) values ($1, $2, $3, $4::jsonb)", [
+    b.shopId,
+    VICTIM_REQUEST_KEY,
+    requestScope,
+    JSON.stringify({ id: VICTIM_REPLY }),
+  ]);
+  await asSuperuser("insert into request_key (shop_id, key, scope, response) values ($1, $2, $3, $4::jsonb)", [
+    aShopId,
+    VICTIM_REQUEST_KEY,
+    requestScope,
+    JSON.stringify({ id: A_REPLY }),
+  ]);
+  const [{ id: victimBatch }] = await asSuperuser(
+    'insert into stock_batch (shop_id, branch_id, variant_id, qty) values ($1, $2, $3, 4) returning id',
+    [b.shopId, b.branchId, victimVariant],
+  );
+  victimIds.product = victimProduct as string;
+  victimIds.variant = victimVariant as string;
+  // A label of shop B's product, so a label list that leaked it would show.
+  await asSuperuser(`update product set details = '[{"label": "Victim shelf", "value": "Hidden"}]' where id = $1`, [victimProduct]);
+  victimIds.batch = victimBatch as string;
+  // Shop B's customer, who owes it money.
+  const [{ id: victimCustomer }] = await asSuperuser("insert into customer (shop_id, phone, name) values ($1, $2, 'Victim Vale') returning id", [b.shopId, VICTIM_PHONE]);
+  const [{ id: victimEntry }] = await asSuperuser(
+    "insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor_name) values ($1, $2, $3, 'opening', 4321.09, '2026-01-05', 'x') returning id",
+    [b.shopId, victimCustomer, b.branchId],
+  );
+  victimIds.customer = victimCustomer as string;
+  victimIds.entry = victimEntry as string;
+  const [{ id: own }] = await asSuperuser("insert into customer (shop_id, phone, name) values ($1, '9000000001', 'Own') returning id", [a.shopId]);
+  aCustomerId = own as string;
+  // Shop B's bill, of today and of its own customer.
+  const [{ id: victimBill }] = await asSuperuser(
+    `insert into bill (shop_id, branch_id, number, invoice_type, bill_date, customer_id, customer_name, seller, prices_include_gst,
+       subtotal, discount, taxable, cgst, sgst, igst, round_off, total, short, actor_name)
+     values ($1, $2, 'QZX/N2627/0001', 'normal', '2026-01-05', $3, 'Victim Vale', '{}', true, 4321.09, 0, 4321.09, 0, 0, 0, 0, 4321.09, 0, 'x') returning id`,
+    [b.shopId, b.branchId, victimCustomer],
+  );
+  victimIds.bill = victimBill as string;
+  before = await snapshotVictim(b.shopId);
+  victimTokens = [
+    ['shop id', b.shopId],
+    ['shop slug', SHOP_B.slug],
+    ['shop name', SHOP_B.name],
+    ['tagline', SHOP_B.tagline],
+    ['branch id', b.branchId],
+    ['branch name', SHOP_B.branchName],
+    ['branch code', SHOP_B.branchCode],
+    ['address', SHOP_B.address],
+    ['phone', SHOP_B.phone],
+    ['GSTIN', SHOP_B.gstin],
+    ['owner id', b.ownerId],
+    ['owner name', SHOP_B.ownerName],
+    ['owner user ID', SHOP_B.ownerUserId],
+    ['staff id', bStaff],
+    ['staff name', SHOP_B.staffName],
+    ['staff user ID', SHOP_B.staffUserId],
+    ['log text', SHOP_B.logNote],
+    ['victim batch id', victimIds.batch],
+    ['victim product id', victimIds.product],
+    ['victim product name', 'Victim tea'],
+    ['victim detail label', 'Victim shelf'],
+    ['logo version', victimLogoVersion],
+    ['logo bytes (base64)', VICTIM_LOGO.toString('base64')],
+    ['victim list id', victimIds.list],
+    ['victim list name', 'Victim snacks'],
+    ['victim unit id', victimIds.unit],
+    ['victim unit name', 'Victim crate'],
+    ['victim reason id', victimIds.reason],
+    ['victim reason name', 'Victim tally'],
+    ['victim stored response', VICTIM_REPLY],
+    ['victim customer id', victimIds.customer],
+    ['victim customer name', 'Victim Vale'],
+    ['victim entry id', victimIds.entry],
+    ['victim bill id', victimIds.bill],
+    ['victim bill number', 'QZX/N2627/0001'],
+    ['victim balance', '4321.09'],
+    ['victim low stock level', '13.375'],
+    ['victim photo bytes (base64)', VICTIM_PHOTO.toString('base64')],
+    ...before.auth_user.map((row): [string, string] => ['login id', String(row.id)]),
+    ...before.auth_account.map((row): [string, string] => ['password hash', String(row.password)]),
+    ...before.auth_session.map((row): [string, string] => ['session token', String(row.token)]),
+  ];
+});
+
+afterAll(async () => {
+  await app?.close();
+  await closeDb();
+});
+
+// Every route that declares branch: true. Each case sends a branch the caller is not assigned to, as a staff member of branch 1.
+const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply>> = {
+  'POST /branch/status': (client, id) => client.post('/branch/status', { isOpen: false }, { 'x-branch-id': id }),
+  'POST /products': (client, id) => client.post('/products', productBody({ requestKey: randomUUID() }), { 'x-branch-id': id }),
+  'GET /products': (client, id) => client.get('/products?sort=name&offset=0', { 'x-branch-id': id }),
+  'GET /products/summary': (client, id) => client.get('/products/summary', { 'x-branch-id': id }),
+  'GET /product-details/labels': (client, id) => client.get('/product-details/labels', { 'x-branch-id': id }),
+  'GET /products/:id': (client, id) => client.get(`/products/${randomUUID()}`, { 'x-branch-id': id }),
+  'PUT /products/:id': (client, id) => client.put(`/products/${randomUUID()}`, productBody({ version: 0 }), { 'x-branch-id': id }),
+  'DELETE /products/:id': (client, id) => client.del(`/products/${randomUUID()}`, { 'x-branch-id': id }),
+  'GET /billing/products': (client, id) => client.get('/billing/products?offset=0', { 'x-branch-id': id }),
+  'GET /billing/scan': (client, id) => client.get('/billing/scan?barcode=1', { 'x-branch-id': id }),
+  'POST /billing/lines': (client, id) => client.post('/billing/lines', { variantIds: [] }, { 'x-branch-id': id }),
+  'POST /bills': (client, id) => client.post('/bills', billFor(randomUUID()), { 'x-branch-id': id }),
+  'POST /bills/search': (client, id) => client.post('/bills/search', {}, { 'x-branch-id': id }),
+  'GET /bills/summary': (client, id) => client.get('/bills/summary?date=2026-01-05', { 'x-branch-id': id }),
+  'GET /bills/:id': (client, id) => client.get(`/bills/${randomUUID()}`, { 'x-branch-id': id }),
+  'GET /bills/:id/cancel': (client, id) => client.get(`/bills/${randomUUID()}/cancel`, { 'x-branch-id': id }),
+  'POST /bills/:id/cancel': (client, id) =>
+    client.post(`/bills/${randomUUID()}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'keep', seenGiveBack: '0' }, { 'x-branch-id': id }),
+  'POST /stock/in': (client, id) =>
+    client.post('/stock/in', { requestKey: randomUUID(), variantId: randomUUID(), qty: '1', inPieces: false, expiryDate: null, source: '', notes: '' }, { 'x-branch-id': id }),
+  'POST /stock/out': (client, id) =>
+    client.post('/stock/out', { requestKey: randomUUID(), variantId: randomUUID(), qty: '1', inPieces: false, reasonId: randomUUID(), isLoss: false, notes: '' }, { 'x-branch-id': id }),
+  'POST /stock/shortage/clear': (client, id) =>
+    client.post('/stock/shortage/clear', { requestKey: randomUUID(), variantId: randomUUID(), notes: '', seen: { packs: '0', loose: '0' } }, { 'x-branch-id': id }),
+  'GET /products/:id/batches': (client, id) => client.get(`/products/${randomUUID()}/batches`, { 'x-branch-id': id }),
+  'GET /products/:id/history': (client, id) => client.get(`/products/${randomUUID()}/history`, { 'x-branch-id': id }),
+  'PATCH /stock/batches/:id': (client, id) => client.patch(`/stock/batches/${randomUUID()}`, { version: 0, expiryDate: null }, { 'x-branch-id': id }),
+  'POST /products/import/preview': (client, id) => client.post('/products/import/preview', 'Name,Unit,Sell price\nRice,pcs,10', { 'content-type': 'text/csv', 'x-branch-id': id }),
+  'POST /products/import': (client, id) =>
+    client.post(`/products/import?key=${randomUUID()}`, 'Name,Unit,Sell price\nRice,pcs,10', { 'content-type': 'text/csv', 'x-branch-id': id }),
+  'POST /customers/:id/payments': (client, id) =>
+    client.post(`/customers/${randomUUID()}/payments`, { requestKey: randomUUID(), amount: '1', method: 'cash' }, { 'x-branch-id': id }),
+  'POST /customers/:id/opening': (client, id) =>
+    client.post(`/customers/${randomUUID()}/opening`, { requestKey: randomUUID(), amount: '1', date: '2026-01-05' }, { 'x-branch-id': id }),
+  'POST /customers/:id/write-offs': (client, id) =>
+    client.post(`/customers/${randomUUID()}/write-offs`, { requestKey: randomUUID(), amount: '1', reason: 'x' }, { 'x-branch-id': id }),
+  'POST /customers/:id/refunds': (client, id) =>
+    client.post(`/customers/${randomUUID()}/refunds`, { requestKey: randomUUID(), amount: '1', method: 'cash' }, { 'x-branch-id': id }),
+  'POST /customers/:id/entries/:entryId/reverse': (client, id) =>
+    client.post(`/customers/${randomUUID()}/entries/${randomUUID()}/reverse`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': id }),
+  'POST /stock/batches/:id/write-off': (client, id) => client.post(`/stock/batches/${randomUUID()}/write-off`, { version: 0 }, { 'x-branch-id': id }),
+};
+
+describe('isolation across every shop route', () => {
+  it('has one case for every shop route, and every case has a route', () => {
+    expect(coverage(routes, CASES.map((c) => c.route))).toEqual({ uncovered: [], stale: [] });
+  });
+
+  it("gives every route with a parameter or wildcard a case that sends shop B's id, unless it is listed as naming no record", () => {
+    for (const r of routes.filter((r) => /[:*]/.test(r.url) && !isAutoHead(routes, r))) {
+      const key = `${r.method} ${r.url}`;
+      if (NAMES_NO_RECORD.includes(key)) continue;
+      const sends = CASES.filter((c) => c.route === key && c.victim !== undefined);
+      expect(sends.length, key).toBeGreaterThan(0);
+    }
+    // A listed route that no longer exists fails here, so the list cannot hide a route that was renamed or removed.
+    for (const key of NAMES_NO_RECORD) {
+      expect(routes.some((r) => `${r.method} ${r.url}` === key), `stale exemption ${key}`).toBe(true);
+    }
+  });
+
+  it("reads shop A's own settings, not shop B's", async () => {
+    const reply = await clients.owner.get('/shop/settings');
+    expect(JSON.parse(reply.body).expiringSoonDays).toBe(37);
+  });
+
+  it("replays shop A's own answer for a request key that shop B also stored", async () => {
+    const reply = await clients.owner.post('/products', { ...productBody(), requestKey: VICTIM_REQUEST_KEY }, { 'x-branch-id': aBranchId });
+    expect(reply.statusCode).toBe(201);
+    expect(JSON.parse(reply.body)).toEqual({ id: A_REPLY });
+  });
+
+  it('reports a shop route with no case, and a case with no route', async () => {
+    // A route added after buildApp is still collected, so a new route cannot skip the test.
+    const probeRoutes: Route[] = [];
+    const probe = await collectingApp(probeRoutes, silent());
+    try {
+      probe.get('/shop/probe-extra', { config: { access: 'shop' } }, async () => ({ ok: true }));
+      expect(coverage(probeRoutes, [...CASES.map((c) => c.route), 'PATCH /shop/ghost'])).toEqual({
+        uncovered: ['GET /shop/probe-extra'],
+        stale: ['PATCH /shop/ghost'],
+      });
+    } finally {
+      await probe.close();
+    }
+  });
+
+  it('has one branch case for every route that declares branch, and every case has a route', () => {
+    expect(coverage(routes.filter((r) => r.branch), Object.keys(BRANCH_CASES))).toEqual({ uncovered: [], stale: [] });
+  });
+
+  for (const [route, send] of Object.entries(BRANCH_CASES)) {
+    it(`${route} as shop A's manager refuses a branch the manager is not assigned to`, async () => {
+      const reply = await send(clients.manager, otherBranchId);
+      expect(reply.statusCode).toBe(403);
+      expect(JSON.parse(reply.body).error.code).toBe('BRANCH_NOT_ALLOWED');
+    });
+  }
+
+  for (const c of CASES) {
+    for (const run of c.runs) {
+      const name = `${c.route}${c.label ? ` (${c.label})` : ''} as shop A's ${run} leaks nothing of shop B`;
+      it(name, async () => {
+        const client = clients[run];
+        if (c.victim === undefined) {
+          const reply = await c.send(client, run, '');
+          expect(reply.statusCode).toBe(c.status);
+          expect(leaks(reply)).toEqual([]);
+          return;
+        }
+        const own = await c.send(client, run, victimIds[c.victim]);
+        const unknown = await c.send(client, run, randomUUID());
+        expect(own.statusCode).toBe(c.status);
+        expect(JSON.parse(own.body).error.code).toBe(c.code);
+        expect(leaks(own)).toEqual([]);
+        expect(leaks(unknown)).toEqual([]);
+        expect(refusal(own)).toEqual(refusal(unknown));
+      });
+    }
+  }
+
+  it("leaves shop B's rows and login rows exactly as they were", async () => {
+    expect(before.app_user).toHaveLength(2);
+    expect(before.auth_session.length).toBeGreaterThanOrEqual(2);
+    expect(before.shop[0].logo_version).not.toBeNull();
+    expect(await snapshotVictim(victimShopId)).toEqual(before);
+  });
+});
+
+// The stock routes with a branch header act on that branch and no other, even for an Owner assigned to both.
+describe("stock routes act in the header's branch", () => {
+  it('stock in and out, change of expiry, write-off and both reads touch only the branch the header names', async () => {
+    const [{ id: tea }] = await asSuperuser(
+      "insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) select $1, 'Header tea', id, 0, true from unit where shop_id = $1 and name = 'pcs' returning id",
+      [aShopId],
+    );
+    const [{ id: variant }] = await asSuperuser(
+      'insert into variant (shop_id, product_id, price, sort_order) values ($1, $2, 10, 1) returning id',
+      [aShopId, tea],
+    );
+    const [{ id: reason }] = await asSuperuser('select id from stock_reason where shop_id = $1 and not is_loss limit 1', [aShopId]);
+    const [{ id: mainBatch }] = await asSuperuser(
+      'insert into stock_batch (shop_id, branch_id, variant_id, qty, expiry_date) values ($1, $2, $3, 5, $4) returning id',
+      [aShopId, aBranchId, variant, '2027-05-01'],
+    );
+    const [{ id: otherBatch }] = await asSuperuser(
+      'insert into stock_batch (shop_id, branch_id, variant_id, qty, expiry_date) values ($1, $2, $3, 7, $4) returning id',
+      [aShopId, otherBranchId, variant, '2027-06-01'],
+    );
+    const owner = clients.owner;
+    const header = { 'x-branch-id': otherBranchId };
+    const packsIn = async (branch: string) =>
+      (await asSuperuser('select qty::text as packs from stock_batch where variant_id = $1 and branch_id = $2 order by expiry_date', [variant, branch])).map((r) => r.packs);
+
+    const listed = await owner.get(`/products/${tea}/batches`, header);
+    expect(listed.statusCode).toBe(200);
+    expect(JSON.parse(listed.body).items.map((b: { id: string }) => b.id)).toEqual([otherBatch]);
+
+    const added = await owner.post('/stock/in', { requestKey: randomUUID(), variantId: variant, qty: '1', inPieces: false, expiryDate: '2027-06-01', source: '', notes: '' }, header);
+    expect(added.statusCode).toBe(200);
+    expect(JSON.parse(added.body).stock).toEqual({ packs: '8', loose: '0' });
+    expect(await packsIn(aBranchId)).toEqual(['5.000']);
+
+    const taken = await owner.post('/stock/out', { requestKey: randomUUID(), variantId: variant, qty: '2', inPieces: false, reasonId: reason, isLoss: false, notes: '' }, header);
+    expect(taken.statusCode).toBe(200);
+    expect(await packsIn(aBranchId)).toEqual(['5.000']);
+
+    const version = async () => (await asSuperuser('select version from stock_batch where id = $1', [otherBatch]))[0]!.version;
+    const moved = await owner.patch(`/stock/batches/${otherBatch}`, { version: await version(), expiryDate: '2027-07-01' }, header);
+    expect(moved.statusCode).toBe(204);
+    const [{ expiry_date: changed }] = await asSuperuser('select expiry_date::text from stock_batch where id = $1', [otherBatch]);
+    expect(changed).toBe('2027-07-01');
+    const [{ expiry_date: untouched }] = await asSuperuser('select expiry_date::text from stock_batch where id = $1', [mainBatch]);
+    expect(untouched).toBe('2027-05-01');
+
+    const written = await owner.post(`/stock/batches/${otherBatch}/write-off`, { version: await version() }, header);
+    expect(written.statusCode).toBe(204);
+    expect(await packsIn(aBranchId)).toEqual(['5.000']);
+
+    const log = await owner.get(`/products/${tea}/history`, header);
+    const rows = JSON.parse(log.body).items as { type: string }[];
+    expect(rows.map((r) => r.type)).toEqual(['write_off', 'expiry_change', 'out', 'in']);
+    const mainLog = JSON.parse((await owner.get(`/products/${tea}/history`, { 'x-branch-id': aBranchId })).body).items;
+    expect(mainLog).toEqual([]);
+  });
+});
+
+// The product list, its summary and its labels read the branch the header names, and nothing else.
+describe("product list routes act in the header's branch", () => {
+  it('a product stocked only in the other branch shows there and nowhere else', async () => {
+    const [{ id: variant }] = await asSuperuser(
+      `with p as (
+         insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry, details)
+         select $1, 'Branch list tea', id, 0, false, '[{"label": "Blend", "value": "x"}]' from unit where shop_id = $1 and name = 'pcs'
+         returning id)
+       insert into variant (shop_id, product_id, price, sort_order) select $1, p.id, 10, 1 from p returning id`,
+      [aShopId],
+    );
+    const owner = clients.owner;
+    const main = { 'x-branch-id': aBranchId };
+    const other = { 'x-branch-id': otherBranchId };
+    const summary = async (header: Record<string, string>) => JSON.parse((await owner.get('/products/summary', header)).body);
+    const beforeMain = await summary(main);
+    const beforeOther = await summary(other);
+
+    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, qty) values ($1, $2, $3, 8)', [aShopId, otherBranchId, variant]);
+
+    const listed = async (header: Record<string, string>) => {
+      const r = await owner.get('/products?search=Branch%20list%20tea&sort=name&offset=0', header);
+      expect(r.statusCode).toBe(200);
+      return JSON.parse(r.body).items[0] as { variants: { stock: { packs: string }; status: string }[] };
+    };
+    expect(await listed(other)).toMatchObject({ variants: [{ stock: { packs: '8' }, status: 'ok' }] });
+    expect(await listed(main)).toMatchObject({ variants: [{ stock: { packs: '0' }, status: 'out' }] });
+
+    const afterMain = await summary(main);
+    const afterOther = await summary(other);
+    expect(parseMoney(afterOther.stockValue) - parseMoney(beforeOther.stockValue)).toBe(8000n);
+    expect(afterMain.stockValue).toBe(beforeMain.stockValue);
+    // The product had no stock, so it was out in both branches. Stock in the other branch makes it ok there only.
+    expect(afterOther.lowOrOut - beforeOther.lowOrOut).toBe(-1);
+    expect(afterMain.lowOrOut - beforeMain.lowOrOut).toBe(0);
+
+    const labels = await owner.get('/product-details/labels', other);
+    expect(JSON.parse(labels.body).items).toContain('Blend');
+  });
+});

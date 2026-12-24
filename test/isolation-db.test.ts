@@ -1,0 +1,721 @@
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { eq, sql } from 'drizzle-orm';
+import { ROW_LOCK } from '../src/auth/credentials.ts';
+import { asAuth, authDb, closeDb, withPlatform, withShop } from '../src/db/client.ts';
+import { activityLog, appUser, authUser, branch, shop, userBranch } from '../src/db/schema.ts';
+import { asSuperuser, rawAppQuery, rejectionText, resetDb, seedShop, seedStaff } from './helpers.ts';
+
+afterAll(closeDb);
+
+let a: Awaited<ReturnType<typeof seedShop>>;
+let b: Awaited<ReturnType<typeof seedShop>>;
+
+beforeEach(async () => {
+  await resetDb();
+  a = await seedShop('shop-a');
+  b = await seedShop('shop-b');
+});
+
+describe('shop isolation in the database', () => {
+  it("returns only the current shop's rows with no filter", async () => {
+    const rows = await withShop(a.shopId, (tx) => tx.select().from(branch));
+    expect(rows.map((r) => r.shopId)).toEqual([a.shopId]);
+  });
+
+  it('returns nothing when no shop is set', async () => {
+    expect(await rawAppQuery('select * from branch')).toHaveLength(0);
+  });
+
+  it('does not leak the shop to the next transaction on the same connection', async () => {
+    const inside = await withShop(a.shopId, async (tx) => {
+      const rows = await tx.select().from(branch);
+      const pid = await tx.execute(sql`select pg_backend_pid() as pid`);
+      return { visible: rows.length, pid: pid.rows[0].pid };
+    });
+    expect(inside.visible).toBe(1);
+
+    const [after] = await rawAppQuery(
+      'select pg_backend_pid() as pid, (select count(*)::int from branch) as visible',
+    );
+    expect(after.pid).toBe(inside.pid);
+    expect(after.visible).toBe(0);
+  });
+
+  it('cannot insert a row for another shop', async () => {
+    const error = await rejectionText(
+      withShop(a.shopId, (tx) =>
+        tx.insert(branch).values({ shopId: b.shopId, name: 'Stolen', code: 'ST' }),
+      ),
+    );
+    expect(error).toMatch(/row-level security/);
+  });
+
+  it("cannot point user_branch at another shop's branch", async () => {
+    const error = await rejectionText(
+      withShop(a.shopId, (tx) =>
+        tx.insert(userBranch).values({ shopId: a.shopId, userId: a.ownerId, branchId: b.branchId }),
+      ),
+    );
+    expect(error).toMatch(/foreign key/);
+  });
+
+  it('cannot read auth tables as the shop role', async () => {
+    const error = await rejectionText(withShop(a.shopId, (tx) => tx.select().from(authUser)));
+    expect(error).toMatch(/permission denied/);
+  });
+
+  it('can write auth tables inside asAuth and loses access after it', async () => {
+    await withShop(a.shopId, async (tx) => {
+      await asAuth(tx, () =>
+        tx.insert(authUser).values({ name: 'Inside', email: 'inside@example.test' }),
+      );
+      const error = await rejectionText(
+        tx.transaction((inner) => inner.select().from(authUser)),
+      );
+      expect(error).toMatch(/permission denied/);
+    });
+
+    const rows = await authDb.select().from(authUser).where(eq(authUser.email, 'inside@example.test'));
+    expect(rows).toHaveLength(1);
+  });
+
+  it('rolls back asAuth writes when the transaction throws', async () => {
+    await expect(
+      withShop(a.shopId, async (tx) => {
+        await asAuth(tx, () =>
+          tx.insert(authUser).values({ name: 'Ghost', email: 'ghost@example.test' }),
+        );
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+
+    const rows = await authDb.select().from(authUser).where(eq(authUser.email, 'ghost@example.test'));
+    expect(rows).toHaveLength(0);
+  });
+
+  it('restores the shop role when a caught error leaves asAuth inside the same transaction', async () => {
+    await withShop(a.shopId, async (tx) => {
+      const thrown = await asAuth(tx, async () => {
+        await tx.insert(authUser).values({ name: 'Caught', email: 'caught@example.test' });
+        throw new Error('plain failure');
+      }).then(() => null, (error: Error) => error);
+      expect(thrown?.message).toBe('plain failure');
+
+      const [{ who }] = (await tx.execute(sql`select current_user as who`)).rows as { who: string }[];
+      expect(who).toBe('vyom_app');
+
+      const rows = await tx.select().from(branch);
+      expect(rows.map((r) => r.shopId)).toEqual([a.shopId]);
+
+      const error = await rejectionText(tx.transaction((inner) => inner.select().from(authUser)));
+      expect(error).toMatch(/permission denied/);
+    });
+
+    const rows = await authDb.select().from(authUser).where(eq(authUser.email, 'caught@example.test'));
+    expect(rows).toHaveLength(0);
+  });
+
+  it('cannot change shop.status or shop.slug as the shop role', async () => {
+    const status = await rejectionText(
+      withShop(a.shopId, (tx) => tx.update(shop).set({ status: 'suspended' }).where(eq(shop.id, a.shopId))),
+    );
+    expect(status).toMatch(/permission denied/);
+
+    const slug = await rejectionText(
+      withShop(a.shopId, (tx) => tx.update(shop).set({ slug: 'renamed' }).where(eq(shop.id, a.shopId))),
+    );
+    expect(slug).toMatch(/permission denied/);
+  });
+
+  it('cannot update or delete activity_log as the shop role', async () => {
+    await withShop(a.shopId, (tx) =>
+      tx.insert(activityLog).values({ shopId: a.shopId, actor: a.ownerId, type: 'test' }),
+    );
+
+    const update = await rejectionText(
+      withShop(a.shopId, (tx) => tx.update(activityLog).set({ type: 'changed' })),
+    );
+    expect(update).toMatch(/permission denied/);
+
+    const remove = await rejectionText(withShop(a.shopId, (tx) => tx.delete(activityLog)));
+    expect(remove).toMatch(/permission denied/);
+  });
+
+  const forbiddenColumns: [string, () => Record<string, unknown>][] = [
+    ['role', () => ({ role: 'Staff' })],
+    ['user_id', () => ({ userId: 'hijacked' })],
+    ['shop_id', () => ({ shopId: b.shopId })],
+    ['auth_user_id', () => ({ authUserId: randomUUID() })],
+  ];
+  for (const [column, change] of forbiddenColumns) {
+    it(`cannot change ${column} on app_user as the shop role`, async () => {
+      const error = await rejectionText(
+        withShop(a.shopId, (tx) => tx.update(appUser).set(change()).where(eq(appUser.id, a.ownerId))),
+      );
+      expect(error).toMatch(/permission denied/);
+    });
+  }
+
+  it('can change the columns staff routes write on app_user as the shop role', async () => {
+    const [row] = await withShop(a.shopId, (tx) =>
+      tx
+        .update(appUser)
+        .set({ name: 'Renamed', perms: ['bill.create'], mustChangePassword: true, archivedAt: new Date(), archivedBy: a.ownerId })
+        .where(eq(appUser.id, a.ownerId))
+        .returning(),
+    );
+    expect(row).toMatchObject({ name: 'Renamed', perms: ['bill.create'], mustChangePassword: true, archivedBy: a.ownerId });
+    expect(row.archivedAt).toBeInstanceOf(Date);
+  });
+
+  it('still lets the shop role lock an app_user row for update', async () => {
+    const [row] = await withShop(a.shopId, (tx) =>
+      tx.select({ id: appUser.id }).from(appUser).where(eq(appUser.id, a.ownerId)).for(ROW_LOCK),
+    );
+    expect(row.id).toBe(a.ownerId);
+  });
+
+  it('keeps the log and clears actor when a user is deleted', async () => {
+    await withShop(a.shopId, async (tx) => {
+      await tx.insert(activityLog).values({ shopId: a.shopId, actor: a.ownerId, type: 'shop.created' });
+      await tx.delete(appUser).where(eq(appUser.id, a.ownerId));
+    });
+
+    const logs = await withShop(a.shopId, (tx) => tx.select().from(activityLog));
+    expect(logs).toHaveLength(1);
+    expect(logs[0].actor).toBeNull();
+  });
+
+  it('allows one Owner per shop and the same user_id in two shops', async () => {
+    // Both seeded shops already have an Owner with user_id 'owner'.
+    const owners = await withPlatform((tx) =>
+      tx.select({ shopId: appUser.shopId }).from(appUser).where(eq(appUser.userId, 'owner')),
+    );
+    expect(owners.map((o) => o.shopId).sort()).toEqual([a.shopId, b.shopId].sort());
+
+    const error = await rejectionText(
+      withShop(a.shopId, async (tx) => {
+        const authUserId = await asAuth(tx, async () => {
+          const [row] = await tx
+            .insert(authUser)
+            .values({ name: 'Second', email: 'second@example.test' })
+            .returning({ id: authUser.id });
+          return row.id;
+        });
+        await tx.insert(appUser).values({
+          shopId: a.shopId,
+          authUserId,
+          userId: 'second',
+          name: 'Second owner',
+          role: 'Owner',
+        });
+      }),
+    );
+    expect(error).toMatch(/one_owner_per_shop/);
+  });
+});
+
+// Counts and names of shop B's rows, read past row-level security, so a change by shop A shows up.
+async function victimState(shopId: string) {
+  const [row] = await asSuperuser(
+    `select
+       (select count(*)::int from shop where id = $1) as shops,
+       (select count(*)::int from branch where shop_id = $1) as branches,
+       (select count(*)::int from app_user where shop_id = $1) as users,
+       (select count(*)::int from user_branch where shop_id = $1) as assignments,
+       (select count(*)::int from activity_log where shop_id = $1) as logs,
+       (select string_agg(name, ',' order by name) from shop where id = $1) as shop_names,
+       (select string_agg(name, ',' order by name) from branch where shop_id = $1) as branch_names,
+       (select string_agg(name, ',' order by name) from app_user where shop_id = $1) as user_names`,
+    [shopId],
+  );
+  return row;
+}
+
+describe('each table with row-level security', () => {
+  beforeEach(async () => {
+    // user_branch and activity_log need a row in each shop before the checks mean anything.
+    await seedStaff(a.shopId, { userId: 'a-staff', branchIds: [a.branchId] });
+    await seedStaff(b.shopId, { userId: 'b-staff', branchIds: [b.branchId] });
+    await withShop(a.shopId, (tx) => tx.insert(activityLog).values({ shopId: a.shopId, actor: a.ownerId, type: 'test' }));
+    await withShop(b.shopId, (tx) => tx.insert(activityLog).values({ shopId: b.shopId, actor: b.ownerId, type: 'test' }));
+  });
+
+  it('shows shop A only its own rows in each table', async () => {
+    const seen = await withShop(a.shopId, async (tx) => ({
+      shop: (await tx.select().from(shop)).map((r) => r.id),
+      branch: (await tx.select().from(branch)).map((r) => r.shopId),
+      app_user: (await tx.select().from(appUser)).map((r) => r.shopId),
+      user_branch: (await tx.select().from(userBranch)).map((r) => r.shopId),
+      activity_log: (await tx.select().from(activityLog)).map((r) => r.shopId),
+    }));
+    for (const [table, shopIds] of Object.entries(seen)) {
+      expect(shopIds.length, table).toBeGreaterThan(0);
+      expect(shopIds.filter((id) => id !== a.shopId), table).toEqual([]);
+    }
+  });
+
+  it('shows nothing in any of them when no shop is set', async () => {
+    for (const table of ['shop', 'branch', 'app_user', 'user_branch', 'activity_log']) {
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+  });
+
+  it("updating shop B's rows affects nothing, where the role may update at all", async () => {
+    const before = await victimState(b.shopId);
+
+    const shopRows = await withShop(a.shopId, (tx) =>
+      tx.update(shop).set({ name: 'Hijacked' }).where(eq(shop.id, b.shopId)).returning(),
+    );
+    const branchRows = await withShop(a.shopId, (tx) =>
+      tx.update(branch).set({ name: 'Hijacked' }).where(eq(branch.id, b.branchId)).returning(),
+    );
+    const userRows = await withShop(a.shopId, (tx) =>
+      tx.update(appUser).set({ name: 'Hijacked' }).where(eq(appUser.shopId, b.shopId)).returning(),
+    );
+    expect({ shopRows, branchRows, userRows }).toEqual({ shopRows: [], branchRows: [], userRows: [] });
+
+    // The shop role has no UPDATE on these, so the statement is refused before any row is looked at.
+    const assignments = await rejectionText(
+      withShop(a.shopId, (tx) => tx.update(userBranch).set({ branchId: a.branchId }).where(eq(userBranch.shopId, b.shopId))),
+    );
+    expect(assignments).toMatch(/permission denied/);
+    const logs = await rejectionText(
+      withShop(a.shopId, (tx) => tx.update(activityLog).set({ type: 'changed' }).where(eq(activityLog.shopId, b.shopId))),
+    );
+    expect(logs).toMatch(/permission denied/);
+
+    expect(await victimState(b.shopId)).toEqual(before);
+  });
+
+  it("deleting shop B's rows affects nothing, where the role may delete at all", async () => {
+    const before = await victimState(b.shopId);
+
+    const userRows = await withShop(a.shopId, (tx) => tx.delete(appUser).where(eq(appUser.shopId, b.shopId)).returning());
+    const assignmentRows = await withShop(a.shopId, (tx) =>
+      tx.delete(userBranch).where(eq(userBranch.shopId, b.shopId)).returning(),
+    );
+    expect({ userRows, assignmentRows }).toEqual({ userRows: [], assignmentRows: [] });
+
+    // The shop role has no DELETE on these, so the statement is refused before any row is looked at.
+    for (const [table, remove] of [
+      ['shop', () => withShop(a.shopId, (tx) => tx.delete(shop).where(eq(shop.id, b.shopId)))],
+      ['branch', () => withShop(a.shopId, (tx) => tx.delete(branch).where(eq(branch.shopId, b.shopId)))],
+      ['activity_log', () => withShop(a.shopId, (tx) => tx.delete(activityLog).where(eq(activityLog.shopId, b.shopId)))],
+    ] as const) {
+      expect(await rejectionText(remove()), table).toMatch(/permission denied/);
+    }
+
+    expect(await victimState(b.shopId)).toEqual(before);
+  });
+});
+
+// Starter lists, products, stock and the rest, written as raw SQL so the rules are checked without the ORM.
+const NEW_SHOP_TABLES = [
+  'shop_settings', 'category', 'unit', 'stock_reason', 'product', 'variant', 'product_photo',
+  'stock', 'stock_batch', 'stock_movement', 'request_key',
+];
+
+// Writes one product, a variant, a photo, a batch and a movement as the shop itself. Returns the ids.
+async function seedProducts(shopId: string, branchId: string, name = 'Tea', categoryName = 'Snacks') {
+  return withShop(shopId, async (tx) => {
+    const one = async (text: ReturnType<typeof sql>) => (await tx.execute(text)).rows[0] as Record<string, string>;
+    const product = await one(sql`
+      insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry)
+      values (${shopId}, ${name}, (select id from unit where shop_id = ${shopId} and name = 'pcs'), 5, false)
+      returning id`);
+    const variant = await one(sql`
+      insert into variant (shop_id, product_id, price, sort_order) values (${shopId}, ${product.id}, 10, 1) returning id`);
+    await tx.execute(sql`
+      insert into product_photo (shop_id, product_id, bytes, type, version)
+      values (${shopId}, ${product.id}, ${Buffer.from('png')}, 'image/png', 1)`);
+    await tx.execute(sql`insert into stock (shop_id, branch_id, variant_id) values (${shopId}, ${branchId}, ${variant.id})`);
+    await tx.execute(sql`
+      insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty)
+      values (${shopId}, ${branchId}, ${variant.id}, 2, 0)`);
+    const movement = await one(sql`
+      insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name)
+      values (${shopId}, ${branchId}, ${variant.id}, 'opening', 2, 'Owner') returning id`);
+    await tx.execute(sql`insert into category (shop_id, name, sort_order) values (${shopId}, ${categoryName}, 1)`);
+    await tx.execute(sql`insert into request_key (shop_id, key, scope, response) values (${shopId}, gen_random_uuid(), 'stock.in', '{}')`);
+    return { productId: product.id, variantId: variant.id, movementId: movement.id };
+  });
+}
+
+describe('starter lists, products and stock with row-level security', () => {
+  let aProduct: Awaited<ReturnType<typeof seedProducts>>;
+  let bProduct: Awaited<ReturnType<typeof seedProducts>>;
+
+  beforeEach(async () => {
+    aProduct = await seedProducts(a.shopId, a.branchId);
+    bProduct = await seedProducts(b.shopId, b.branchId);
+  });
+
+  it("shows each new table only the current shop's rows, and none with no shop set", async () => {
+    for (const table of NEW_SHOP_TABLES) {
+      const shopIds = await withShop(a.shopId, async (tx) =>
+        (await tx.execute(sql.raw(`select shop_id from ${table}`))).rows.map((r) => r.shop_id),
+      );
+      expect(shopIds.length, table).toBeGreaterThan(0);
+      expect(shopIds.filter((id) => id !== a.shopId), table).toEqual([]);
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+  });
+
+  it("refuses a variant, batch or movement that points at another shop's row", async () => {
+    const variant = await rejectionText(
+      withShop(a.shopId, (tx) =>
+        tx.execute(sql`insert into variant (shop_id, product_id, price, sort_order) values (${a.shopId}, ${bProduct.productId}, 1, 1)`),
+      ),
+    );
+    expect(variant).toMatch(/foreign key/);
+
+    const batch = await rejectionText(
+      withShop(a.shopId, (tx) =>
+        tx.execute(sql`
+          insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty)
+          values (${a.shopId}, ${a.branchId}, ${bProduct.variantId}, 1, 0)`),
+      ),
+    );
+    expect(batch).toMatch(/foreign key/);
+
+    const movement = await rejectionText(
+      withShop(a.shopId, (tx) =>
+        tx.execute(sql`
+          insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name)
+          values (${a.shopId}, ${b.branchId}, ${aProduct.variantId}, 'opening', 1, 'Owner')`),
+      ),
+    );
+    expect(movement).toMatch(/foreign key/);
+
+    const otherShopRow = await rejectionText(
+      withShop(a.shopId, (tx) =>
+        tx.execute(sql`insert into category (shop_id, name, sort_order) values (${b.shopId}, 'Stolen', 1)`),
+      ),
+    );
+    expect(otherShopRow).toMatch(/row-level security/);
+  });
+
+  it('keeps a movement and clears only its actor when that person is deleted', async () => {
+    await withShop(a.shopId, (tx) =>
+      tx.execute(sql`
+        insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor, actor_name)
+        values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, 'in', 1, ${a.ownerId}, 'Owner')`),
+    );
+    await withShop(a.shopId, (tx) => tx.execute(sql`delete from app_user where id = ${a.ownerId}`));
+
+    const rows = await asSuperuser('select actor, actor_name from stock_movement where shop_id = $1 order by created_at', [a.shopId]);
+    // Both movements remain, with the name copied at the time and no actor.
+    expect(rows).toEqual([
+      { actor: null, actor_name: 'Owner' },
+      { actor: null, actor_name: 'Owner' },
+    ]);
+  });
+
+  it('refuses to update or delete a movement as vyom_app', async () => {
+    const update = await rejectionText(
+      withShop(a.shopId, (tx) => tx.execute(sql`update stock_movement set notes = 'changed'`)),
+    );
+    expect(update).toMatch(/permission denied/);
+
+    const remove = await rejectionText(withShop(a.shopId, (tx) => tx.execute(sql`delete from stock_movement`)));
+    expect(remove).toMatch(/permission denied/);
+  });
+
+  // Each case is built when it runs: the product ids exist only after beforeEach.
+  const badRows: [string, () => ReturnType<typeof sql>][] = [
+    ['a product with no unit unless it is archived', () => sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'No unit', null, 5, false)`],
+    ['a stock batch with a negative quantity', () => sql`insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, -1, 0)`],
+    ['a stock-in movement of zero', () => sql`insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, 'in', 0, 'Owner')`],
+    ['a movement type the design does not list', () => sql`insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, 'transfer', 1, 'Owner')`],
+    ['a GST rate above 40', () => sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Too taxed', (select id from unit where shop_id = ${a.shopId} and name = 'pcs'), 41, false)`],
+    ['a photo that is not PNG, JPEG or WebP', () => sql`insert into product_photo (shop_id, product_id, bytes, type, version) values (${a.shopId}, ${aProduct.productId}, ${Buffer.from('gif')}, 'image/gif', 1)`],
+    ['a stock batch with a NaN quantity', () => sql`insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, 'NaN', 0)`],
+    ['a variant with a NaN price', () => sql`insert into variant (shop_id, product_id, price, sort_order) values (${a.shopId}, ${aProduct.productId}, 'NaN', 2)`],
+  ];
+  it.each(badRows)('refuses %s', async (_, build) => {
+    const error = await rejectionText(withShop(a.shopId, (tx) => tx.execute(build())));
+    expect(error).toMatch(/check constraint/);
+  });
+
+  it('refuses to archive a product without clearing its category, unit, pack and piece unit', async () => {
+    const error = await rejectionText(
+      withShop(a.shopId, (tx) => tx.execute(sql`update product set archived_at = now() where id = ${aProduct.productId}`)),
+    );
+    expect(error).toMatch(/product_archive_check/);
+  });
+
+  it("refuses another shop's branch, variant, category, unit, piece unit or product on the new tables", async () => {
+    const [{ id: bUnit }] = await asSuperuser("select id from unit where shop_id = $1 and name = 'pcs'", [b.shopId]);
+    const [{ id: bCategory }] = await asSuperuser('select id from category where shop_id = $1 limit 1', [b.shopId]);
+    const cases: [string, ReturnType<typeof sql>][] = [
+      ["a stock row with another shop's variant", sql`insert into stock (shop_id, branch_id, variant_id) values (${a.shopId}, ${a.branchId}, ${bProduct.variantId})`],
+      ["a stock row with another shop's branch", sql`insert into stock (shop_id, branch_id, variant_id) values (${a.shopId}, ${b.branchId}, ${aProduct.variantId})`],
+      ["a batch with another shop's branch", sql`insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values (${a.shopId}, ${b.branchId}, ${aProduct.variantId}, 1, 0)`],
+      ["a product with another shop's category", sql`insert into product (shop_id, name, category_id, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Other category', ${bCategory}, (select id from unit where shop_id = ${a.shopId} and name = 'pcs'), 5, false)`],
+      ["a product with another shop's unit", sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Other unit', ${bUnit}, 5, false)`],
+      ["a product with another shop's piece unit", sql`insert into product (shop_id, name, unit_id, pack_size, piece_unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Other piece', (select id from unit where shop_id = ${a.shopId} and name = 'box'), 10, ${bUnit}, 5, false)`],
+      ["a photo of another shop's product", sql`insert into product_photo (shop_id, product_id, bytes, type, version) values (${a.shopId}, ${bProduct.productId}, ${Buffer.from('png')}, 'image/png', 1)`],
+    ];
+    for (const [what, text] of cases) {
+      expect(await rejectionText(withShop(a.shopId, (tx) => tx.execute(text))), what).toMatch(/foreign key/);
+    }
+  });
+
+  it('refuses a second live product with the same name, ignoring case and outer spaces, until the first is archived', async () => {
+    const duplicate = sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, '  tea ', (select id from unit where shop_id = ${a.shopId} and name = 'pcs'), 5, false)`;
+    expect(await rejectionText(withShop(a.shopId, (tx) => tx.execute(duplicate)))).toMatch(/product_shop_name_key/);
+
+    await withShop(a.shopId, (tx) =>
+      tx.execute(sql`update product set archived_at = now(), unit_id = null where id = ${aProduct.productId}`),
+    );
+    await withShop(a.shopId, (tx) => tx.execute(duplicate));
+  });
+});
+
+// ─── Customers and bills ────────────────────────────────────────────────────
+const BILLING_TABLES = ['customer', 'bill', 'bill_line', 'bill_payment', 'customer_entry', 'bill_counter'] as const;
+
+const billSql = (shopId: string, branchId: string, number: string, customerId: string | null = null) => sql`
+  insert into bill (shop_id, branch_id, number, invoice_type, bill_date, customer_id, seller, prices_include_gst,
+    subtotal, discount, taxable, cgst, sgst, igst, round_off, total, short, actor_name)
+  values (${shopId}, ${branchId}, ${number}, 'normal', '2026-12-24', ${customerId}, '{}', true, 10, 0, 10, 0, 0, 0, 0, 10, 0, 'Owner')
+  returning id`;
+
+const lineSql = (shopId: string, branchId: string, billId: string, variantId: string, unitId: string, lineNo = 1) => sql`
+  insert into bill_line (shop_id, branch_id, bill_id, bill_at, line_no, variant_id, name, unit_name, in_pieces, qty, price,
+    gst_rate, amount, line_discount, bill_discount, taxable, cgst, sgst, igst, total, counted, unit_id)
+  values (${shopId}, ${branchId}, ${billId}, now(), ${lineNo}, ${variantId}, 'Tea', 'pcs', false, 1, 10,
+    0, 10, 0, 0, 10, 0, 0, 0, 10, true, ${unitId})`;
+
+const entrySql = (shopId: string, branchId: string, customerId: string, type: string, amount: string, more: { reverses?: string; receiptNo?: string; billId?: string } = {}) => sql`
+  insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor_name, reverses, receipt_no, bill_id)
+  values (${shopId}, ${customerId}, ${branchId}, ${type}, ${amount}, '2026-12-24', 'Owner', ${more.reverses ?? null}, ${more.receiptNo ?? null}, ${more.billId ?? null})
+  returning id`;
+
+async function seedBilling(shopId: string, branchId: string) {
+  const product = await seedProducts(shopId, branchId, 'Soap', 'Cleaning');
+  return withShop(shopId, async (tx) => {
+    const one = async (text: ReturnType<typeof sql>) => (await tx.execute(text)).rows[0] as Record<string, string>;
+    const [{ id: unitId }] = (await tx.execute(sql`select id from unit where shop_id = ${shopId} and name = 'pcs'`)).rows as { id: string }[];
+    const customer = await one(sql`insert into customer (shop_id, phone, name) values (${shopId}, '9876543210', 'Asha') returning id`);
+    const bill = await one(billSql(shopId, branchId, 'MN/N2627/0001', customer.id));
+    await tx.execute(lineSql(shopId, branchId, bill.id, product.variantId, unitId));
+    await tx.execute(sql`insert into bill_payment (shop_id, bill_id, method, amount) values (${shopId}, ${bill.id}, 'udhaar', 10)`);
+    const entry = await one(entrySql(shopId, branchId, customer.id, 'bill', '10', { billId: bill.id }));
+    await tx.execute(sql`insert into bill_counter (shop_id, branch_id, series, year, next_no) values (${shopId}, ${branchId}, 'normal', 2026, 2)`);
+    return { customerId: customer.id, billId: bill.id, entryId: entry.id, variantId: product.variantId, productId: product.productId, unitId };
+  });
+}
+
+describe('customers and bills with row-level security', () => {
+  let mine: Awaited<ReturnType<typeof seedBilling>>;
+  let theirs: Awaited<ReturnType<typeof seedBilling>>;
+
+  beforeEach(async () => {
+    mine = await seedBilling(a.shopId, a.branchId);
+    theirs = await seedBilling(b.shopId, b.branchId);
+  });
+
+  const run = (text: ReturnType<typeof sql>) => withShop(a.shopId, async (tx) => (await tx.execute(text)).rows);
+  const refused = (text: ReturnType<typeof sql>) => rejectionText(run(text));
+  const theirRows = async () => {
+    const rows: Record<string, unknown[]> = {};
+    for (const table of BILLING_TABLES) rows[table] = await asSuperuser(`select * from ${table} where shop_id = $1`, [b.shopId]);
+    return rows;
+  };
+
+  it('shows only the current shop in all six tables, and nothing with no shop set', async () => {
+    for (const table of BILLING_TABLES) {
+      const shopIds = (await run(sql.raw(`select shop_id from ${table}`))).map((r) => r.shop_id);
+      expect(shopIds, table).toEqual([a.shopId]);
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+  });
+
+  it("changes and deletes nothing of another shop's rows", async () => {
+    const before = await theirRows();
+
+    expect(await run(sql`update customer set name = 'Hijacked' where shop_id = ${b.shopId} returning id`)).toEqual([]);
+    expect(await run(sql`update bill set cancelled_reason = 'Hijacked' where shop_id = ${b.shopId} returning id`)).toEqual([]);
+    expect(await run(sql`update bill_counter set next_no = 99 where shop_id = ${b.shopId} returning shop_id`)).toEqual([]);
+    for (const table of BILLING_TABLES) {
+      expect(await refused(sql.raw(`delete from ${table}`)), table).toMatch(/permission denied/);
+    }
+
+    expect(await theirRows()).toEqual(before);
+  });
+
+  it("inserts nothing as another shop, or pointing at another shop's rows", async () => {
+    const asThem: [string, ReturnType<typeof sql>][] = [
+      ['customer', sql`insert into customer (shop_id, phone) values (${b.shopId}, '9000000000')`],
+      ['bill', billSql(b.shopId, b.branchId, 'X/1')],
+      ['bill_line', lineSql(b.shopId, b.branchId, theirs.billId, theirs.variantId, theirs.unitId, 2)],
+      ['bill_payment', sql`insert into bill_payment (shop_id, bill_id, method, amount) values (${b.shopId}, ${theirs.billId}, 'cash', 1)`],
+      ['customer_entry', entrySql(b.shopId, b.branchId, theirs.customerId, 'payment', '-1')],
+      ['bill_counter', sql`insert into bill_counter (shop_id, branch_id, series, year, next_no) values (${b.shopId}, ${b.branchId}, 'gst', 2026, 1)`],
+    ];
+    for (const [table, text] of asThem) expect(await refused(text), table).toMatch(/row-level security/);
+
+    const atThem: [string, ReturnType<typeof sql>][] = [
+      ['a bill in their branch', billSql(a.shopId, b.branchId, 'X/2')],
+      ['a bill for their customer', billSql(a.shopId, a.branchId, 'X/3', theirs.customerId)],
+      ['a line on their bill', lineSql(a.shopId, b.branchId, theirs.billId, mine.variantId, mine.unitId, 2)],
+      ['a line of their variant', lineSql(a.shopId, a.branchId, mine.billId, theirs.variantId, mine.unitId, 2)],
+      ['a payment on their bill', sql`insert into bill_payment (shop_id, bill_id, method, amount) values (${a.shopId}, ${theirs.billId}, 'cash', 1)`],
+      ['an entry of their customer', entrySql(a.shopId, a.branchId, theirs.customerId, 'payment', '-1')],
+      ['an entry in their branch', entrySql(a.shopId, b.branchId, mine.customerId, 'payment', '-1')],
+      ['an entry for their bill', entrySql(a.shopId, a.branchId, mine.customerId, 'bill', '1', { billId: theirs.billId })],
+      ['a reversal of their entry', entrySql(a.shopId, a.branchId, mine.customerId, 'reversal', '-1', { reverses: theirs.entryId })],
+      ['a counter of their branch', sql`insert into bill_counter (shop_id, branch_id, series, year, next_no) values (${a.shopId}, ${b.branchId}, 'gst', 2026, 1)`],
+    ];
+    for (const [what, text] of atThem) expect(await refused(text), what).toMatch(/foreign key/);
+  });
+
+  it('refuses a line whose branch is not the branch of its bill', async () => {
+    const [{ id: second }] = await asSuperuser("insert into branch (shop_id, name, code) values ($1, 'Second', 'SE') returning id", [a.shopId]);
+    expect(await refused(lineSql(a.shopId, second as string, mine.billId, mine.variantId, mine.unitId, 2))).toMatch(/foreign key/);
+  });
+
+  it("refuses a reversal of another customer's entry", async () => {
+    const [other] = await run(sql`insert into customer (shop_id, phone) values (${a.shopId}, '9000000000') returning id`);
+    expect(await refused(entrySql(a.shopId, a.branchId, other.id as string, 'reversal', '-10', { reverses: mine.entryId }))).toMatch(/foreign key/);
+    await run(entrySql(a.shopId, a.branchId, mine.customerId, 'reversal', '-10', { reverses: mine.entryId }));
+  });
+
+  it('keeps lines, payments and entries unchangeable, and changes only the cancellation of a bill', async () => {
+    for (const table of ['bill_line', 'bill_payment', 'customer_entry']) {
+      expect(await refused(sql.raw(`update ${table} set shop_id = shop_id`)), table).toMatch(/permission denied/);
+    }
+    for (const change of ['total = 1', "number = 'X'", 'customer_id = null', "actor_name = 'x'", 'short = 1']) {
+      expect(await refused(sql.raw(`update bill set ${change}`)), change).toMatch(/permission denied/);
+    }
+    const [row] = await run(sql`
+      update bill set cancelled_at = now(), cancelled_by = ${a.ownerId}, cancelled_by_name = 'Owner', cancelled_reason = 'Mistake',
+        returned_method = 'cash', returned_amount = 10
+      where id = ${mine.billId} returning id`);
+    expect(row.id).toBe(mine.billId);
+  });
+
+  it('keeps the bill and the entry when a staff member is deleted, and clears who it was', async () => {
+    const staff = await seedStaff(a.shopId, { userId: 'seller', branchIds: [a.branchId] });
+    const [bill] = await run(billSql(a.shopId, a.branchId, 'MN/N2627/0002'));
+    await asSuperuser('update bill set actor = $1, cancelled_by = $1 where id = $2', [staff, bill.id]);
+    await run(sql`
+      insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor, actor_name)
+      values (${a.shopId}, ${mine.customerId}, ${a.branchId}, 'payment', -1, '2026-12-24', ${staff}, 'seller')`);
+
+    await run(sql`delete from app_user where id = ${staff}`);
+
+    expect(await asSuperuser('select actor, cancelled_by, actor_name from bill where id = $1', [bill.id]))
+      .toEqual([{ actor: null, cancelled_by: null, actor_name: 'Owner' }]);
+    expect(await asSuperuser("select actor, actor_name from customer_entry where shop_id = $1 and type = 'payment'", [a.shopId]))
+      .toEqual([{ actor: null, actor_name: 'seller' }]);
+  });
+
+  it('gives two entries of one transaction different, ordered times', async () => {
+    const times = await withShop(a.shopId, async (tx) => {
+      for (const amount of ['-1', '-2']) await tx.execute(entrySql(a.shopId, a.branchId, mine.customerId, 'payment', amount));
+      return (await tx.execute(sql`select amount from customer_entry where type = 'payment' order by created_at`)).rows;
+    });
+    expect(times.map((r) => r.amount)).toEqual(['-1.00', '-2.00']);
+    const [{ n }] = await asSuperuser("select count(distinct created_at)::int as n from customer_entry where shop_id = $1 and type = 'payment'", [a.shopId]);
+    expect(n).toBe(2);
+  });
+
+  it('keeps a phone number to one live customer, and allows none only on an archived one', async () => {
+    const add = (phone: string, archived = false) =>
+      sql`insert into customer (shop_id, phone, archived_at) values (${a.shopId}, ${phone}, ${archived ? new Date() : null})`;
+    for (const phone of ['987654321', '98765432100', '98765-4321', '']) expect(await refused(add(phone)), phone).toMatch(/check constraint/);
+    expect(await refused(add('9876543210'))).toMatch(/customer_shop_phone_key/);
+    await run(add('', true));
+    await run(add('', true));
+    await run(add('9876543210', true));
+    await run(sql`update customer set archived_at = now(), phone = '' where id = ${mine.customerId}`);
+    await run(add('9876543210'));
+  });
+
+  it('keeps the sign of each entry type', async () => {
+    const signs: [string, 1 | -1 | 0][] = [
+      ['opening', 1], ['bill', 1], ['credit_used', 1], ['refund', 1],
+      ['payment', -1], ['write_off', -1], ['bill_cancel', -1], ['credit_kept', -1],
+      ['reversal', 0],
+    ];
+    for (const [type, sign] of signs) {
+      for (const amount of ['5', '-5']) {
+        const text = entrySql(a.shopId, a.branchId, mine.customerId, type, amount);
+        if (sign === 0 || Math.sign(Number(amount)) === sign) await run(text);
+        else expect(await refused(text), `${type} ${amount}`).toMatch(/customer_entry_amount_check/);
+      }
+      for (const amount of ['0', 'NaN']) {
+        expect(await refused(entrySql(a.shopId, a.branchId, mine.customerId, type, amount)), `${type} ${amount}`).toMatch(/customer_entry_amount_check/);
+      }
+    }
+  });
+
+  const badRows: [string, () => ReturnType<typeof sql>][] = [
+    ['an entry type the design does not list', () => entrySql(a.shopId, a.branchId, mine.customerId, 'gift', '1')],
+    ['an entry paid by udhaar', () => sql`insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor_name, method) values (${a.shopId}, ${mine.customerId}, ${a.branchId}, 'payment', -1, '2026-12-24', 'Owner', 'udhaar')`],
+    ['a negative credit limit', () => sql`update customer set credit_limit = -1`],
+    ['a second bill with the same number', () => billSql(a.shopId, a.branchId, 'MN/N2627/0001')],
+    ['a kind of bill that does not exist', () => sql`insert into bill (shop_id, branch_id, number, invoice_type, bill_date, seller, prices_include_gst, subtotal, discount, taxable, cgst, sgst, igst, round_off, total, short, actor_name) values (${a.shopId}, ${a.branchId}, 'X/4', 'estimate', '2026-12-24', '{}', true, 1, 0, 1, 0, 0, 0, 0, 1, 0, 'Owner')`],
+    ['a negative total', () => sql`insert into bill (shop_id, branch_id, number, invoice_type, bill_date, seller, prices_include_gst, subtotal, discount, taxable, cgst, sgst, igst, round_off, total, short, actor_name) values (${a.shopId}, ${a.branchId}, 'X/5', 'normal', '2026-12-24', '{}', true, 1, 0, 1, 0, 0, 0, 0, -1, 0, 'Owner')`],
+    ['a bill discount with a value and no kind', () => sql`insert into bill (shop_id, branch_id, number, invoice_type, bill_date, seller, prices_include_gst, discount_value, subtotal, discount, taxable, cgst, sgst, igst, round_off, total, short, actor_name) values (${a.shopId}, ${a.branchId}, 'X/6', 'normal', '2026-12-24', '{}', true, 5, 1, 0, 1, 0, 0, 0, 0, 1, 0, 'Owner')`],
+    ['money given back by udhaar', () => sql`update bill set returned_method = 'udhaar'`],
+    ['a line of nothing', () => sql`insert into bill_line (shop_id, branch_id, bill_id, bill_at, line_no, variant_id, name, unit_name, in_pieces, qty, price, gst_rate, amount, line_discount, bill_discount, taxable, cgst, sgst, igst, total, counted, unit_id) values (${a.shopId}, ${a.branchId}, ${mine.billId}, now(), 2, ${mine.variantId}, 'Tea', 'pcs', false, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, ${mine.unitId})`],
+    ['a payment of nothing', () => sql`insert into bill_payment (shop_id, bill_id, method, amount) values (${a.shopId}, ${mine.billId}, 'cash', 0)`],
+    ['a payment by a method that does not exist', () => sql`insert into bill_payment (shop_id, bill_id, method, amount) values (${a.shopId}, ${mine.billId}, 'cheque', 1)`],
+    ['a second payment row for one method', () => sql`insert into bill_payment (shop_id, bill_id, method, amount) values (${a.shopId}, ${mine.billId}, 'udhaar', 1)`],
+    ['a second line with the same number', () => lineSql(a.shopId, a.branchId, mine.billId, mine.variantId, mine.unitId)],
+    ['a number series that does not exist', () => sql`insert into bill_counter (shop_id, branch_id, series, year, next_no) values (${a.shopId}, ${a.branchId}, 'quote', 2026, 1)`],
+    ['a negative shortage', () => sql`update stock set short_qty = -1`],
+    ['a negative loose shortage', () => sql`update stock set short_loose = -1`],
+    ['asking the price of a counted product', () => sql`update product set asks_price = true`],
+    ['a GST scheme that does not exist', () => sql`update branch set gst_scheme = 'other'`],
+  ];
+  it.each(badRows)('refuses %s', async (_, build) => {
+    expect(await refused(build())).toMatch(/violates|duplicate key/);
+  });
+
+  // Run past the grants: the shop role may not update these columns at all, and the check must hold for anyone.
+  const badChanges: [string, string][] = [
+    ['bill_round_off_check', 'update bill set round_off = 2'],
+    ['bill_balance_check', "update bill set credit_balance_after = 'NaN'"],
+    ['bill_money_check', 'update bill set returned_amount = -1'],
+    ['bill_line_money_check', 'update bill_line set price = -1'],
+    ['bill_line_qty_check', 'update bill_line set short_qty = -1'],
+    ['bill_line_discount_check', 'update bill_line set discount_value = 5'],
+    ['bill_line_discount_check', "update bill_line set discount_kind = 'rupees', discount_value = 5"],
+    ['bill_counter_next_no_check', 'update bill_counter set next_no = 0'],
+  ];
+  it.each(badChanges)('keeps %s: %s', async (name, text) => {
+    expect(await rejectionText(asSuperuser(text))).toContain(name);
+  });
+
+  it('refuses the same receipt number twice in a shop, and allows it in another', async () => {
+    await run(entrySql(a.shopId, a.branchId, mine.customerId, 'payment', '-1', { receiptNo: 'MN/R2627/0001' }));
+    expect(await refused(entrySql(a.shopId, a.branchId, mine.customerId, 'payment', '-1', { receiptNo: 'MN/R2627/0001' }))).toMatch(/duplicate key/);
+    await withShop(b.shopId, (tx) => tx.execute(entrySql(b.shopId, b.branchId, theirs.customerId, 'payment', '-1', { receiptNo: 'MN/R2627/0001' })));
+  });
+
+  it('starts stock, products and settings with their new values, and takes the new movement types', async () => {
+    expect(await run(sql`select short_qty, short_loose from stock`)).toEqual([{ short_qty: '0.000', short_loose: '0.000' }]);
+    expect(await run(sql`select counts_stock, asks_price from product`)).toEqual([{ counts_stock: true, asks_price: false }]);
+    await run(sql`update product set counts_stock = false, asks_price = true`);
+    for (const type of ['sale', 'sale_cancel', 'count']) {
+      await run(sql`
+        insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name, bill_number)
+        values (${a.shopId}, ${a.branchId}, ${mine.variantId}, ${type}, 1, 'Owner', 'MN/N2627/0001')`);
+    }
+  });
+});
+
+describe('the indexes the bill pages use', () => {
+  it('has bills by customer and by branch and time', async () => {
+    const rows = await asSuperuser("select indexdef from pg_indexes where tablename = 'bill'");
+    const columns = rows.map((r) => (r.indexdef as string).replace(/^.*USING btree /, ''));
+    expect(columns).toContain('(shop_id, customer_id)');
+    expect(columns).toContain('(shop_id, branch_id, created_at)');
+  });
+});

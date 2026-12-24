@@ -1,0 +1,241 @@
+// The Bills page: the list, one bill, the day's totals and cancelling. Making a bill is in billing.ts.
+import { and, eq, sql, type SQL } from 'drizzle-orm';
+import { z } from 'zod';
+import type { App } from '../app.ts';
+import { requirePermission } from '../auth/guard.ts';
+import { branchWrite } from '../auth/shop-write.ts';
+import { billDetailOf } from '../bills.ts';
+import { cancelBill, previewCancel } from '../cancel.ts';
+import { searchPatterns } from '../customers.ts';
+import { withShop, type Tx } from '../db/client.ts';
+import { bill, shop } from '../db/schema.ts';
+import {
+  billCancelBody,
+  billCancelResponse,
+  billDetail,
+  billSearchBody,
+  billSearchResponse,
+  cancelPreview,
+  daySummaryQuery,
+  daySummaryResponse,
+  type BillSearchBody,
+} from '../shared/billing-schemas.ts';
+import { formatMoney, formatSignedMoney, parseMoney } from '../shared/decimal.ts';
+import { AppError } from '../shared/errors.ts';
+import { hasPermission } from '../shared/permissions.ts';
+import { todayIn } from '../shared/stock-rules.ts';
+import { planWholeShop, productIdParam as idParam } from './products.ts';
+
+const PAGE = 50;
+const CLOSED = 'This branch is closed. Ask the owner to cancel the bill, or to open the branch.';
+const params = z.object({ id: z.string() });
+
+// A page of bills, newest first. `branches` are the ones the person may see here.
+async function searchBills(tx: Tx, shopId: string, branches: string[], q: BillSearchBody) {
+  const inBranches = sql`b.branch_id in (${sql.join(branches.map((id) => sql`${id}::uuid`), sql`, `)})`;
+  const onUdhaar = sql`exists (select 1 from bill_payment p where p.shop_id = b.shop_id and p.bill_id = b.id and p.method = 'udhaar')`;
+  const conds: SQL[] = [sql`b.shop_id = ${shopId}::uuid`, inBranches];
+  if (q.search) {
+    const p = searchPatterns(q.search);
+    const byPhone = p.phone === null ? sql`` : sql` or b.customer_phone like ${p.phone}`;
+    conds.push(sql`(b.number ilike ${p.text} or b.customer_name ilike ${p.text}${byPhone})`);
+  }
+  if (q.from) conds.push(sql`b.bill_date >= ${q.from}::date`);
+  if (q.to) conds.push(sql`b.bill_date <= ${q.to}::date`);
+  if (q.cancelled !== undefined) conds.push(q.cancelled ? sql`b.cancelled_at is not null` : sql`b.cancelled_at is null`);
+  if (q.udhaar !== undefined) conds.push(q.udhaar ? onUdhaar : sql`not ${onUdhaar}`);
+  if (q.kind) conds.push(sql`b.invoice_type = ${q.kind}`);
+  if (q.staffId) conds.push(sql`b.actor = ${q.staffId}::uuid`);
+  if (q.customerId) conds.push(sql`b.customer_id = ${q.customerId}::uuid`);
+  if (q.before) {
+    const { rows } = await tx.execute(sql`select 1 from bill b where b.shop_id = ${shopId}::uuid and ${inBranches} and b.id = ${q.before}::uuid`);
+    if (rows.length === 0) throw new AppError('VALIDATION', 'That page is out of date. Search again.');
+    conds.push(sql`(b.created_at, b.id) < (select created_at, id from bill where shop_id = ${shopId}::uuid and id = ${q.before}::uuid)`);
+  }
+  // One row past the page shows that there is a next one. Payments are joined after the page is cut.
+  const { rows } = await tx.execute(sql`
+    with page as (
+      select b.id, b.shop_id, b.branch_id, b.number, b.invoice_type, b.bill_date, b.created_at, b.customer_name, b.customer_phone,
+        b.total, b.cancelled_at, b.actor_name
+      from bill b where ${sql.join(conds, sql` and `)}
+      order by b.created_at desc, b.id desc limit ${PAGE + 1}
+    )
+    select page.id, page.number, page.invoice_type as kind, page.bill_date::text as date,
+      to_char(page.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as at, page.branch_id, br.name as branch_name,
+      page.customer_name, page.customer_phone, page.total::text as total, coalesce(p.amount, 0)::text as udhaar,
+      page.cancelled_at is not null as cancelled, page.actor_name
+    from page
+    join branch br on br.shop_id = page.shop_id and br.id = page.branch_id
+    left join bill_payment p on p.shop_id = page.shop_id and p.bill_id = page.id and p.method = 'udhaar'
+    order by page.created_at desc, page.id desc`);
+  const items = rows.slice(0, PAGE).map((r) => ({
+    id: r.id as string,
+    number: r.number as string,
+    kind: r.kind as 'gst' | 'normal' | 'supply',
+    date: r.date as string,
+    at: r.at as string,
+    branchId: r.branch_id as string,
+    branchName: r.branch_name as string,
+    customerName: r.customer_name as string,
+    customerPhone: r.customer_phone as string,
+    total: formatMoney(parseMoney(r.total as string)),
+    udhaar: formatMoney(parseMoney(r.udhaar as string)),
+    cancelled: r.cancelled as boolean,
+    staffName: r.actor_name as string,
+  }));
+  return { items, next: rows.length > PAGE ? items[PAGE - 1]!.id : null };
+}
+
+// ponytail: reads the branch's bills once for those who have made one; keep a list of them if that gets slow.
+async function staffOf(tx: Tx, shopId: string, branchId: string) {
+  const { rows } = await tx.execute(sql`
+    select u.id, u.name from app_user u
+    where u.shop_id = ${shopId}::uuid and (u.role = 'Owner'
+      or exists (select 1 from user_branch ub where ub.shop_id = u.shop_id and ub.user_id = u.id and ub.branch_id = ${branchId}::uuid)
+      or u.id in (select actor from bill where shop_id = ${shopId}::uuid and branch_id = ${branchId}::uuid and actor is not null))
+    order by lower(u.name) collate "und-x-icu", u.id`);
+  return rows.map((r) => ({ id: r.id as string, name: r.name as string }));
+}
+
+type Way = 'cash' | 'upi' | 'card';
+const WAYS: Way[] = ['cash', 'upi', 'card'];
+
+// The day's money in this branch, by the shop's date. A payment reversed counts against the branch that took it.
+// ponytail: reads the branch's bills and the shop's entries of one day without a date index; add one if it gets slow.
+async function daySummary(tx: Tx, shopId: string, branchId: string, date: string) {
+  const [s] = await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId));
+  const mine = sql`b.shop_id = ${shopId}::uuid and b.branch_id = ${branchId}::uuid`;
+  const cancelledThatDay = sql`(b.cancelled_at at time zone ${s!.timezone})::date = ${date}::date`;
+  const { rows: sums } = await tx.execute(sql`
+    select 'bill' as what, p.method, sum(p.amount)::text as amount
+      from bill b join bill_payment p on p.shop_id = b.shop_id and p.bill_id = b.id
+      where ${mine} and b.bill_date = ${date}::date group by p.method
+    union all
+    select 'returned', b.returned_method, sum(b.returned_amount)::text
+      from bill b where ${mine} and ${cancelledThatDay} and b.returned_method is not null group by b.returned_method
+    union all
+    select 'received', e.method, sum(-e.amount)::text from customer_entry e
+      where e.shop_id = ${shopId}::uuid and e.branch_id = ${branchId}::uuid and e.on_date = ${date}::date and e.type = 'payment' group by e.method
+    union all
+    select 'reversed', x.method, sum(e.amount)::text
+      from customer_entry e join customer_entry x on x.shop_id = e.shop_id and x.id = e.reverses and x.type = 'payment'
+      where e.shop_id = ${shopId}::uuid and x.branch_id = ${branchId}::uuid and e.on_date = ${date}::date and e.type = 'reversal' group by x.method
+    union all
+    -- A refund with a bill is part of that bill's returned amount.
+    select 'handed', e.method, sum(e.amount)::text from customer_entry e
+      where e.shop_id = ${shopId}::uuid and e.branch_id = ${branchId}::uuid and e.on_date = ${date}::date and e.type = 'refund' and e.bill_id is null
+      group by e.method`);
+  const [counts] = (
+    await tx.execute(sql`
+      select count(*) filter (where b.bill_date = ${date}::date)::int as bills,
+        coalesce(sum(b.short) filter (where b.bill_date = ${date}::date), 0)::text as short,
+        count(*) filter (where ${cancelledThatDay})::int as cancellations
+      from bill b where ${mine}`)
+  ).rows;
+
+  const of = (what: string, method: string) => parseMoney((sums.find((r) => r.what === what && r.method === method)?.amount as string | undefined) ?? '0');
+  const byWay = (value: (way: Way) => bigint) => Object.fromEntries(WAYS.map((w) => [w, formatSignedMoney(value(w))])) as Record<Way, string>;
+  return {
+    date,
+    bills: counts!.bills as number,
+    cancellations: counts!.cancellations as number,
+    billPayments: { ...byWay((w) => of('bill', w)), udhaar: formatMoney(of('bill', 'udhaar')), credit: formatMoney(of('bill', 'credit')) },
+    short: formatMoney(parseMoney(counts!.short as string)),
+    udhaarReceived: byWay((w) => of('received', w)),
+    udhaarReversed: byWay((w) => of('reversed', w)),
+    cancelReturns: byWay((w) => of('returned', w)),
+    creditHandedBack: byWay((w) => of('handed', w)),
+    net: byWay((w) => of('bill', w) + of('received', w) - of('reversed', w) - of('returned', w) - of('handed', w)),
+  };
+}
+
+export function billRoutes(app: App): void {
+  // The active branch; a customer's bills, those of every branch the person is assigned to.
+  app.post(
+    '/bills/search',
+    { config: { access: 'shop', branch: true }, schema: { body: billSearchBody, response: { 200: billSearchResponse } } },
+    async (req) => {
+      requirePermission(req, 'bill.history');
+      const { shopId, user } = req.shop;
+      const branchId = req.branchId;
+      const q = req.body;
+      return withShop(shopId, async (tx) => {
+        await planWholeShop(tx);
+        const found = await searchBills(tx, shopId, q.customerId ? user.branchIds : [branchId], q);
+        return { ...found, staff: await staffOf(tx, shopId, branchId) };
+      });
+    },
+  );
+
+  app.get(
+    '/bills/summary',
+    { config: { access: 'shop', branch: true }, schema: { querystring: daySummaryQuery, response: { 200: daySummaryResponse } } },
+    async (req) => {
+      requirePermission(req, 'bill.history');
+      const { shopId } = req.shop;
+      const branchId = req.branchId;
+      return withShop(shopId, async (tx) => {
+        await planWholeShop(tx);
+        return daySummary(tx, shopId, branchId, req.query.date);
+      });
+    },
+  );
+
+  // With bill.history, a bill of any assigned branch. With bill.create only, one's own of today in the active branch,
+  // to print it again.
+  app.get(
+    '/bills/:id',
+    { config: { access: 'shop', branch: true }, schema: { params, response: { 200: billDetail } } },
+    async (req) => {
+      const { shopId, user } = req.shop;
+      const history = hasPermission(user, 'bill.history');
+      if (!history) requirePermission(req, 'bill.create');
+      const id = idParam(req.params.id);
+      const branchId = req.branchId;
+      return withShop(shopId, async (tx) => {
+        const [b] = await tx
+          .select({ branchId: bill.branchId, actor: bill.actor, date: bill.billDate, timezone: shop.timezone })
+          .from(bill)
+          .innerJoin(shop, eq(shop.id, bill.shopId))
+          .where(and(eq(bill.shopId, shopId), eq(bill.id, id)));
+        const seen =
+          b !== undefined &&
+          (history ? user.branchIds.includes(b.branchId) : b.branchId === branchId && b.actor === user.id && b.date === todayIn(b.timezone));
+        if (!seen) throw new AppError('NOT_FOUND');
+        return billDetailOf(tx, shopId, id);
+      });
+    },
+  );
+
+  app.get(
+    '/bills/:id/cancel',
+    { config: { access: 'shop', branch: true }, schema: { params, response: { 200: cancelPreview } } },
+    async (req) => {
+      const id = idParam(req.params.id);
+      const { shopId } = req.shop;
+      // Refused here as the cancel would be, closed branch and all.
+      return branchWrite(req, 'bill.cancel', (tx, actor, branchId) => previewCancel(tx, { shopId, branchId, actor }, id), {
+        closedMessage: CLOSED,
+      });
+    },
+  );
+
+  app.post(
+    '/bills/:id/cancel',
+    { config: { access: 'shop', branch: true }, schema: { params, body: billCancelBody, response: { 200: billCancelResponse } } },
+    async (req) => {
+      const id = idParam(req.params.id);
+      const { shopId } = req.shop;
+      return branchWrite(
+        req,
+        'bill.cancel',
+        async (tx, actor, branchId) => {
+          const done = await cancelBill(tx, { shopId, branchId, actor }, id, req.body);
+          const detail = await billDetailOf(tx, shopId, done.id);
+          return { ...detail, notReturned: done.kept.map((k) => ({ ...k, name: detail.lines[k.line]!.name })) };
+        },
+        { closedMessage: CLOSED },
+      );
+    },
+  );
+}

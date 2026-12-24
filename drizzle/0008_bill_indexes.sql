@@ -1,0 +1,2 @@
+CREATE INDEX "bill_shop_customer_idx" ON "bill" USING btree ("shop_id","customer_id");--> statement-breakpoint
+CREATE INDEX "bill_shop_branch_created_at_idx" ON "bill" USING btree ("shop_id","branch_id","created_at");

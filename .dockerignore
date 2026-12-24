@@ -1,0 +1,8 @@
+.env
+.env.*
+.git
+.superpowers
+docs
+test
+**/*.test.ts
+node_modules
