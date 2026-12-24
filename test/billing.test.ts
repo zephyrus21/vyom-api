@@ -317,6 +317,14 @@ describe('payments, discounts and typed prices', () => {
     expect(await count('bill')).toBe(1);
   });
 
+  it('takes two lines of one asks-price product at their own typed prices, and totals them', async () => {
+    const repair = await item('Repair', { countsStock: false, asksPrice: true, price: '0' });
+    const l = (typed: string) => line(repair, { seen: { price: '0', gstRate: '18' }, typedPrice: typed });
+    const made = await make([l('900'), l('1200')]);
+    expect(made.lines.map((x: Body) => [x.price, x.total])).toEqual([['900.00', '900.00'], ['1200.00', '1200.00']]);
+    expect(made.total).toBe('2100.00');
+  });
+
   it('refuses a bill too large to store', async () => {
     const a = await item('Alpha', { price: '9999999999' });
     const l = line(a, { qty: '2', seen: { price: '9999999999', gstRate: '18' } });

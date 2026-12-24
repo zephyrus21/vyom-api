@@ -358,6 +358,7 @@ export const movementRow = z.object({
   source: z.string(),
   notes: z.string(),
   actorName: z.string(),
+  billNumber: z.string().nullable(),
   createdAt: z.string(),
 });
 

@@ -168,6 +168,7 @@ export function stockRoutes(app: App): void {
             source: stockMovement.source,
             notes: stockMovement.notes,
             actorName: stockMovement.actorName,
+            billNumber: stockMovement.billNumber,
             createdAt: stockMovement.createdAt,
           })
           .from(stockMovement)
@@ -198,6 +199,7 @@ export function stockRoutes(app: App): void {
             source: r.source,
             notes: r.notes,
             actorName: r.actorName,
+            billNumber: r.billNumber,
             createdAt: r.createdAt.toISOString(),
           })),
           next: rows.length > HISTORY_PAGE ? page[HISTORY_PAGE - 1]!.id : null,

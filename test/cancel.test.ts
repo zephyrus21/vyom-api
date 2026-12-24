@@ -33,6 +33,20 @@ const udhaarBill = async (amount: string, o: Body = {}) => k.make([k.line(await 
 const cashBill = async (amount: string) => k.make([k.line(await k.item(`C${amount}-${randomUUID().slice(0, 6)}`, { price: amount }))], { customer: k.person() });
 const custId = (bill: Body) => bill.customer.id as string;
 
+describe('stock history names the bill', () => {
+  it("gives a sale and its cancel the bill's number in the product's history, and none to the opening stock", async () => {
+    const a = await k.item('Alpha', { price: '100' });
+    const bill = await k.make([k.line(a)], { customer: k.person() });
+    await cancel(bill.id);
+    const log = ok(await k.owner.get(`/products/${a.product}/history`, k.at(k.shop.branchId))).items;
+    expect(log.map((m: Body) => [m.type, m.billNumber])).toEqual([
+      ['sale_cancel', bill.number],
+      ['sale', bill.number],
+      ['opening', null],
+    ]);
+  });
+});
+
 describe('money: the four examples of the design', () => {
   it('gives back a cash bill and leaves the udhaar of the other owed', async () => {
     const a = await udhaarBill('300');
