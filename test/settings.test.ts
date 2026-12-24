@@ -26,7 +26,14 @@ const START = {
   showTiles: true,
   roundBills: true,
   receiptFooter: '',
+  returnMoney: true,
+  returnExchange: true,
+  returnCredit: true,
+  returnDays: null,
 };
+// What an answer also says of loyalty: the switch to anyone, its values (while it is off) only to who may change them.
+const SEEN = { ...START, loyaltyEnabled: false };
+const LOYALTY = { loyaltyEnabled: false, earnPoints: 1, earnPer: '100.00', pointsPerRupee: 10, minPoints: 100, offerPercent: '10.00', offerCap: '200.00' };
 
 async function setup(): Promise<{ shopId: string; owner: Client; manager: Client; helper: Client; lister: Client }> {
   const seeded = await seedShop('settings-a');
@@ -54,7 +61,7 @@ describe('GET /shop/settings', () => {
     const res = await c.helper.get('/shop/settings');
 
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual(START);
+    expect(res.json()).toEqual(SEEN);
   });
 });
 
@@ -64,13 +71,14 @@ describe('PATCH /shop/settings', () => {
     const next = {
       usesOptions: false, usesExpiry: true, usesPacks: false, pricesIncludeGst: false, lowStockLevel: '2.5', expiringSoonDays: 3,
       sellWithoutStock: false, showTiles: false, roundBills: false, receiptFooter: 'Thank you.\nNo exchange after 7 days.',
+      returnMoney: false, returnExchange: false, returnCredit: false, returnDays: 30,
     };
 
     const res = await c.owner.patch('/shop/settings', next);
 
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual(next);
-    expect((await c.helper.get('/shop/settings')).json()).toEqual(next);
+    expect(res.json()).toEqual({ ...next, ...LOYALTY });
+    expect((await c.helper.get('/shop/settings')).json()).toEqual({ ...next, loyaltyEnabled: false });
   });
 
   it('refuses a member without store.settings with FORBIDDEN, and changes nothing', async () => {
@@ -81,7 +89,7 @@ describe('PATCH /shop/settings', () => {
 
     expect(res.statusCode).toBe(403);
     expect(res.json().error.code).toBe('FORBIDDEN');
-    expect((await c.owner.get('/shop/settings')).json()).toEqual(START);
+    expect((await c.owner.get('/shop/settings')).json()).toEqual({ ...START, ...LOYALTY });
   });
 
   it('accepts a level from 0 to 999999 and days from 0 to 365, and refuses anything outside', async () => {
@@ -123,7 +131,7 @@ describe('the settings for selling', () => {
 
     const res = await c.owner.patch('/shop/settings', { ...OLD_BODY, usesPacks: false });
 
-    expect(res.json()).toEqual({ ...OLD_BODY, usesPacks: false, ...SELLING });
+    expect(res.json()).toEqual({ ...START, ...LOYALTY, usesPacks: false, ...SELLING });
     expect(await activity(c.shopId)).toEqual([
       'Changed the settings: selling without stock, product tiles, rounding, receipt footer.',
       'Changed the settings: packs.',
@@ -138,5 +146,53 @@ describe('the settings for selling', () => {
     const res = await c.owner.patch('/shop/settings', { ...OLD_BODY, receiptFooter: 'a'.repeat(201) });
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('VALIDATION');
+  });
+});
+
+describe('the return rules', () => {
+  const RULES = { returnMoney: false, returnExchange: true, returnCredit: false, returnDays: 7 };
+
+  it('are saved, kept when a save does not send them, and named in the log', async () => {
+    const c = await setup();
+
+    expect((await c.manager.patch('/shop/settings', { ...START, ...RULES })).json()).toEqual({ ...SEEN, ...RULES });
+    const { returnMoney: _a, returnExchange: _b, returnCredit: _c, returnDays: _d, ...older } = START;
+    expect((await c.owner.patch('/shop/settings', older)).json()).toEqual({ ...START, ...LOYALTY, ...RULES });
+    expect((await c.helper.get('/shop/settings')).json()).toEqual({ ...SEEN, ...RULES });
+    expect(await activity(c.shopId)).toEqual(['Changed the settings: money back for returns, credit for returns, return time limit.']);
+
+    expect((await c.owner.patch('/shop/settings', { ...START, ...RULES, returnExchange: false })).statusCode).toBe(200);
+    expect((await activity(c.shopId)).at(-1)).toBe('Changed the settings: exchanges.');
+  });
+
+  it('takes no limit, or 1 to 365 days', async () => {
+    const c = await setup();
+    for (const returnDays of [1, 365, null]) {
+      expect((await c.owner.patch('/shop/settings', { ...START, returnDays })).json().returnDays, String(returnDays)).toBe(returnDays);
+    }
+    for (const returnDays of [0, 366, 1.5, '7']) {
+      const res = await c.owner.patch('/shop/settings', { ...START, returnDays });
+      expect(res.statusCode, String(returnDays)).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+    }
+  });
+
+  it('are refused without store.settings', async () => {
+    const c = await setup();
+    expect((await c.lister.patch('/shop/settings', { ...START, ...RULES })).statusCode).toBe(403);
+    expect((await c.owner.get('/shop/settings')).json()).toEqual({ ...START, ...LOYALTY });
+  });
+});
+
+describe('each card sends its own', () => {
+  it('saves only what is sent, checked and logged as ever', async () => {
+    const c = await setup();
+    expect((await c.owner.patch('/shop/settings', { returnDays: 7 })).json()).toEqual({ ...START, ...LOYALTY, returnDays: 7 });
+    expect((await c.owner.patch('/shop/settings', { usesPacks: false })).json()).toEqual({ ...START, ...LOYALTY, usesPacks: false, returnDays: 7 });
+    expect(await activity(c.shopId)).toEqual(['Changed the settings: return time limit.', 'Changed the settings: packs.']);
+    for (const body of [{}, { returnDays: 0 }, { other: true }]) {
+      expect((await c.owner.patch('/shop/settings', body)).statusCode, JSON.stringify(body)).toBe(400);
+    }
+    expect((await c.lister.patch('/shop/settings', { usesPacks: true })).statusCode).toBe(403);
   });
 });

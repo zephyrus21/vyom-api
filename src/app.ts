@@ -35,6 +35,7 @@ import { productRoutes } from './routes/products.ts';
 import { stockRoutes } from './routes/stock.ts';
 import { platformRoutes } from './routes/platform.ts';
 import { publicRoutes } from './routes/public.ts';
+import { returnRoutes } from './routes/returns.ts';
 import { settingsRoutes } from './routes/settings.ts';
 import { shopRoutes } from './routes/shop.ts';
 import { staffRoutes } from './routes/staff.ts';
@@ -271,6 +272,7 @@ export async function buildApp(
   customerRoutes(app);
   billingRoutes(app);
   billRoutes(app);
+  returnRoutes(app);
   publicRoutes(app);
   platformRoutes(app, limit, ipLimit);
 

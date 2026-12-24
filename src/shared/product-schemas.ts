@@ -85,19 +85,35 @@ export const listsResponse = z.object({
 
 // ─── Shop settings ─────────────────────────────────────────────────────────
 
-export const settingsBody = z.strictObject({
+const settingsFields = z.strictObject({
   usesOptions: z.boolean(),
   usesExpiry: z.boolean(),
   usesPacks: z.boolean(),
   pricesIncludeGst: z.boolean(),
   lowStockLevel: level,
   expiringSoonDays: z.int().min(0, "Use 0 to 365 days.").max(365, "Use 0 to 365 days."),
-  // Left out: the stored value stays.
   sellWithoutStock: z.boolean().optional(),
   showTiles: z.boolean().optional(),
   roundBills: z.boolean().optional(),
   receiptFooter: z.string().trim().max(200, "Use up to 200 characters for the receipt footer.").optional(),
+  returnMoney: z.boolean().optional(),
+  returnExchange: z.boolean().optional(),
+  returnCredit: z.boolean().optional(),
+  // null: no time limit.
+  returnDays: z.int().min(1, "Use 1 to 365 days.").max(365, "Use 1 to 365 days.").nullable().optional(),
+  // Loyalty. These six need loyalty.settings, all the others store.settings.
+  loyaltyEnabled: z.boolean().optional(),
+  // `earnPoints` for every full `earnPer` of a bill's total.
+  earnPoints: z.int().min(0, "Use 0 to 1,000 points.").max(1000, "Use 0 to 1,000 points.").optional(),
+  earnPer: money.refine((v) => Number(v) >= 1, "Enter an amount of 1 or more.").optional(),
+  pointsPerRupee: z.int().min(1, "Use 1 to 1,000 points.").max(1000, "Use 1 to 1,000 points.").optional(),
+  minPoints: z.int().min(0, "Use 0 to 1,000,000 points.").max(1_000_000, "Use 0 to 1,000,000 points.").optional(),
+  // The birthday and anniversary offer; a percent or a cap of 0 switches it off.
+  offerPercent: money.refine((v) => Number(v) <= 100, "A percentage can be up to 100.").optional(),
+  offerCap: money.optional(),
 });
+// Any of these, at least one: each settings card sends its own. Left out: the stored value stays.
+export const settingsBody = settingsFields.partial().refine((body) => Object.keys(body).length > 0, "Nothing to save.");
 // Responses are built from plain types: a transform in a response throws in z.safeEncode.
 export const settingsResponse = z.object({
   usesOptions: z.boolean(),
@@ -110,6 +126,18 @@ export const settingsResponse = z.object({
   showTiles: z.boolean(),
   roundBills: z.boolean(),
   receiptFooter: z.string(),
+  returnMoney: z.boolean(),
+  returnExchange: z.boolean(),
+  returnCredit: z.boolean(),
+  returnDays: z.int().nullable(),
+  // Always sent. The six after it only while loyalty is on, or to someone with loyalty.settings.
+  loyaltyEnabled: z.boolean().optional(),
+  earnPoints: z.int().optional(),
+  earnPer: z.string().optional(),
+  pointsPerRupee: z.int().optional(),
+  minPoints: z.int().optional(),
+  offerPercent: z.string().optional(),
+  offerCap: z.string().optional(),
 });
 
 // ─── Products ──────────────────────────────────────────────────────────────
@@ -135,6 +163,8 @@ const productShape = z.strictObject({
   // Left out: counted and priced as stored; a new product is counted and its price is fixed.
   countsStock: z.boolean().optional(),
   asksPrice: z.boolean().optional(),
+  // Left out: as stored; a new product can be returned.
+  returnable: z.boolean().optional(),
   lowStockLevel: level.nullable(),
   packSize: packSize.nullable(),
   pieceUnitId: requestId.nullable(),
@@ -274,6 +304,7 @@ export const productDetail = z.strictObject({
   tracksExpiry: z.boolean(),
   countsStock: z.boolean(),
   asksPrice: z.boolean(),
+  returnable: z.boolean(),
   lowStockLevel: z.string().nullable(),
   packSize: z.string().nullable(),
   pieceUnitId: z.uuid().nullable(),
@@ -342,7 +373,7 @@ export const batchRow = z.object({
   version: z.int().min(0),
 });
 
-export const movementType = z.enum(["opening", "in", "out", "write_off", "expiry_change", "sale", "sale_cancel", "count"]);
+export const movementType = z.enum(["opening", "in", "out", "write_off", "expiry_change", "sale", "sale_cancel", "count", "sale_return"]);
 export type MovementType = z.infer<typeof movementType>;
 
 export const movementRow = z.object({

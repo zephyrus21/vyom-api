@@ -151,11 +151,22 @@ Then, the Owner:
 - chooses the GST scheme, Regular or Composition, for each branch that has a GSTIN, in the branch's form in Settings. Every branch starts as Regular;
 - looks at the new settings, under Billing in Stock settings. Their starting values are in the table below.
 
-Not covered yet: single items of a bill cannot be returned or exchanged (a whole bill can be cancelled), and making a bill needs the connection.
+### Updating to part 2b: returns and loyalty
+
+Part 2b adds returns, exchanges and loyalty. Its migrations are `0009` to `0014`, which follow `0008`. The same steps apply: stop the API and the UI, back up, run `pnpm db:migrate`, start the new API, then build and start the new UI. `0009`, `0011`, `0012` and `0013` add the tables and columns, and `0010` and `0014` add their grants and row-level security. Rows you already have keep their meaning: they only get the starting values of the new columns. Earlier bills can be returned, exchanged and cancelled like new ones, but they earn no points.
+
+Then, the Owner:
+
+- ticks the new rights for existing staff, in Settings, Staff: **Take returns and exchanges** (an exchange also needs Create bills), **Return outside the rules**, **Redeem loyalty points** and **Loyalty programme setup**. Nobody gets them by the update itself;
+- sets the return rules, under Returns in Settings. Until then the shop takes goods back by money, exchange or credit, with no time limit;
+- unticks **Can be returned** for products the shop does not take back. Every product starts ticked, and the import has a column for it;
+- switches loyalty on, under Loyalty in Settings, if the shop wants it. It starts off, and nothing about points shows until then.
+
+Not covered: returns of goods without a Vyom bill, returns at another branch than the one that sold them, loose pieces of a line sold as whole packs, undoing a return (make a new bill), paper vouchers, points that expire, customer levels, entering old points by hand, SMS, and returns to suppliers. Making a bill, a return or an exchange needs the connection.
 
 ## Shop settings and limits
 
-`GET /shop/settings` reads a shop's settings, and `PATCH /shop/settings` changes them and needs `store.settings`. The start values below are those of "Any shop". Other starter lists differ in the three switches and in the warning days (`expiringSoonDays`).
+`GET /shop/settings` reads a shop's settings, and `PATCH /shop/settings` changes them. It needs `loyalty.settings` for the loyalty settings and `store.settings` for all others. The start values below are those of "Any shop". Other starter lists differ in the three switches and in the warning days (`expiringSoonDays`).
 
 | Setting | Meaning | Start |
 |---|---|---|
@@ -169,6 +180,17 @@ Not covered yet: single items of a bill cannot be returned or exchanged (a whole
 | `showTiles` | Show product tiles on the billing screen | on |
 | `roundBills` | Round a bill to the nearest rupee | on |
 | `receiptFooter` | A line at the bottom of receipts | empty |
+| `returnMoney` | Give money back for returned goods | on |
+| `returnExchange` | Exchange goods | on |
+| `returnCredit` | Keep the value as credit for next time | on |
+| `returnDays` | Days after the sale in which goods come back, 1 to 365 | no limit |
+| `loyaltyEnabled` | Points and the birthday and anniversary offer | off |
+| `earnPoints`, `earnPer` | Points for every full amount of a bill | 1 for every 100 |
+| `pointsPerRupee` | Points that are worth 1 rupee | 10 |
+| `minPoints` | Fewest points that can be used | 100 |
+| `offerPercent`, `offerCap` | Birthday and anniversary offer: percent off, and at most. 0% switches it off | 10%, at most 200 |
+
+With all three of `returnMoney`, `returnExchange` and `returnCredit` off, the shop takes nothing back.
 
 A switch only hides its section of the product form. A product already using that feature keeps it. Turning expiry off also hides the Expiring tile on the Stock screen.
 

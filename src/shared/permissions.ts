@@ -10,6 +10,8 @@ export type PermissionKey =
   | "bill.cancel"
   | "bill.delete"
   | "bill.history"
+  | "bill.return"
+  | "bill.return_any"
   | "loyalty.redeem"
   // Inventory
   | "stock.view"
@@ -125,6 +127,8 @@ export const PERMISSION_CATALOG: PermissionGroup[] = [
       { key: "bill.cancel", label: "Cancel bills", hint: "Void a bill and return its stock" },
       { key: "bill.delete", label: "Delete bills", hint: "Permanently remove a bill — leaves no trail" },
       { key: "bill.history", label: "View bill history", hint: "Browse and search past bills" },
+      { key: "bill.return", label: "Take returns and exchanges", hint: "Take goods back or swap them, within the shop's return rules" },
+      { key: "bill.return_any", label: "Return outside the rules", hint: "Take back past the time limit, or a product that can't be returned" },
       { key: "loyalty.redeem", label: "Redeem loyalty points", hint: "Apply a customer's points as money off a bill" },
     ],
   },
@@ -288,11 +292,15 @@ export const AVAILABLE_PERMISSIONS: PermissionKey[] = [
   "bill.print",
   "bill.cancel",
   "bill.history",
+  "bill.return",
+  "bill.return_any",
   "customers.view",
   "customers.edit",
   "credit.give",
   "credit.receive",
   "credit.manage",
+  "loyalty.redeem",
+  "loyalty.settings",
 ];
 
 export type PresetRole = "Admin" | "Manager" | "Cashier" | "Storekeeper";
@@ -389,6 +397,7 @@ export const ROLE_PRESETS: Record<PresetRole, PermissionKey[]> = {
     "bill.print",
     "bill.cancel",
     "bill.history",
+    "bill.return",
     "loyalty.redeem",
     "customers.view",
     "customers.edit",

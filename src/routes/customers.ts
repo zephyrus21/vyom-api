@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import type { FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { App } from '../app.ts';
@@ -6,10 +6,11 @@ import { logActivity } from '../audit.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { branchWrite, shopWrite } from '../auth/shop-write.ts';
 import { nextNumber, numberBranch, type NumberBranch } from '../bill-number.ts';
-import { addEntry, balanceOf, entriesOf, entryAt, findOrCreateCustomer, lockCustomer, paise, searchPatterns, type NewEntry } from '../customers.ts';
+import { addEntry, balanceOf, entriesOf, entryAt, findOrCreateCustomer, lockCustomer, paise, searchPatterns, type Customer, type NewEntry } from '../customers.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
-import { bill, branch, customer, customerEntry, shop, shopSettings } from '../db/schema.ts';
+import { dueOffer, dueOffers, loyaltyOf, pointsOf, type Loyalty } from '../loyalty.ts';
+import { bill, billReturn, branch, customer, customerEntry, shop, shopSettings } from '../db/schema.ts';
 import { once } from '../request-key.ts';
 import {
   creditLimitBody,
@@ -17,9 +18,11 @@ import {
   customerLookupBody,
   customerLookupResponse,
   customerPatchBody,
+  customerPointsResponse,
   customerResponse,
   customerSearchBody,
   customerSearchResponse,
+  pointsType,
   debtWriteOffBody,
   entriesQuery,
   entriesResponse,
@@ -37,8 +40,9 @@ import { formatMoney, formatSignedMoney, parseMoney } from '../shared/decimal.ts
 import { AppError } from '../shared/errors.ts';
 import { hasPermission, type PermissionKey } from '../shared/permissions.ts';
 import { gstStateMismatch, GST_STATE_MESSAGE, idResponse } from '../shared/schemas.ts';
+import { occasionDays, type Occasion } from '../shared/loyalty.ts';
 import { todayIn } from '../shared/stock-rules.ts';
-import { accountOf, type Entry, type EntryType } from '../shared/udhaar.ts';
+import { accountOf, billsForgivenBy, type Entry, type EntryType } from '../shared/udhaar.ts';
 import { productIdParam as idParam } from './products.ts';
 
 const params = z.object({ id: z.string() });
@@ -64,16 +68,34 @@ const unreversed = (entries: Entry[], e: Entry): bigint =>
 // Each live customer of the shop with balance, spend and visits. Bills count only while not cancelled.
 const customerStats = (shopId: string): SQL => sql`
   select c.id, c.name, c.phone, c.gstin, c.state_code, c.address, c.note, c.credit_limit::text as credit_limit, c.version,
-    coalesce(e.balance, 0.00) as balance, coalesce(b.spend, 0.00) as spend, coalesce(b.visits, 0)::int as visits, b.last_visit
+    c.birthday, c.anniversary,
+    c.birthday_set_on::text as birthday_set_on, c.anniversary_set_on::text as anniversary_set_on, coalesce(pt.points, 0)::int as points, coalesce(e.balance, 0.00) as balance, coalesce(b.spend, 0.00) - coalesce(x.value, 0.00) as spend, coalesce(b.visits, 0)::int as visits, b.last_visit
   from customer c
+  left join (select customer_id, sum(points) as points from points_entry where shop_id = ${shopId}::uuid group by customer_id) pt
+    on pt.customer_id = c.id
   left join (select customer_id, sum(amount) as balance from customer_entry where shop_id = ${shopId}::uuid group by customer_id) e
     on e.customer_id = c.id
   left join (select customer_id, sum(total) as spend, count(*) as visits, max(bill_date) as last_visit
     from bill where shop_id = ${shopId}::uuid and cancelled_at is null and customer_id is not null group by customer_id) b
     on b.customer_id = c.id
+  -- What came back off their bills. A bill with a return is never cancelled.
+  left join (select s.customer_id, sum(r.goods) as value from bill_return r join bill s on s.shop_id = r.shop_id and s.id = r.bill_id
+    where r.shop_id = ${shopId}::uuid and s.customer_id is not null group by s.customer_id) x
+    on x.customer_id = c.id
   where c.shop_id = ${shopId}::uuid and c.archived_at is null`;
 
-const listRow = (r: Record<string, unknown>) => ({
+// The offers due to these rows, asked for all of them at once.
+const offersTo = (tx: Tx, s: Loyalty, shopId: string, rows: Record<string, unknown>[]) =>
+  dueOffers(tx, s, shopId, rows.map((r) => ({
+    id: r.id as string,
+    birthday: r.birthday as string | null,
+    birthdaySetOn: r.birthday_set_on as string | null,
+    anniversary: r.anniversary as string | null,
+    anniversarySetOn: r.anniversary_set_on as string | null,
+  })));
+
+// `loyalty`: whether the shop's loyalty is on; off, a row says nothing of points, dates or offers.
+const listRow = (r: Record<string, unknown>, loyalty: boolean, offers: Map<string, Occasion>) => ({
   id: r.id as string,
   name: r.name as string,
   phone: r.phone as string,
@@ -81,7 +103,27 @@ const listRow = (r: Record<string, unknown>) => ({
   spend: formatMoney(parseMoney(r.spend as string)),
   visits: r.visits as number,
   lastVisit: r.last_visit === null ? null : String(r.last_visit),
+  ...(loyalty
+    ? {
+        loyalty: {
+          points: r.points as number,
+          birthday: r.birthday as string | null,
+          anniversary: r.anniversary as string | null,
+          offer: offers.get(r.id as string) ?? null,
+        },
+      }
+    : {}),
 });
+
+// The day a date was typed or changed goes with it: it counts from the day after.
+function setOn(changes: { birthday?: string | null; anniversary?: string | null }, current: Partial<Customer>, today: string) {
+  const out: { birthdaySetOn?: string | null; anniversarySetOn?: string | null } = {};
+  for (const key of ['birthday', 'anniversary'] as const) {
+    const next = changes[key];
+    if (next !== undefined && next !== (current[key] ?? null)) out[`${key}SetOn`] = next === null ? null : today;
+  }
+  return out;
+}
 
 type Account = {
   tx: Tx;
@@ -213,18 +255,21 @@ export function customerRoutes(app: App): void {
       if (!LOOKUP_KEYS.some((key) => hasPermission(user, key))) throw new AppError('FORBIDDEN');
       return withShop(shopId, async (tx) => {
         const [c] = await tx
-          .select({ id: customer.id, name: customer.name, limit: customer.creditLimit })
+          .select()
           .from(customer)
           .where(and(eq(customer.shopId, shopId), eq(customer.phone, req.body.phone), isNull(customer.archivedAt)));
         if (!c) return { customer: null };
         const balance = balanceOf(await entriesOf(tx, shopId, c.id));
-        const left = c.limit === null ? null : parseMoney(c.limit) - balance;
+        const left = c.creditLimit === null ? null : parseMoney(c.creditLimit) - balance;
+        const loyalty = await loyaltyOf(tx, shopId);
+        const seesPoints = loyalty.enabled && (hasPermission(user, 'bill.create') || hasPermission(user, 'customers.view'));
         return {
           customer: {
             id: c.id,
             name: c.name,
             balance: formatSignedMoney(balance),
             limitLeft: left === null ? null : formatMoney(left > 0n ? left : 0n),
+            ...(seesPoints ? { loyalty: { points: await pointsOf(tx, shopId, c.id), offer: await dueOffer(tx, loyalty, shopId, c) } } : {}),
           },
         };
       });
@@ -247,6 +292,13 @@ export function customerRoutes(app: App): void {
         // Lapsed: has bought before, and not in the last N days.
         if (q.lapsed) conds.push(sql`last_visit <= ${await shopToday(tx, shopId)}::date - ${q.lapsed}::int`);
         if (q.owing) conds.push(sql`balance > 0`);
+        const loyalty = await loyaltyOf(tx, shopId);
+        const { enabled, today } = loyalty;
+        if (q.occasion) {
+          if (!enabled) throw refuse("That filter isn't available. Reload the page.");
+          const days = sql.join(occasionDays(today, q.occasion === 'today' ? 1 : 7).map((md) => sql`${md}`), sql`, `);
+          conds.push(sql`(birthday in (${days}) or anniversary in (${days}))`);
+        }
         const order = {
           name: sql``,
           spend: sql`spend desc,`,
@@ -259,7 +311,8 @@ export function customerRoutes(app: App): void {
           order by ${order} lower(name) collate "und-x-icu", id limit ${PAGE} offset ${q.offset}`);
         // An offset past the last page returns no rows, so the total is counted then.
         const total = rows[0]?.total ?? (await tx.execute(sql`select count(*)::int as total from ${matched}`)).rows[0]!.total;
-        return { total: total as number, items: rows.map(listRow) };
+        const offers = await offersTo(tx, loyalty, shopId, rows);
+        return { total: total as number, items: rows.map((r) => listRow(r, enabled, offers)) };
       });
     },
   );
@@ -310,8 +363,9 @@ export function customerRoutes(app: App): void {
     return withShop(shopId, async (tx) => {
       const [r] = (await tx.execute(sql`select * from (${customerStats(shopId)}) s where id = ${id}::uuid`)).rows;
       if (!r) throw new AppError('NOT_FOUND');
+      const loyalty = await loyaltyOf(tx, shopId);
       return {
-        ...listRow(r),
+        ...listRow(r, loyalty.enabled, await offersTo(tx, loyalty, shopId, [r])),
         gstin: r.gstin as string,
         stateCode: r.state_code as string,
         address: r.address as string,
@@ -331,7 +385,8 @@ export function customerRoutes(app: App): void {
       if (b.stateCode && gstStateMismatch(b.gstin ?? '', b.stateCode)) throw refuse(GST_STATE_MESSAGE);
       try {
         const id = await shopWrite(req, 'customers.edit', async (tx) => {
-          const [made] = await tx.insert(customer).values({ shopId, ...b }).returning({ id: customer.id });
+          const dated = setOn(b, {}, await shopToday(tx, shopId));
+          const [made] = await tx.insert(customer).values({ shopId, ...b, ...dated }).returning({ id: customer.id });
           return made!.id;
         });
         return reply.code(201).send({ id });
@@ -353,7 +408,8 @@ export function customerRoutes(app: App): void {
         // The GST rule applies to the merged row, because a request may change only one of the two fields.
         const next = { ...current, ...changes };
         if (next.stateCode && gstStateMismatch(next.gstin, next.stateCode)) throw refuse(GST_STATE_MESSAGE);
-        await tx.update(customer).set({ ...changes, version: version + 1 }).where(and(eq(customer.shopId, shopId), eq(customer.id, id)));
+        const dated = setOn(changes, current, await shopToday(tx, shopId));
+        await tx.update(customer).set({ ...changes, ...dated, version: version + 1 }).where(and(eq(customer.shopId, shopId), eq(customer.id, id)));
       });
     } catch (error) {
       throw phoneTakenOr(error);
@@ -369,11 +425,15 @@ export function customerRoutes(app: App): void {
     await shopWrite(req, 'customers.edit', async (tx) => {
       await lockCustomer(tx, shopId, id);
       if (balanceOf(await entriesOf(tx, shopId, id)) !== 0n) throw new AppError('HAS_BALANCE');
+      // Points do not stop a deletion, also below zero.
+      const points = (await loyaltyOf(tx, shopId)).enabled ? await pointsOf(tx, shopId, id) : 0;
+      const dates = { birthday: null, birthdaySetOn: null, anniversary: null, anniversarySetOn: null };
       await tx
         .update(customer)
-        .set({ phone: '', name: '', gstin: '', stateCode: '', address: '', note: '', archivedAt: new Date() })
+        .set({ phone: '', name: '', gstin: '', stateCode: '', address: '', note: '', ...dates, archivedAt: new Date() })
         .where(and(eq(customer.shopId, shopId), eq(customer.id, id)));
-      await logActivity(tx, { shopId, actor: user.id, type: 'customer', notes: `Deleted customer ${id}.` });
+      const lost = points > 0 ? ` ${points} points were lost.` : '';
+      await logActivity(tx, { shopId, actor: user.id, type: 'customer', notes: `Deleted customer ${id}.${lost}` });
     });
     return reply.code(204).send();
   });
@@ -393,6 +453,55 @@ export function customerRoutes(app: App): void {
     });
     return reply.code(204).send();
   });
+
+  // The points account. It is not there while loyalty is off.
+  app.get(
+    '/customers/:id/points',
+    { config: { access: 'shop' }, schema: { params, querystring: entriesQuery, response: { 200: customerPointsResponse } } },
+    async (req) => {
+      requirePermission(req, 'customers.view');
+      const id = idParam(req.params.id);
+      const { shopId, user } = req.shop;
+      const before = req.query.before;
+      const opens = (branchId: string) => hasPermission(user, 'bill.history') && user.branchIds.includes(branchId);
+      return withShop(shopId, async (tx) => {
+        const [c] = await tx.select({ archivedAt: customer.archivedAt }).from(customer).where(and(eq(customer.shopId, shopId), eq(customer.id, id)));
+        if (!c || c.archivedAt !== null || !(await loyaltyOf(tx, shopId)).enabled) throw new AppError('NOT_FOUND');
+        const mine = sql`shop_id = ${shopId}::uuid and customer_id = ${id}::uuid`;
+        if (before !== undefined) {
+          const { rows } = await tx.execute(sql`select 1 from points_entry where ${mine} and id = ${before}::uuid`);
+          if (rows.length === 0) throw refuse('That page is out of date. Reload the account and try again.');
+        }
+        // The running balance is summed over the whole account before the page is cut. One extra row shows a next page.
+        const { rows } = await tx.execute(sql`
+          with account as (
+            select x.*, sum(x.points) over (order by x.created_at, x.id)::int as balance from points_entry x where ${mine}
+          )
+          select a.id, a.type, a.points, a.balance, to_char(a.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at,
+            br.name as branch_name, a.actor_name, a.bill_id, a.branch_id, b.number as bill_number, r.number as return_number
+          from account a
+          join branch br on br.shop_id = a.shop_id and br.id = a.branch_id
+          join bill b on b.shop_id = a.shop_id and b.id = a.bill_id
+          left join bill_return r on r.shop_id = a.shop_id and r.id = a.return_id
+          ${before === undefined ? sql`` : sql`where (a.created_at, a.id) < (select created_at, id from points_entry where id = ${before}::uuid)`}
+          order by a.created_at desc, a.id desc
+          limit ${PAGE + 1}`);
+        const items = rows.slice(0, PAGE).map((r) => ({
+          id: r.id as string,
+          type: pointsType.parse(r.type),
+          points: r.points as number,
+          balance: r.balance as number,
+          at: r.at as string,
+          branchName: r.branch_name as string,
+          actorName: r.actor_name as string,
+          billId: opens(r.branch_id as string) ? (r.bill_id as string) : null,
+          billNumber: r.bill_number as string,
+          returnNumber: (r.return_number as string | null) ?? null,
+        }));
+        return { points: await pointsOf(tx, shopId, id), items, next: rows.length > PAGE ? items[PAGE - 1]!.id : null };
+      });
+    },
+  );
 
   app.get(
     '/customers/:id/entries',
@@ -540,10 +649,37 @@ export function customerRoutes(app: App): void {
     if (target.type === 'opening' && accountOf(a.entries).writtenOff.has(target.id)) {
       throw refuse('Part of this opening balance was written off. Reverse the write-off first.');
     }
+    // Goods that came back would be owed for again. Returns write their entries under this customer's lock, and a
+    // return of written-off goods writes none, so the returns themselves are asked.
+    if (target.type === 'write_off') {
+      const forgiven = billsForgivenBy(a.entries, target.id);
+      const [returned] =
+        forgiven.length === 0
+          ? []
+          : await a.tx.select({ id: billReturn.id }).from(billReturn).where(and(eq(billReturn.shopId, a.shopId), inArray(billReturn.billId, forgiven))).limit(1);
+      if (returned) throw refuse("Goods on a bill this write-off forgave were returned, so it can't be reversed.");
+    }
     // As it would be written: after every other entry.
     const planned: Entry = { id: 'planned', type: 'reversal', amount: -left, billId: null, reverses: target.id, on: a.today, at: '9999' };
     if (accountOf([...a.entries, planned]).unbacked > 0n) {
-      throw refuse('The credit this would take away was already used on a bill. Cancel that bill first.');
+      // A bill with a return can't be cancelled, so it is not told to be.
+      const spent = a.entries.flatMap((e) => (e.type === 'credit_used' || e.type === 'return_used' ? [e.billId!] : []));
+      const bills = await a.tx
+        .select({ returned: sql<boolean>`exists (select 1 from bill_return r where r.shop_id = bill.shop_id and r.bill_id = bill.id)` })
+        .from(bill)
+        .where(and(eq(bill.shopId, a.shopId), inArray(bill.id, spent), isNull(bill.cancelledAt)));
+      const kept = bills.filter((x) => x.returned).length;
+      const one = bills.length <= 1;
+      if (kept > 0 && kept === bills.length) {
+        throw refuse(
+          one
+            ? "The credit this would take away paid for a bill that has a return. That bill can't be cancelled, so this can't be reversed."
+            : "The credit this would take away paid for bills that have returns. Those bills can't be cancelled, so this can't be reversed.",
+        );
+      }
+      const which = one ? 'that bill' : kept > 0 ? 'one of them' : 'those bills';
+      const only = kept > 0 ? ', if nothing on it was returned' : '';
+      throw refuse(`The credit this would take away was already used on ${one ? 'a bill' : 'bills'}. Cancel ${which} first${only}.`);
     }
     await a.log(`Reversed ${kind} of ${formatMoney(left < 0n ? -left : left)} for customer ${a.customerId}.`);
     return a.add({ type: 'reversal', amount: -left, reverses: target.id, note: b.reason });

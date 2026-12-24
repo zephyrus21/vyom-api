@@ -711,7 +711,7 @@ describe('a branch code once the branch has billed', () => {
   const counter = (shopId: string, branchId: string, series: string, forYear: number) =>
     asSuperuser('insert into bill_counter (shop_id, branch_id, series, year, next_no) values ($1, $2, $3, $4, 2)', [shopId, branchId, series, forYear]);
 
-  it.each(['gst', 'normal', 'receipt'])('cannot change once a %s number is given this financial year', async (series) => {
+  it.each(['gst', 'normal', 'receipt', 'return_gst', 'return'])('cannot change once a %s number is given this financial year', async (series) => {
     const { owner, shopId, branchId } = await setup(null);
     await counter(shopId, branchId, series, year);
 

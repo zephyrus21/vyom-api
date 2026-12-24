@@ -12,6 +12,7 @@ const MAX_PROBLEMS = 200;
 export const HEADINGS = [
   'Name', 'Category', 'Unit', 'Option 1', 'Value 1', 'Option 2', 'Value 2', 'Option 3', 'Value 3', 'Barcode', 'Cost price',
   'Sell price', 'Opening qty', 'Pack size', 'Piece unit', 'Piece price', 'HSN', 'GST rate', 'Low stock level', 'Tracks expiry', 'Expiry date', 'Count stock',
+  'Can be returned',
 ];
 // The limits productFields puts on a product: up to 10 details, each label up to 30 characters.
 const MAX_DETAILS = 10;
@@ -20,8 +21,8 @@ const MAX_COLUMNS = HEADINGS.length + MAX_DETAILS;
 const example = (values: Record<string, string>) => HEADINGS.map((h) => values[h] ?? '').join(',');
 export const IMPORT_TEMPLATE = [
   HEADINGS.join(','),
-  example({ Name: 'Sample item', Unit: 'pcs', 'Sell price': '100', 'Opening qty': '10', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes' }),
-  example({ Name: 'Sample weighed item', Unit: 'kg', 'Sell price': '150', 'Opening qty': '2.5', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes' }),
+  example({ Name: 'Sample item', Unit: 'pcs', 'Sell price': '100', 'Opening qty': '10', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes', 'Can be returned': 'Yes' }),
+  example({ Name: 'Sample weighed item', Unit: 'kg', 'Sell price': '150', 'Opening qty': '2.5', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes', 'Can be returned': 'Yes' }),
   '',
 ].join('\n');
 
@@ -227,6 +228,7 @@ type Row = {
   low: string;
   tracks: string;
   counts: string;
+  returnable: string;
   expiry: string;
   expiryCell: string;
   extras: string[];
@@ -400,6 +402,7 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
       low: quantity('Low stock level', cell('low stock level')),
       tracks: cell('tracks expiry'),
       counts: cell('count stock'),
+      returnable: cell('can be returned'),
       expiryCell: cell('expiry date'),
       expiry: expiryOf(cell('expiry date')),
       extras: detailCols.map((i) => (r.cells[i] ?? '').trim()),
@@ -449,6 +452,7 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
       ['Low stock level', (r) => r.low],
       ['Tracks expiry', (r) => r.tracks],
       ['Count stock', (r) => r.counts],
+      ['Can be returned', (r) => r.returnable],
       ...detailLabels.map((label, j): [string, (r: Row) => string] => [label, (r) => r.extras[j]!]),
     ];
     for (const r of members.slice(1)) {
@@ -501,6 +505,8 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
     // Empty means yes.
     const counts = key(first.counts) !== 'no';
     if (counts && first.counts !== '' && key(first.counts) !== 'yes') errors.push({ row: first.row, message: 'Count stock must be Yes or No, or left empty.' });
+    const returnable = key(first.returnable) !== 'no';
+    if (returnable && first.returnable !== '' && key(first.returnable) !== 'yes') errors.push({ row: first.row, message: 'Can be returned must be Yes or No, or left empty.' });
 
     const optionNames = first.options.filter((o) => o !== '');
     const optionCount = optionNames.length;
@@ -547,6 +553,7 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
       gstRate: first.gst === '' ? '0' : first.gst,
       tracksExpiry: tracks,
       countsStock: counts,
+      returnable,
       lowStockLevel: first.low === '' ? null : first.low,
       packSize: first.pack === '' ? null : first.pack,
       pieceUnitId: first.pieceUnit === '' ? null : (pieceUnit?.id ?? NIL_UUID),

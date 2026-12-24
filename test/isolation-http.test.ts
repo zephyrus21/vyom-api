@@ -21,7 +21,7 @@ import {
 
 // Shop A's people act on the routes. Shop B is the victim: every id and every value below is its own.
 type Run = 'owner' | 'manager';
-type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill';
+type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return';
 
 type Case = {
   route: string;
@@ -58,6 +58,7 @@ const MANAGER_PERMISSIONS: PermissionKey[] = [
   'credit.manage',
   'bill.create',
   'bill.history',
+  'bill.return',
   'bill.cancel',
 ];
 const LOGO = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)]);
@@ -100,6 +101,14 @@ const billFor = (variantId: string) => ({
   seenTotal: '10',
   seen: { pricesIncludeGst: true, roundBills: true },
 });
+const returnFor = () => ({
+  requestKey: randomUUID(),
+  lines: [{ lineNo: 1, qty: '1', sellable: true }],
+  give: 'money',
+  method: 'cash',
+  outsideRules: false,
+  seen: { value: '1', lowered: '0', give: '1', returns: 0 },
+});
 // A customer of shop A, for sending shop B's entry under a customer of one's own.
 let aCustomerId = '';
 
@@ -118,6 +127,23 @@ const SHOP_B = {
   staffUserId: 'ysolde.penrose',
   logNote: 'Sentinel ledger 7Q4X',
 };
+
+// A well-formed exchange, of a variant that does not exist.
+const exchangeFor = () => ({
+  requestKey: randomUUID(),
+  back: { lines: [{ lineNo: 1, qty: '1', sellable: true }], outsideRules: false },
+  bill: {
+    kind: 'normal',
+    lines: [{ variantId: randomUUID(), inPieces: false, qty: '1', discount: null, seen: { price: '1', gstRate: '0' } }],
+    discount: null,
+    customer: null,
+    payments: {},
+    seenTotal: '1',
+    seen: { pricesIncludeGst: true, roundBills: true },
+  },
+  rest: { give: null },
+  seen: { value: '1', lowered: '0', used: '1', give: '0', returns: 0 },
+});
 
 // Every route with access "shop" needs at least one case here. A missing route fails the coverage test, and so does a case with no route.
 const CASES: Case[] = [
@@ -575,6 +601,14 @@ const CASES: Case[] = [
     send: (c, _run, id) => c.get(`/customers/${id}/entries`),
   },
   {
+    route: 'GET /customers/:id/points',
+    runs: BOTH,
+    victim: 'customer',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/customers/${id}/points`),
+  },
+  {
     route: 'POST /customers/:id/payments',
     runs: BOTH,
     victim: 'customer',
@@ -656,6 +690,47 @@ const CASES: Case[] = [
     status: 200,
     send: (c) => c.post('/bills/search', { customerId: victimIds.customer }, { 'x-branch-id': aBranchId }),
   },
+  {
+    route: 'GET /bills/by-number',
+    runs: BOTH,
+    victim: 'billNumber',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, number) => c.get(`/bills/by-number?number=${number}`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'GET /bills/:id/return',
+    runs: BOTH,
+    victim: 'bill',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/bills/${id}/return`, { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /bills/:id/returns',
+    runs: BOTH,
+    victim: 'bill',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/bills/${id}/returns`, returnFor(), { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'POST /bills/:id/exchange',
+    runs: BOTH,
+    victim: 'bill',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.post(`/bills/${id}/exchange`, exchangeFor(), { 'x-branch-id': aBranchId }),
+  },
+  {
+    route: 'GET /returns/:id',
+    runs: BOTH,
+    victim: 'return',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.get(`/returns/${id}`, { 'x-branch-id': aBranchId }),
+  },
+  { route: 'POST /returns/search', runs: BOTH, status: 200, send: (c) => c.post('/returns/search', { search: 'Victim' }, { 'x-branch-id': aBranchId }) },
   { route: 'GET /bills/summary', runs: BOTH, status: 200, send: (c) => c.get('/bills/summary?date=2026-01-05', { 'x-branch-id': aBranchId }) },
   {
     route: 'GET /customers/:id/entries/:entryId/receipt',
@@ -754,6 +829,8 @@ async function snapshotVictim(shopId: string) {
     customer_entry: await q('select * from customer_entry where shop_id = $1 order by id'),
     bill: await q('select * from bill where shop_id = $1'),
     bill_counter: await q('select * from bill_counter where shop_id = $1'),
+    bill_return: await q('select * from bill_return where shop_id = $1'),
+    bill_return_line: await q('select * from bill_return_line where shop_id = $1'),
   };
 }
 
@@ -886,6 +963,8 @@ beforeAll(async () => {
   await asSuperuser(`update product set details = '[{"label": "Victim shelf", "value": "Hidden"}]' where id = $1`, [victimProduct]);
   victimIds.batch = victimBatch as string;
   // Shop B's customer, who owes it money.
+  // Loyalty on in both shops, so that its routes and fields are really there to leak.
+  await asSuperuser('update shop_settings set loyalty_enabled = true');
   const [{ id: victimCustomer }] = await asSuperuser("insert into customer (shop_id, phone, name) values ($1, $2, 'Victim Vale') returning id", [b.shopId, VICTIM_PHONE]);
   const [{ id: victimEntry }] = await asSuperuser(
     "insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor_name) values ($1, $2, $3, 'opening', 4321.09, '2026-01-05', 'x') returning id",
@@ -903,6 +982,14 @@ beforeAll(async () => {
     [b.shopId, b.branchId, victimCustomer],
   );
   victimIds.bill = victimBill as string;
+  victimIds.billNumber = 'QZX/N2627/0001';
+  const [{ id: victimReturn }] = await asSuperuser(
+    `insert into bill_return (shop_id, branch_id, bill_id, number, kind, return_date, goods, round_off, value, taxable, cgst, sgst, igst,
+       lowered, exchanged, given, kept, covered, lost, everything, actor_name)
+     values ($1, $2, $3, 'QZX/NC2627/0001', 'normal', '2026-01-05', 4321.09, 0, 4321.09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4321.09, false, 'x') returning id`,
+    [b.shopId, b.branchId, victimBill],
+  );
+  victimIds.return = victimReturn as string;
   before = await snapshotVictim(b.shopId);
   victimTokens = [
     ['shop id', b.shopId],
@@ -940,6 +1027,8 @@ beforeAll(async () => {
     ['victim entry id', victimIds.entry],
     ['victim bill id', victimIds.bill],
     ['victim bill number', 'QZX/N2627/0001'],
+    ['victim return id', victimIds.return],
+    ['victim return number', 'QZX/NC2627/0001'],
     ['victim balance', '4321.09'],
     ['victim low stock level', '13.375'],
     ['victim photo bytes (base64)', VICTIM_PHOTO.toString('base64')],
@@ -974,6 +1063,12 @@ const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply
   'GET /bills/:id/cancel': (client, id) => client.get(`/bills/${randomUUID()}/cancel`, { 'x-branch-id': id }),
   'POST /bills/:id/cancel': (client, id) =>
     client.post(`/bills/${randomUUID()}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'keep', seenGiveBack: '0' }, { 'x-branch-id': id }),
+  'GET /bills/by-number': (client, id) => client.get('/bills/by-number?number=X', { 'x-branch-id': id }),
+  'GET /bills/:id/return': (client, id) => client.get(`/bills/${randomUUID()}/return`, { 'x-branch-id': id }),
+  'POST /bills/:id/returns': (client, id) => client.post(`/bills/${randomUUID()}/returns`, returnFor(), { 'x-branch-id': id }),
+  'POST /bills/:id/exchange': (client, id) => client.post(`/bills/${randomUUID()}/exchange`, exchangeFor(), { 'x-branch-id': id }),
+  'GET /returns/:id': (client, id) => client.get(`/returns/${randomUUID()}`, { 'x-branch-id': id }),
+  'POST /returns/search': (client, id) => client.post('/returns/search', {}, { 'x-branch-id': id }),
   'POST /stock/in': (client, id) =>
     client.post('/stock/in', { requestKey: randomUUID(), variantId: randomUUID(), qty: '1', inPieces: false, expiryDate: null, source: '', notes: '' }, { 'x-branch-id': id }),
   'POST /stock/out': (client, id) =>

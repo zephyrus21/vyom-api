@@ -280,6 +280,7 @@ describe("product rows and details", () => {
       tracksExpiry: false,
       countsStock: true,
       asksPrice: false,
+      returnable: true,
       lowStockLevel: null,
       packSize: null,
       pieceUnitId: null,
@@ -322,6 +323,7 @@ const SAMPLE_VARIANT_ROW = {
   stock: { packs: "2", loose: "40" }, status: "low", short: { packs: "1", loose: "0" },
 };
 const SELLING_FLAGS = { countsStock: true, asksPrice: false };
+const RETURN_RULES = { returnMoney: true, returnExchange: true, returnCredit: true, returnDays: null };
 const SAMPLE_ROW = {
   id: A, name: "Tea", categoryName: "Staples", unitName: "pcs", pieceUnitName: "pcs", packSize: "100",
   tracksExpiry: true, ...SELLING_FLAGS, photoVersion: "2", optionNames: ["Size"], lowCount: 1, outCount: 1,
@@ -334,12 +336,12 @@ const SAMPLES: Record<string, unknown> = {
     reasons: [{ id: A, name: "Damaged", isLoss: true }],
   },
   settingsResponse: { usesOptions: true, usesExpiry: true, usesPacks: true, pricesIncludeGst: true, lowStockLevel: "5", expiringSoonDays: 7,
-    sellWithoutStock: true, showTiles: true, roundBills: true, receiptFooter: "Thank you",
+    sellWithoutStock: true, showTiles: true, roundBills: true, receiptFooter: "Thank you", ...RETURN_RULES, returnDays: 30,
   },
   productRow: SAMPLE_ROW,
   productListResponse: { total: 1, items: [SAMPLE_ROW] },
   productDetail: {
-    name: "Tea", categoryId: A, unitId: A, hsn: "1006", gstRate: "5.00", tracksExpiry: true, ...SELLING_FLAGS, lowStockLevel: "5",
+    name: "Tea", categoryId: A, unitId: A, hsn: "1006", gstRate: "5.00", tracksExpiry: true, ...SELLING_FLAGS, returnable: false, lowStockLevel: "5",
     packSize: "100", pieceUnitId: B, optionNames: ["Size"], details: [{ label: "Brand", value: "X" }],
     id: B, version: 4, photoVersion: "2", categoryName: "Staples", unitName: "pcs", pieceUnitName: "pcs",
     variants: [{ ...SAMPLE_VARIANT_ROW, costPrice: "80.00" }],

@@ -1403,3 +1403,24 @@ describe('a product on a bill', () => {
     expect(row).toEqual({ archived: true });
   });
 });
+
+describe('can be returned', () => {
+  const stored = async (id: string) => (await asSuperuser('select returnable from product where id = $1', [id]))[0]!.returnable;
+
+  it('is yes for a new product, saved through create and edit, kept when left out, and logged', async () => {
+    ctx = await setup();
+    const plain = await createdId(ctx.owner);
+    const id = await createdId(ctx.owner, { name: 'Cut cloth', returnable: false });
+
+    expect([(await detail(ctx.owner, plain)).returnable, (await detail(ctx.owner, id)).returnable]).toEqual([true, false]);
+    expect([await stored(plain), await stored(id)]).toEqual([true, false]);
+
+    const { returnable: _r, ...form } = formOf(await detail(ctx.owner, id), { name: 'Cloth' });
+    expect((await edit(ctx.owner, id, form)).statusCode).toBe(204);
+    expect(await stored(id)).toBe(false);
+
+    expect((await edit(ctx.owner, id, formOf(await detail(ctx.owner, id), { returnable: true }))).statusCode).toBe(204);
+    expect(await stored(id)).toBe(true);
+    expect((await activityNotes()).at(-1)).toContain('can be returned');
+  });
+});

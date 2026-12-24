@@ -15,6 +15,8 @@ export const entryType = z.enum([
   "credit_used",
   "credit_kept",
   "refund",
+  "return",
+  "return_used",
 ] as const satisfies readonly EntryType[]);
 
 // A phone number as typed: spaces and dashes, a leading +91 and one leading 0 are removed, and 10 digits must be left.
@@ -22,6 +24,13 @@ export const phoneInput = z
   .string()
   .overwrite((s) => s.replace(/[\s-]/g, "").replace(/^\+91/, "").replace(/^0/, ""))
   .regex(/^[0-9]{10}$/, "Enter a 10-digit phone number.");
+
+// A birthday or anniversary as day and month, "MM-DD". The year is not asked. 29 February is a day.
+export const monthDay = z
+  .string()
+  .refine((s) => /^[0-9]{2}-[0-9]{2}$/.test(s) && new Date(`2024-${s}T00:00:00Z`).toJSON()?.slice(5, 10) === s, "Choose a day and a month.");
+export const occasion = z.enum(["birthday", "anniversary"]);
+export const pointsType = z.enum(["earn", "use", "return", "cancel"]);
 
 const upTo = (max: number, what: string) => z.string().trim().max(max, `Use up to ${max} characters for the ${what}.`);
 const reason = upTo(200, "reason").min(1, "Please give a reason.");
@@ -34,6 +43,9 @@ const details = {
   stateCode: gstStateCode,
   address,
   note: upTo(200, "note"),
+  // null clears the date. Left out: unchanged.
+  birthday: monthDay.nullable(),
+  anniversary: monthDay.nullable(),
 };
 
 export const customerLookupBody = z.strictObject({ phone: phoneInput });
@@ -42,6 +54,8 @@ export const customerSearchBody = z.strictObject({
   search: upTo(120, "search").optional(),
   lapsed: z.union([z.literal(30), z.literal(60), z.literal(90)]).optional(),
   owing: z.boolean().optional(),
+  // Birthday or anniversary: today, or in the 7 days that start today. Only with loyalty on.
+  occasion: z.enum(["today", "week"]).optional(),
   sort: z.enum(["name", "spend", "visits", "lastVisit"]),
   offset: z.int().min(0),
 });
@@ -62,8 +76,18 @@ export const entriesQuery = z.strictObject({ before: requestId.optional() });
 // ─── Responses ──────────────────────────────────────────────────────────────
 // Money is text with two decimals; a balance below zero means the shop holds the customer's money.
 
+// Every `loyalty` in an answer, here and elsewhere, is left out altogether while the shop's loyalty is off.
 export const customerLookupResponse = z.object({
-  customer: z.object({ id: z.uuid(), name: z.string(), balance: z.string(), limitLeft: z.string().nullable() }).nullable(),
+  customer: z
+    .object({
+      id: z.uuid(),
+      name: z.string(),
+      balance: z.string(),
+      limitLeft: z.string().nullable(),
+      // With bill.create or customers.view. `offer`: the one due today. Never the dates.
+      loyalty: z.object({ points: z.int(), offer: occasion.nullable() }).optional(),
+    })
+    .nullable(),
 });
 const listRow = z.object({
   id: z.uuid(),
@@ -73,6 +97,8 @@ const listRow = z.object({
   spend: z.string(),
   visits: z.int(),
   lastVisit: z.string().nullable(),
+  // `offer`: what a bill made today would get, by the rule of billing.
+  loyalty: z.object({ points: z.int(), birthday: monthDay.nullable(), anniversary: monthDay.nullable(), offer: occasion.nullable() }).optional(),
 });
 export const customerSearchResponse = z.object({ total: z.int(), items: z.array(listRow) });
 export const customerResponse = listRow.extend({
@@ -107,6 +133,25 @@ export const entriesResponse = z.object({
       reverses: z.uuid().nullable(),
       // How much can still be reversed; null when nothing can, or the person may not.
       reversible: z.string().nullable(),
+    }),
+  ),
+  next: z.uuid().nullable(),
+});
+// A customer's points, newest first. `balance` is the sum just after the entry; it can be below zero.
+export const customerPointsResponse = z.object({
+  points: z.int(),
+  items: z.array(
+    z.object({
+      id: z.uuid(),
+      type: pointsType,
+      points: z.int(),
+      balance: z.int(),
+      at: z.string(),
+      branchName: z.string(),
+      actorName: z.string(),
+      billId: z.uuid().nullable(), // null where the person may not open the bill
+      billNumber: z.string(),
+      returnNumber: z.string().nullable(),
     }),
   ),
   next: z.uuid().nullable(),

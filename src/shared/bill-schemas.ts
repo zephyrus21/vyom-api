@@ -1,7 +1,8 @@
 import { z } from "zod";
 
 export const billKind = z.enum(["gst", "normal", "supply"]); // as BillKind in bill-math.ts
-export const billMethod = z.enum(["cash", "upi", "card", "udhaar", "credit"]);
+// "exchange": what a return paid towards the new bill. The server sets it; no request may.
+export const billMethod = z.enum(["cash", "upi", "card", "udhaar", "credit", "exchange"]);
 // Money that changes hands: a payment on an account, a refund, what is given back for a cancelled bill.
 export const moneyMethod = billMethod.extract(["cash", "upi", "card"]);
 export const discountKind = z.enum(["percent", "amount"]);

@@ -10,6 +10,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  type PgTableExtraConfigValue,
   primaryKey,
   text,
   timestamp,
@@ -205,10 +206,26 @@ export const shopSettings = pgTable(
     showTiles: boolean('show_tiles').notNull().default(true),
     roundBills: boolean('round_bills').notNull().default(true),
     receiptFooter: text('receipt_footer').notNull().default(''),
+    returnMoney: boolean('return_money').notNull().default(true),
+    returnExchange: boolean('return_exchange').notNull().default(true),
+    returnCredit: boolean('return_credit').notNull().default(true),
+    returnDays: integer('return_days'), // null: no time limit
+    loyaltyEnabled: boolean('loyalty_enabled').notNull().default(false),
+    earnPoints: integer('earn_points').notNull().default(1),
+    earnPer: money('earn_per').notNull().default('100'),
+    pointsPerRupee: integer('points_per_rupee').notNull().default(10),
+    minPoints: integer('min_points').notNull().default(100),
+    offerPercent: money('offer_percent').notNull().default('10'),
+    offerCap: money('offer_cap').notNull().default('200'),
   },
   (t) => [
     check('shop_settings_low_stock_check', sql`${t.lowStockLevel} >= 0 and ${t.lowStockLevel} <> 'NaN'::numeric`),
     check('shop_settings_expiring_days_check', sql`${t.expiringSoonDays} between 0 and 365`),
+    check('shop_settings_return_days_check', sql`${t.returnDays} between 1 and 365`),
+    check(
+      'shop_settings_loyalty_check',
+      sql`${t.earnPoints} >= 0 and ${t.earnPer} > 0 and ${t.earnPer} <> 'NaN'::numeric and ${t.pointsPerRupee} > 0 and ${t.minPoints} >= 0 and ${t.offerPercent} between 0 and 100 and ${t.offerCap} >= 0 and ${t.offerCap} <> 'NaN'::numeric`,
+    ),
   ],
 );
 
@@ -277,6 +294,7 @@ export const product = pgTable(
     // Off: a service or the like, with no stock. Only then can its price be typed on the bill.
     countsStock: boolean('counts_stock').notNull().default(true),
     asksPrice: boolean('asks_price').notNull().default(false),
+    returnable: boolean('returnable').notNull().default(true),
     version: integer('version').notNull().default(1),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: now(),
@@ -427,7 +445,7 @@ export const stockMovement = pgTable(
     index('stock_movement_shop_variant_created_at_idx').on(t.shopId, t.variantId, t.createdAt),
     check(
       'stock_movement_type_check',
-      sql`${t.type} in ('opening', 'in', 'out', 'write_off', 'expiry_change', 'sale', 'sale_cancel', 'count')`,
+      sql`${t.type} in ('opening', 'in', 'out', 'write_off', 'expiry_change', 'sale', 'sale_cancel', 'count', 'sale_return')`,
     ),
     check('stock_movement_qty_check', sql`(${t.qty} > 0 or ${t.type} = 'expiry_change') and ${t.qty} <> 'NaN'::numeric`),
     check('stock_movement_loss_value_check', sql`${t.lossValue} >= 0 and ${t.lossValue} <> 'NaN'::numeric`),
@@ -465,6 +483,11 @@ export const customer = pgTable(
     address: text('address').notNull().default(''),
     note: text('note').notNull().default(''),
     creditLimit: money('credit_limit'),
+    // Day and month, "MM-DD", and the shop's day each was typed or changed.
+    birthday: text('birthday'),
+    birthdaySetOn: date('birthday_set_on', { mode: 'string' }),
+    anniversary: text('anniversary'),
+    anniversarySetOn: date('anniversary_set_on', { mode: 'string' }),
     version: integer('version').notNull().default(1),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: now(),
@@ -473,6 +496,8 @@ export const customer = pgTable(
     unique('customer_shop_id_id_key').on(t.shopId, t.id),
     uniqueIndex('customer_shop_phone_key').on(t.shopId, t.phone).where(sql`${t.archivedAt} is null`),
     check('customer_phone_check', sql`${t.phone} ~ '^[0-9]{10}$' or (${t.phone} = '' and ${t.archivedAt} is not null)`),
+    check('customer_birthday_check', sql`${t.birthday} is null or (${t.birthday} ~ '^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' and ${t.birthdaySetOn} is not null)`),
+    check('customer_anniversary_check', sql`${t.anniversary} is null or (${t.anniversary} ~ '^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' and ${t.anniversarySetOn} is not null)`),
     check('customer_credit_limit_check', sql`${t.creditLimit} >= 0 and ${t.creditLimit} <> 'NaN'::numeric`),
   ],
 );
@@ -523,11 +548,31 @@ export const bill = pgTable(
     cancelledReason: text('cancelled_reason'),
     returnedMethod: text('returned_method'),
     returnedAmount: money('returned_amount').notNull().default('0'),
+    // Whether the shop rounded bills then: a return of this one rounds the same way.
+    rounded: boolean('rounded').notNull().default(false),
+    // The return this bill is the exchange for. It is on the new bill, so that no return row is ever updated.
+    exchangeReturnId: uuid('exchange_return_id'),
+    // Loyalty. The offer and the points' worth are part of the lines' bill_discount. The rates are the shop's of the day.
+    offerKind: text('offer_kind'),
+    offerAmount: money('offer_amount').notNull().default('0'),
+    pointsUsed: integer('points_used').notNull().default(0),
+    pointsValue: money('points_value').notNull().default('0'),
+    pointsEarned: integer('points_earned').notNull().default(0),
+    // The customer's points just after this bill; null without an account or from before loyalty.
+    // Where the bill has swap lines, what was paid for the other lines: its own points are earned on that.
+    ownPaid: money('own_paid'),
+    pointsAfter: integer('points_after'),
+    pointsPerRupee: integer('points_per_rupee'),
+    earnPoints: integer('earn_points'),
+    earnPer: money('earn_per'),
   },
-  (t) => [
+  // The return type is written out because bill and bill_return reference each other.
+  (t): PgTableExtraConfigValue[] => [
     unique('bill_shop_id_id_key').on(t.shopId, t.id),
     unique('bill_shop_id_branch_id_id_key').on(t.shopId, t.branchId, t.id),
     unique('bill_shop_id_number_key').on(t.shopId, t.number),
+    unique('bill_shop_exchange_return_key').on(t.shopId, t.exchangeReturnId),
+    foreignKey({ columns: [t.shopId, t.branchId, t.exchangeReturnId], foreignColumns: [billReturn.shopId, billReturn.branchId, billReturn.id] }),
     index('bill_shop_customer_idx').on(t.shopId, t.customerId),
     index('bill_shop_branch_created_at_idx').on(t.shopId, t.branchId, t.createdAt),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
@@ -543,8 +588,14 @@ export const bill = pgTable(
         sql` and `,
       ),
     ),
-    check('bill_round_off_check', sql`${t.roundOff} between -1 and 1`),
+    // An exchange's new bill is not held to a rupee: swapped lines are not rounded again, and chains of them add up.
+    check('bill_round_off_check', sql`${t.roundOff} <> 'NaN'::numeric and (${t.exchangeReturnId} is not null or ${t.roundOff} between -1 and 1)`),
     check('bill_balance_check', sql`${t.creditBalanceAfter} <> 'NaN'::numeric`),
+    check(
+      'bill_loyalty_check',
+      sql`${t.offerKind} in ('birthday', 'anniversary') and ${t.offerAmount} >= 0 and ${t.offerAmount} <> 'NaN'::numeric and ${t.pointsUsed} >= 0 and ${t.pointsValue} >= 0 and ${t.pointsValue} <> 'NaN'::numeric and ${t.pointsEarned} >= 0 and ${t.earnPer} <> 'NaN'::numeric`,
+    ),
+    check('bill_own_paid_check', sql`${t.ownPaid} >= 0 and ${t.ownPaid} <> 'NaN'::numeric`),
     check('bill_returned_method_check', sql`${t.returnedMethod} in ('cash', 'upi', 'card')`),
   ],
 );
@@ -587,6 +638,12 @@ export const billLine = pgTable(
     packSize: qty('pack_size'),
     taken: jsonb('taken').$type<{ expiryDate: string | null; qty: string }[]>().notNull().default(sql`'[]'`),
     shortQty: qty('short_qty').notNull().default('0'),
+    // On the new bill of an exchange: the same product back at the old price.
+    swap: boolean('swap').notNull().default(false),
+    // A swap line's share of the points of the bill it was swapped from, and the bill whose offer its goods hold.
+    pointsUsed: integer('points_used').notNull().default(0),
+    pointsEarned: integer('points_earned').notNull().default(0),
+    offerBillId: uuid('offer_bill_id'),
   },
   (t) => [
     unique('bill_line_shop_bill_line_no_key').on(t.shopId, t.billId, t.lineNo),
@@ -595,6 +652,9 @@ export const billLine = pgTable(
     foreignKey({ columns: [t.shopId, t.variantId], foreignColumns: [variant.shopId, variant.id] }),
     index('bill_line_shop_branch_bill_at_idx').on(t.shopId, t.branchId, t.billAt),
     index('bill_line_shop_variant_idx').on(t.shopId, t.variantId),
+    foreignKey({ columns: [t.shopId, t.offerBillId], foreignColumns: [bill.shopId, bill.id] }),
+    index('bill_line_shop_offer_bill_idx').on(t.shopId, t.offerBillId).where(sql`${t.offerBillId} is not null`),
+    check('bill_line_points_check', sql`${t.pointsUsed} >= 0 and ${t.pointsEarned} >= 0`),
     check('bill_line_qty_check', sql`${t.qty} > 0 and ${t.qty} <> 'NaN'::numeric and ${t.shortQty} >= 0 and ${t.shortQty} <> 'NaN'::numeric`),
     check('bill_line_discount_check', sql`(${t.discountKind} is null) = (${t.discountValue} is null) and ${t.discountKind} in ('percent', 'amount') and ${t.discountValue} >= 0 and ${t.discountValue} <> 'NaN'::numeric`),
     check(
@@ -620,7 +680,7 @@ export const billPayment = pgTable(
   (t) => [
     primaryKey({ columns: [t.shopId, t.billId, t.method] }),
     foreignKey({ columns: [t.shopId, t.billId], foreignColumns: [bill.shopId, bill.id] }),
-    check('bill_payment_method_check', sql`${t.method} in ('cash', 'upi', 'card', 'udhaar', 'credit')`),
+    check('bill_payment_method_check', sql`${t.method} in ('cash', 'upi', 'card', 'udhaar', 'credit', 'exchange')`),
     check('bill_payment_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
   ],
 );
@@ -637,6 +697,7 @@ export const customerEntry = pgTable(
     amount: money('amount').notNull(),
     billId: uuid('bill_id'),
     reverses: uuid('reverses'),
+    returnId: uuid('return_id'),
     onDate: date('on_date', { mode: 'string' }).notNull(),
     method: text('method'),
     note: text('note').notNull().default(''),
@@ -652,21 +713,23 @@ export const customerEntry = pgTable(
     foreignKey({ columns: [t.shopId, t.customerId], foreignColumns: [customer.shopId, customer.id] }),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
     foreignKey({ columns: [t.shopId, t.billId], foreignColumns: [bill.shopId, bill.id] }),
+    foreignKey({ columns: [t.shopId, t.returnId], foreignColumns: [billReturn.shopId, billReturn.id] }),
     // An entry of the same customer.
     foreignKey({ columns: [t.shopId, t.customerId, t.reverses], foreignColumns: [t.shopId, t.customerId, t.id] }),
     index('customer_entry_shop_customer_created_at_idx').on(t.shopId, t.customerId, t.createdAt),
     check(
       'customer_entry_type_check',
-      sql`${t.type} in ('opening', 'bill', 'payment', 'write_off', 'bill_cancel', 'reversal', 'credit_used', 'credit_kept', 'refund')`,
+      sql`${t.type} in ('opening', 'bill', 'payment', 'write_off', 'bill_cancel', 'reversal', 'credit_used', 'credit_kept', 'refund', 'return', 'return_used')`,
     ),
     check(
       'customer_entry_amount_check',
       sql`${t.amount} <> 'NaN'::numeric and case
-        when ${t.type} in ('opening', 'bill', 'credit_used', 'refund') then ${t.amount} > 0
-        when ${t.type} in ('payment', 'write_off', 'bill_cancel', 'credit_kept') then ${t.amount} < 0
+        when ${t.type} in ('opening', 'bill', 'credit_used', 'refund', 'return_used') then ${t.amount} > 0
+        when ${t.type} in ('payment', 'write_off', 'bill_cancel', 'credit_kept', 'return') then ${t.amount} < 0
         else ${t.amount} <> 0 end`,
     ),
     check('customer_entry_method_check', sql`${t.method} in ('cash', 'upi', 'card')`),
+    check('customer_entry_return_check', sql`${t.type} not in ('return', 'return_used') or (${t.returnId} is not null and ${t.billId} is not null)`),
   ],
 );
 
@@ -683,7 +746,145 @@ export const billCounter = pgTable(
   (t) => [
     primaryKey({ columns: [t.shopId, t.branchId, t.series, t.year] }),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
-    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt')`),
+    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt', 'return_gst', 'return')`),
     check('bill_counter_next_no_check', sql`${t.nextNo} >= 1`),
+  ],
+);
+
+// ─── Returns ───────────────────────────────────────────────────────────────
+// Append-only, lines too: the shop role may select and insert only (see drizzle/0010). The actor foreign key is
+// `on delete set null (actor)`, so it is there as well.
+
+export const billReturn = pgTable(
+  'bill_return',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    // The bill's branch.
+    branchId: uuid('branch_id').notNull(),
+    billId: uuid('bill_id').notNull(),
+    number: text('number').notNull(),
+    kind: text('kind').notNull(), // the bill's
+    returnDate: date('return_date', { mode: 'string' }).notNull(),
+    createdAt: now(),
+    customerId: uuid('customer_id'),
+    // Copies of the number typed at the return to keep the credit, where that is not the bill's account.
+    keptName: text('kept_name').notNull().default(''),
+    keptPhone: text('kept_phone').notNull().default(''),
+    goods: money('goods').notNull(),
+    roundOff: money('round_off').notNull(),
+    value: money('value').notNull(),
+    taxable: money('taxable').notNull(),
+    cgst: money('cgst').notNull(),
+    sgst: money('sgst').notNull(),
+    igst: money('igst').notNull(),
+    // Where the value went. The six add up to it.
+    lowered: money('lowered').notNull(),
+    exchanged: money('exchanged').notNull(),
+    givenMethod: text('given_method'),
+    given: money('given').notNull(),
+    kept: money('kept').notNull(),
+    covered: money('covered').notNull(),
+    lost: money('lost').notNull(),
+    balanceAfter: money('balance_after'),
+    everything: boolean('everything').notNull(),
+    reason: text('reason').notNull().default(''),
+    // Used points given back, earned points taken back, and the customer's points just after (null: none to show).
+    pointsBack: integer('points_back').notNull().default(0),
+    pointsTaken: integer('points_taken').notNull().default(0),
+    pointsAfter: integer('points_after'),
+    outsideRules: boolean('outside_rules').notNull().default(false),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+  },
+  (t) => [
+    unique('bill_return_shop_id_id_key').on(t.shopId, t.id),
+    unique('bill_return_shop_id_branch_id_id_key').on(t.shopId, t.branchId, t.id),
+    unique('bill_return_shop_id_id_bill_id_key').on(t.shopId, t.id, t.billId),
+    unique('bill_return_shop_number_key').on(t.shopId, t.number),
+    index('bill_return_shop_bill_idx').on(t.shopId, t.billId),
+    index('bill_return_shop_branch_date_idx').on(t.shopId, t.branchId, t.returnDate),
+    foreignKey({ columns: [t.shopId, t.branchId, t.billId], foreignColumns: [bill.shopId, bill.branchId, bill.id] }),
+    foreignKey({ columns: [t.shopId, t.customerId], foreignColumns: [customer.shopId, customer.id] }),
+    check('bill_return_kind_check', sql`${t.kind} in ('gst', 'normal', 'supply')`),
+    check(
+      'bill_return_money_check',
+      sql.join(
+        [t.goods, t.value, t.taxable, t.cgst, t.sgst, t.igst, t.lowered, t.exchanged, t.given, t.kept, t.covered, t.lost].map(
+          (c) => sql`${c} >= 0 and ${c} <> 'NaN'::numeric`,
+        ),
+        sql` and `,
+      ),
+    ),
+    // No range: a return of an exchange's new bill can be more than a rupee off its lines.
+    check('bill_return_round_off_check', sql`${t.roundOff} <> 'NaN'::numeric`),
+    check('bill_return_balance_check', sql`${t.balanceAfter} <> 'NaN'::numeric`),
+    check('bill_return_sum_check', sql`${t.lowered} + ${t.exchanged} + ${t.given} + ${t.kept} + ${t.covered} + ${t.lost} = ${t.value}`),
+    check('bill_return_given_method_check', sql`${t.givenMethod} in ('cash', 'upi', 'card')`),
+    check('bill_return_given_check', sql`(${t.givenMethod} is null) = (${t.given} = 0)`),
+    check('bill_return_reason_check', sql`not ${t.outsideRules} or ${t.reason} <> ''`),
+  ],
+);
+
+// The five figures of returnFigures, for `qty` of a line of the bill. That all returns together do not pass what was
+// sold is checked under the bill's lock, which no constraint can do.
+export const billReturnLine = pgTable(
+  'bill_return_line',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    returnId: uuid('return_id').notNull(),
+    billId: uuid('bill_id').notNull(),
+    lineNo: integer('line_no').notNull(),
+    qty: qty('qty').notNull(),
+    sellable: boolean('sellable').notNull(),
+    // Why nothing was put back into stock; empty when it was.
+    stockProblem: text('stock_problem').notNull().default(''),
+    taxable: money('taxable').notNull(),
+    cgst: money('cgst').notNull(),
+    sgst: money('sgst').notNull(),
+    igst: money('igst').notNull(),
+    total: money('total').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.returnId, t.lineNo] }),
+    // The bill of its return, and a line that bill has.
+    foreignKey({ columns: [t.shopId, t.returnId, t.billId], foreignColumns: [billReturn.shopId, billReturn.id, billReturn.billId] }),
+    foreignKey({ columns: [t.shopId, t.billId, t.lineNo], foreignColumns: [billLine.shopId, billLine.billId, billLine.lineNo] }),
+    index('bill_return_line_shop_bill_idx').on(t.shopId, t.billId, t.lineNo),
+    check('bill_return_line_qty_check', sql`${t.qty} > 0 and ${t.qty} <> 'NaN'::numeric`),
+    check(
+      'bill_return_line_money_check',
+      sql.join(
+        [t.taxable, t.cgst, t.sgst, t.igst, t.total].map((c) => sql`${c} >= 0 and ${c} <> 'NaN'::numeric`),
+        sql` and `,
+      ),
+    ),
+  ],
+);
+
+// A customer's points. Written once, under the customer's row lock; the balance is the sum and is stored nowhere else.
+export const pointsEntry = pgTable(
+  'points_entry',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    customerId: uuid('customer_id').notNull(),
+    branchId: uuid('branch_id').notNull(),
+    billId: uuid('bill_id').notNull(),
+    returnId: uuid('return_id'),
+    type: text('type').notNull(),
+    points: integer('points').notNull(), // signed
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    // The clock, not the transaction's start: one exchange writes several, and they keep their order.
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    index('points_entry_shop_customer_idx').on(t.shopId, t.customerId, t.createdAt),
+    foreignKey({ columns: [t.shopId, t.customerId], foreignColumns: [customer.shopId, customer.id] }),
+    foreignKey({ columns: [t.shopId, t.branchId, t.billId], foreignColumns: [bill.shopId, bill.branchId, bill.id] }),
+    foreignKey({ columns: [t.shopId, t.returnId, t.billId], foreignColumns: [billReturn.shopId, billReturn.id, billReturn.billId] }),
+    check('points_entry_type_check', sql`${t.type} in ('earn', 'use', 'return', 'cancel')`),
+    check('points_entry_points_check', sql`${t.points} <> 0`),
   ],
 );

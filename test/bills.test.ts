@@ -207,6 +207,7 @@ describe("the day's totals", () => {
       udhaarReversed: { cash: '350.00', upi: '0.00', card: '0.00' },
       cancelReturns: { cash: '1000.00', upi: '400.00', card: '0.00' },
       creditHandedBack: { cash: '0.00', upi: '0.00', card: '30.00' },
+      returnsGiven: { cash: '0.00', upi: '0.00', card: '0.00' },
       net: { cash: '98.00', upi: '-80.00', card: '70.00' },
     });
     // Yesterday is as it was: the cancel and the reversal of today are not in it.
@@ -220,6 +221,7 @@ describe("the day's totals", () => {
       udhaarReversed: none,
       cancelReturns: none,
       creditHandedBack: none,
+      returnsGiven: none,
       net: { cash: '1000.00', upi: '0.00', card: '0.00' },
     });
   });

@@ -656,6 +656,17 @@ describe('many bills at once', () => {
   }, 60_000);
 });
 
+describe('what a return will need to know', () => {
+  it("keeps on the bill whether the shop rounded then", async () => {
+    const a = await item('Alpha');
+    await make([line(a)]);
+    await q('update shop_settings set round_bills = false where shop_id = $1', [shop.shopId]);
+    await make([line(a)], { seen: { roundBills: false } });
+
+    expect((await q('select rounded from bill order by created_at')).map((r) => r.rounded)).toEqual([true, false]);
+  });
+});
+
 describe('the billing screen', () => {
   const list = async (query = '', c = owner, branch = shop.branchId) => ok(await c.get(`/billing/products?offset=0${query}`, at(branch)));
   const names = (r: Body) => r.items.map((i: Body) => i.name);

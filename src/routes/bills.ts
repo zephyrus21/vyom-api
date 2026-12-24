@@ -44,6 +44,10 @@ async function searchBills(tx: Tx, shopId: string, branches: string[], q: BillSe
   if (q.to) conds.push(sql`b.bill_date <= ${q.to}::date`);
   if (q.cancelled !== undefined) conds.push(q.cancelled ? sql`b.cancelled_at is not null` : sql`b.cancelled_at is null`);
   if (q.udhaar !== undefined) conds.push(q.udhaar ? onUdhaar : sql`not ${onUdhaar}`);
+  if (q.returned !== undefined) {
+    const has = sql`exists (select 1 from bill_return r where r.shop_id = b.shop_id and r.bill_id = b.id)`;
+    conds.push(q.returned ? has : sql`not ${has}`);
+  }
   if (q.kind) conds.push(sql`b.invoice_type = ${q.kind}`);
   if (q.staffId) conds.push(sql`b.actor = ${q.staffId}::uuid`);
   if (q.customerId) conds.push(sql`b.customer_id = ${q.customerId}::uuid`);
@@ -107,12 +111,20 @@ async function daySummary(tx: Tx, shopId: string, branchId: string, date: string
   const mine = sql`b.shop_id = ${shopId}::uuid and b.branch_id = ${branchId}::uuid`;
   const cancelledThatDay = sql`(b.cancelled_at at time zone ${s!.timezone})::date = ${date}::date`;
   const { rows: sums } = await tx.execute(sql`
-    select 'bill' as what, p.method, sum(p.amount)::text as amount
+    -- Udhaar of an exchange's bill is only newly given above what its return took off the old one.
+    select 'bill' as what, p.method,
+        sum(case when p.method = 'udhaar' then greatest(p.amount - coalesce(t.lowered, 0), 0) else p.amount end)::text as amount
       from bill b join bill_payment p on p.shop_id = b.shop_id and p.bill_id = b.id
+      left join bill_return t on t.shop_id = b.shop_id and t.id = b.exchange_return_id
       where ${mine} and b.bill_date = ${date}::date group by p.method
     union all
     select 'returned', b.returned_method, sum(b.returned_amount)::text
       from bill b where ${mine} and ${cancelledThatDay} and b.returned_method is not null group by b.returned_method
+    union all
+    -- Money of returns and exchanges is on their slips; their account entries name a bill, so 'handed' leaves them out.
+    select 'slip', r.given_method, sum(r.given)::text from bill_return r
+      where r.shop_id = ${shopId}::uuid and r.branch_id = ${branchId}::uuid and r.return_date = ${date}::date and r.given_method is not null
+      group by r.given_method
     union all
     select 'received', e.method, sum(-e.amount)::text from customer_entry e
       where e.shop_id = ${shopId}::uuid and e.branch_id = ${branchId}::uuid and e.on_date = ${date}::date and e.type = 'payment' group by e.method
@@ -145,7 +157,8 @@ async function daySummary(tx: Tx, shopId: string, branchId: string, date: string
     udhaarReversed: byWay((w) => of('reversed', w)),
     cancelReturns: byWay((w) => of('returned', w)),
     creditHandedBack: byWay((w) => of('handed', w)),
-    net: byWay((w) => of('bill', w) + of('received', w) - of('reversed', w) - of('returned', w) - of('handed', w)),
+    returnsGiven: byWay((w) => of('slip', w)),
+    net: byWay((w) => of('bill', w) + of('received', w) - of('reversed', w) - of('returned', w) - of('handed', w) - of('slip', w)),
   };
 }
 
@@ -181,15 +194,16 @@ export function billRoutes(app: App): void {
     },
   );
 
-  // With bill.history, a bill of any assigned branch. With bill.create only, one's own of today in the active branch,
-  // to print it again.
+  // With bill.history, a bill of any assigned branch. With bill.return, any of the active branch, to take it back.
+  // With bill.create only, one's own of today in the active branch, to print it again.
   app.get(
     '/bills/:id',
     { config: { access: 'shop', branch: true }, schema: { params, response: { 200: billDetail } } },
     async (req) => {
       const { shopId, user } = req.shop;
       const history = hasPermission(user, 'bill.history');
-      if (!history) requirePermission(req, 'bill.create');
+      const returns = hasPermission(user, 'bill.return');
+      if (!history && !returns) requirePermission(req, 'bill.create');
       const id = idParam(req.params.id);
       const branchId = req.branchId;
       return withShop(shopId, async (tx) => {
@@ -200,7 +214,9 @@ export function billRoutes(app: App): void {
           .where(and(eq(bill.shopId, shopId), eq(bill.id, id)));
         const seen =
           b !== undefined &&
-          (history ? user.branchIds.includes(b.branchId) : b.branchId === branchId && b.actor === user.id && b.date === todayIn(b.timezone));
+          (history
+            ? user.branchIds.includes(b.branchId)
+            : b.branchId === branchId && (returns || (b.actor === user.id && b.date === todayIn(b.timezone))));
         if (!seen) throw new AppError('NOT_FOUND');
         return billDetailOf(tx, shopId, id);
       });

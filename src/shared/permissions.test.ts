@@ -56,8 +56,9 @@ describe("catalogue", () => {
         "store.settings", "store.status", "store.lists", "staff.manage", "activity.view",
         "stock.view", "stock.in", "stock.out", "stock.expiry",
         "items.create", "items.edit", "items.delete", "items.cost",
-        "bill.create", "bill.discount", "bill.print", "bill.cancel", "bill.history",
+        "bill.create", "bill.discount", "bill.print", "bill.cancel", "bill.history", "bill.return", "bill.return_any",
         "customers.view", "customers.edit", "credit.give", "credit.receive", "credit.manage",
+        "loyalty.redeem", "loyalty.settings",
       ]),
     );
     for (const key of AVAILABLE_PERMISSIONS) expect(ALL_PERMISSIONS).toContain(key);
@@ -281,6 +282,23 @@ describe("presets", () => {
   });
 });
 
+describe("return rights", () => {
+  const RIGHTS = ["bill.return", "bill.return_any"] as const;
+  const held = (role: PresetRole) => RIGHTS.filter((k) => ROLE_PRESETS[role].includes(k));
+
+  it("are both in Admin, the plain one only in Cashier, none elsewhere", () => {
+    expect(held("Admin")).toEqual([...RIGHTS]);
+    expect(held("Cashier")).toEqual(["bill.return"]);
+    expect(held("Manager")).toEqual([]);
+    expect(held("Storekeeper")).toEqual([]);
+  });
+
+  it("sit in the Billing group with their labels", () => {
+    expect(PERMISSION_CATALOG.find((g) => g.title === "Billing")!.perms.map((p) => p.key)).toEqual(expect.arrayContaining([...RIGHTS]));
+    expect(RIGHTS.map(permissionLabel)).toEqual(["Take returns and exchanges", "Return outside the rules"]);
+  });
+});
+
 describe("presetForPerms / roleLabel", () => {
   it("round-trips every preset regardless of key order", () => {
     for (const role of PRESET_ROLES) {
@@ -318,6 +336,11 @@ describe("udhaar rights", () => {
 
   it("leave deleting bills unavailable", () => {
     expect(AVAILABLE_PERMISSIONS).not.toContain("bill.delete");
-    expect(AVAILABLE_PERMISSIONS).not.toContain("loyalty.redeem");
+  });
+});
+
+describe("loyalty rights", () => {
+  it("can both be ticked, now that loyalty exists", () => {
+    expect(AVAILABLE_PERMISSIONS).toEqual(expect.arrayContaining(["loyalty.redeem", "loyalty.settings"]));
   });
 });

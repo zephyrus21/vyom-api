@@ -212,6 +212,7 @@ export async function createProduct(tx: Tx, t: StockTarget, body: ProductFields,
         tracksExpiry: body.tracksExpiry,
         countsStock,
         asksPrice,
+        returnable: body.returnable,
         lowStockLevel: body.lowStockLevel,
         packSize: body.packSize,
         pieceUnitId: body.pieceUnitId,
@@ -277,6 +278,7 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
   const countsStock = body.countsStock ?? current.countsStock;
   const asksPrice = body.asksPrice ?? current.asksPrice;
   checkAsksPrice(countsStock, asksPrice);
+  const returnable = body.returnable ?? current.returnable;
 
   // Stock is read only now, after the locks above.
   const liveIds = live.map((v) => v.id);
@@ -322,6 +324,7 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
     ['expiry tracking', current.tracksExpiry !== body.tracksExpiry],
     ['stock counting', current.countsStock !== countsStock],
     ['price on the bill', current.asksPrice !== asksPrice],
+    ['can be returned', current.returnable !== returnable],
     ['low stock level', qtyOf(current.lowStockLevel) !== qtyOf(body.lowStockLevel)],
     ['options', JSON.stringify(current.optionNames) !== JSON.stringify(body.optionNames)],
     ['extra details', JSON.stringify(current.details) !== JSON.stringify(body.details)],
@@ -341,6 +344,7 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
         tracksExpiry: body.tracksExpiry,
         countsStock,
         asksPrice,
+        returnable,
         lowStockLevel: body.lowStockLevel,
         packSize: body.packSize,
         pieceUnitId: body.pieceUnitId,
@@ -492,6 +496,7 @@ async function detailOf(tx: Tx, shopId: string, actor: Actor, branchId: string, 
       tracksExpiry: product.tracksExpiry,
       countsStock: product.countsStock,
       asksPrice: product.asksPrice,
+      returnable: product.returnable,
       lowStockLevel: product.lowStockLevel,
       packSize: product.packSize,
       pieceUnitId: product.pieceUnitId,
@@ -590,6 +595,7 @@ async function detailOf(tx: Tx, shopId: string, actor: Actor, branchId: string, 
     tracksExpiry: p.tracksExpiry,
     countsStock: p.countsStock,
     asksPrice: p.asksPrice,
+    returnable: p.returnable,
     lowStockLevel: p.lowStockLevel === null ? null : formatQty(parseQty(p.lowStockLevel)),
     packSize: packSize === null ? null : formatQty(packSize),
     pieceUnitId: p.pieceUnitId,

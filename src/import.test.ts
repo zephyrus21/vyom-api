@@ -324,11 +324,11 @@ describe('planImport', () => {
 
   it('refuses more columns than the headings plus 10 details, at row 1, and stops there', () => {
     const extra = (n: number) => Array.from({ length: n }, (_, i) => `Extra ${i}`).join(',');
-    expect(planImport(`Name,Unit,Sell price,${extra(32 - 3)}\nRice,pcs,1`, ctx()).preview.errors).toEqual([]);
-    const plan = planImport(`Name,Unit,Sell price,${extra(30)}\nRice,pcs,1`, ctx());
+    expect(planImport(`Name,Unit,Sell price,${extra(33 - 3)}\nRice,pcs,1`, ctx()).preview.errors).toEqual([]);
+    const plan = planImport(`Name,Unit,Sell price,${extra(31)}\nRice,pcs,1`, ctx());
     expect(plan.preview.errors).toHaveLength(1);
     expect(plan.preview.errors[0]).toMatchObject({ row: 1 });
-    expect(plan.preview.errors[0]!.message).toContain('33 columns');
+    expect(plan.preview.errors[0]!.message).toContain('34 columns');
   });
 
   it('refuses a heading longer than 30 characters as a detail label, at row 1', () => {

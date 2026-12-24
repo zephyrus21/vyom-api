@@ -10,7 +10,9 @@ export type EntryType =
   // billId: the cancelled bill when a cancel writes it (only write-offs), otherwise null.
   | "credit_used" // + held credit spent on a bill (billId). Not a debt: it is taken from the credit at once
   | "credit_kept" // - money paid at the counter for a cancelled bill (billId), put on the account
-  | "refund"; // + credit handed back in money
+  | "refund" // + credit handed back in money
+  | "return" // - the open and the paid part of a bill's udhaar that came back (billId, returnId)
+  | "return_used"; // + what of that paid part went into the new bill of an exchange (billId = new bill, returnId)
 
 export type Entry = {
   id: string;
@@ -18,6 +20,7 @@ export type Entry = {
   amount: bigint;
   billId: string | null;
   reverses: string | null;
+  returnId?: string | null; // the return that wrote it
   on: string; // shop date, YYYY-MM-DD
   at: string; // time of writing; one format for all, so that text order is time order
 };
@@ -34,24 +37,26 @@ const byAge = (a: Debt, b: Debt) =>
   refundFirst(a) - refundFirst(b) || compare(a.entry.on, b.entry.on) || compare(a.entry.at, b.entry.at) || compare(a.entry.id, b.entry.id);
 
 // Order of replay, whatever order the entries come in: by `at`; at equal `at`, by rank, then id:
-//   credit_used: the credit is spent before the same sale's udhaar can cover itself from it;
+//   credit_used, return_used: the money is spent before the same sale's udhaar, or other bills, can take it;
 //   bill_cancel: what a cancel frees is there before anything is handed out of it;
 //   refund: the debt exists before the credit_kept written with it arrives, so that this pays the refund
 //     and not an older bill;
 //   then the rest.
 // The first and third also hold when the two were stamped apart: the entry that must come first moves
-// back to the time of its partner on the same bill.
+// back to the time of its partner on the same bill, or of the same return.
 function inOrder(entries: Entry[]) {
-  const timesOf = (type: EntryType) => new Map(entries.filter((e) => e.type === type).map((e) => [e.billId, e.at]));
+  const keyOf = (e: Entry) => e.returnId ?? e.billId; // a bill can have several returns
+  const timesOf = (type: EntryType) => new Map(entries.filter((e) => e.type === type).map((e) => [keyOf(e), e.at]));
   const partner: Partial<Record<EntryType, Map<string | null, string>>> = {
     credit_used: timesOf("bill"),
     refund: timesOf("credit_kept"),
+    return_used: timesOf("return"),
   };
   const at = (e: Entry) => {
-    const other = partner[e.type]?.get(e.billId);
+    const other = partner[e.type]?.get(keyOf(e));
     return other !== undefined && other < e.at ? other : e.at;
   };
-  const ranks: Partial<Record<EntryType, number>> = { credit_used: 0, bill_cancel: 1, refund: 2 };
+  const ranks: Partial<Record<EntryType, number>> = { credit_used: 0, return_used: 0, bill_cancel: 1, refund: 2 };
   const rank = (e: Entry) => ranks[e.type] ?? 3;
   return [...entries].sort((a, b) => compare(at(a), at(b)) || rank(a) - rank(b) || compare(a.id, b.id));
 }
@@ -75,7 +80,7 @@ function replay(entries: Entry[]) {
 
   for (const e of inOrder(entries)) {
     const amount = abs(e.amount);
-    if (e.type === "credit_used") {
+    if (e.type === "credit_used" || e.type === "return_used") {
       pool -= amount;
     } else if (e.type === "opening" || e.type === "bill" || e.type === "refund") {
       debts.push({ entry: e, left: amount, paid: 0n });
@@ -100,6 +105,13 @@ function replay(entries: Entry[]) {
       pool += amount - gone.reduce((s, d) => s + d.left, 0n) - reversals.reduce((s, r) => s + abs(r.amount), 0n);
       debts = debts.filter((d) => !gone.includes(d));
       forgiven = forgiven.filter((f) => !gone.includes(f.debt));
+    } else if (e.type === "return") {
+      // The open part of the bill's debt goes first; what had been paid towards it is free for the other debts.
+      const debt = debts.find((d) => d.entry.type === "bill" && d.entry.billId === e.billId)!;
+      const open = min(amount, debt.left);
+      debt.left -= open;
+      debt.paid -= min(amount - open, debt.paid);
+      pool += amount - open;
     } else if (e.billId === null) {
       // a reversal with a billId belongs to a cancel and is dealt with at its bill_cancel
       let rest = amount;
@@ -158,14 +170,43 @@ export function accountOf(entries: Entry[]) {
   };
 }
 
+/**
+ * The bills whose udhaar this write-off still forgives. Reversing a write-off that forgave a bill with a return must be
+ * refused, or goods that came back could be owed for again.
+ */
+export function billsForgivenBy(entries: Entry[], writeOffId: string): string[] {
+  const { forgiven } = replay(entries);
+  return forgiven.filter((f) => f.writeOffId === writeOffId && f.debt.entry.type === "bill").map((f) => f.debt.entry.billId!);
+}
+
+/**
+ * A bill's udhaar as the account has it now, earlier returns taken off: what is open, what was paid since, what was
+ * written off. `returned` is all that returns took off it (lowered + fromAccount). `otherOpen` is what is owed
+ * elsewhere. Only a walk-in's bill has no entries: a deleted customer's are still passed (only keeping credit is
+ * refused for them).
+ */
+export function standingOf(entries: Entry[], billId: string) {
+  const { debts, forgiven } = replay(entries);
+  const own = (d: Debt) => d.entry.type === "bill" && d.entry.billId === billId;
+  const total = <T>(items: T[], f: (item: T) => bigint) => items.reduce((s, item) => s + f(item), 0n);
+  return {
+    open: total(debts.filter(own), (d) => d.left),
+    accountPaid: total(debts.filter(own), (d) => d.paid),
+    writtenOff: total(forgiven.filter((f) => own(f.debt)), (f) => f.amount),
+    returned: -total(entries.filter((e) => e.type === "return" && e.billId === billId), (e) => e.amount),
+    otherOpen: total(debts.filter((d) => !own(d)), (d) => d.left),
+  };
+}
+
 /** An entry a cancel adds, signed. The caller adds the bill's id (also to reversals) and the rest. */
 type NewEntry = { type: EntryType; amount: bigint; reverses: string | null };
 
 /**
  * What cancelling a bill does to the account. `paidAtCounter` is all that was paid on the bill, credit used included.
  * `give` and `keep` are the entries to write, in order, for giving the money back (hand over `giveBack`) or keeping
- * it as credit. Refusing a bill that is already cancelled is the caller's job. Assumes `accountOf(entries).unbacked`
- * is 0, as the API keeps it.
+ * it as credit. Refusing a bill that is already cancelled, or has a return, is the caller's job. Assumes
+ * `accountOf(entries).unbacked` is 0, as the API keeps it. An exchange's new bill is cancelled like any other: what
+ * the exchange took from the account (return_used) counts as used credit.
  */
 export function cancelEffect(entries: Entry[], billId: string, paidAtCounter: bigint) {
   const { debts, forgiven } = replay(entries);
@@ -173,7 +214,8 @@ export function cancelEffect(entries: Entry[], billId: string, paidAtCounter: bi
   const udhaar = own.reduce((s, d) => s + d.entry.amount, 0n);
   const reversals = forgiven.filter((f) => own.includes(f.debt));
   const reversedWriteOff = reversals.reduce((s, f) => s + f.amount, 0n);
-  const used = entries.reduce((s, e) => (e.type === "credit_used" && e.billId === billId ? s + e.amount : s), 0n);
+  const isUsed = (e: Entry) => (e.type === "credit_used" || e.type === "return_used") && e.billId === billId;
+  const used = entries.reduce((s, e) => (isUsed(e) ? s + e.amount : s), 0n);
 
   const balance = entries.reduce((s, e) => s + e.amount, 0n);
   const after = balance - udhaar + reversedWriteOff;
@@ -193,5 +235,32 @@ export function cancelEffect(entries: Entry[], billId: string, paidAtCounter: bi
     // used credit goes back on the account first, so that handing it over is a refund like any other
     give: written([...undo, write("credit_kept", -used), write("refund", overpaid + used)]),
     keep: written([...undo, write("credit_kept", -paidAtCounter)]),
+  };
+}
+
+/**
+ * The entries a return writes, in order: `give` when `m.give` is handed out in money (or nothing is left), `keep` when
+ * it is kept as credit. The caller adds `returnId` to each, and as `billId` the returned bill, except on return_used,
+ * which takes the exchange's new bill. `m` comes from `settle` on the bill's `standingOf` under the same lock.
+ *   return       -(lowered + fromAccount)
+ *   return_used  +usedFromAccount
+ *   refund       the account's money handed out: fromAccount - usedFromAccount - covered
+ *   credit_kept  the counter's money kept as credit
+ * The counter's money given out or used in the exchange needs no entry; lost and covered need none either.
+ */
+export function returnEffect(m: {
+  lowered: bigint;
+  fromAccount: bigint;
+  usedFromAccount: bigint;
+  covered: bigint;
+  give: bigint;
+}) {
+  const write = (type: EntryType, amount: bigint): NewEntry => ({ type, amount, reverses: null });
+  const free = m.fromAccount - m.usedFromAccount - m.covered; // of the account's money, what is nobody's debt
+  const both = [write("return", -(m.lowered + m.fromAccount)), write("return_used", m.usedFromAccount)];
+  const written = (list: NewEntry[]) => list.filter((e) => e.amount !== 0n);
+  return {
+    give: written([...both, write("refund", free)]),
+    keep: written([...both, write("credit_kept", -(m.give - free))]),
   };
 }

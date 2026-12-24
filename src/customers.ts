@@ -60,6 +60,7 @@ export async function entriesOf(tx: Tx, shopId: string, customerId: string): Pro
       amount: customerEntry.amount,
       billId: customerEntry.billId,
       reverses: customerEntry.reverses,
+      returnId: customerEntry.returnId,
       on: customerEntry.onDate,
       at: entryAt,
     })
@@ -78,6 +79,7 @@ export type NewEntry = {
   onDate: string; // the shop's date
   billId?: string | null;
   reverses?: string | null;
+  returnId?: string | null;
   method?: 'cash' | 'upi' | 'card' | null;
   note?: string;
   receiptNo?: string | null;

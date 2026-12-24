@@ -3,7 +3,8 @@
 import { divideRound, lineValue } from "./decimal.ts";
 
 export type Discount = { kind: "percent"; value: bigint } | { kind: "amount"; value: bigint } | null;
-export type LineIn = { price: bigint; qty: bigint; gstRate: bigint; discount: Discount };
+// fixed: an exchange's swap line, whose figures are those paid for what came back (see swapFigures).
+export type LineIn = { price: bigint; qty: bigint; gstRate: bigint; discount: Discount; fixed?: LineOut };
 export type LineOut = {
   amount: bigint;
   lineDiscount: bigint;
@@ -33,22 +34,40 @@ function discountOn(base: bigint, d: Discount): bigint {
 //   gst, prices without GST:    subtotal - discount = taxable;        total = taxable + tax + roundOff
 //   normal and supply (no tax): subtotal - discount = taxable;        total = taxable + roundOff
 // With prices that include GST, subtotal and discount are therefore figures with tax in them.
+// A fixed line is copied: it takes no part in the discounts. against: the return the fixed lines belong to. `lines` is the
+// sum of the line totals of ALL lines of that return, swapped or not; `goods`, its worth after round off. What was
+// rounded there is kept, and only the rest is rounded now.
+// offer (birthday or anniversary) and points (their worth in paise) are discounts beside the bill discount, all on what is
+// left after the line discounts. Where the three come to more than that, points are cut first, then the offer.
 export function billTotals(
   lines: LineIn[],
-  o: { kind: BillKind; pricesIncludeGst: boolean; interstate: boolean; discount: Discount; roundOff: boolean },
+  o: {
+    kind: BillKind;
+    pricesIncludeGst: boolean;
+    interstate: boolean;
+    discount: Discount;
+    roundOff: boolean;
+    against?: { lines: bigint; goods: bigint };
+    offer?: { percent: bigint; cap: bigint };
+    points?: bigint;
+  },
 ) {
   const priced = lines.map((l) => {
     const amount = lineValue(l.price, l.qty);
     const lineDiscount = discountOn(amount, l.discount);
-    return { amount, lineDiscount, net: amount - lineDiscount, gstRate: l.gstRate };
+    return { amount, lineDiscount, net: l.fixed ? 0n : amount - lineDiscount, gstRate: l.gstRate, fixed: l.fixed };
   });
   const netTotal = sum(priced, (l) => l.net);
-  const billDiscount = discountOn(netTotal, o.discount);
+  const manual = discountOn(netTotal, o.discount);
+  const offer = o.offer ? min(min(discountOn(netTotal, { kind: "percent", value: o.offer.percent }), o.offer.cap), netTotal - manual) : 0n;
+  const points = min(o.points ?? 0n, netTotal - manual - offer);
+  const billDiscount = manual + offer + points;
 
   // Split on running totals: the shares add up exactly, and none exceeds its line or falls below zero.
   let running = 0n;
   let given = 0n;
-  const out: LineOut[] = priced.map(({ amount, lineDiscount, net, gstRate }) => {
+  const out: LineOut[] = priced.map(({ amount, lineDiscount, net, gstRate, fixed }) => {
+    if (fixed) return { ...fixed };
     running += net;
     const upTo = netTotal === 0n ? 0n : divideRound(running * billDiscount, netTotal);
     const share = upTo - given;
@@ -72,7 +91,9 @@ export function billTotals(
   });
 
   const before = sum(out, (l) => l.total);
-  const roundOff = o.roundOff ? divideRound(before, 100n) * 100n - before : 0n;
+  const round = (x: bigint) => (o.roundOff ? divideRound(x, 100n) * 100n : x);
+  const swapped = o.against ? o.against.goods + round(before - o.against.lines) : round(before);
+  const roundOff = (swapped > 0n ? swapped : 0n) - before;
   return {
     lines: out,
     subtotal: sum(out, (l) => l.amount),
@@ -83,6 +104,8 @@ export function billTotals(
     igst: sum(out, (l) => l.igst),
     roundOff,
     total: before + roundOff,
+    offer,
+    points,
   };
 }
 

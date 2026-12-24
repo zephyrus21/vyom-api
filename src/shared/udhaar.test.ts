@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { accountOf, cancelEffect, type Entry, type EntryType } from "./udhaar.ts";
+import { settle } from "./returns.ts";
+import { accountOf, billsForgivenBy, cancelEffect, returnEffect, standingOf, type Entry, type EntryType } from "./udhaar.ts";
 
 let n = 0;
 const entry = (type: EntryType, amount: bigint, more: Partial<Entry> = {}): Entry => {
@@ -269,5 +270,228 @@ describe("cancelEffect", () => {
         if (account.balance < 0n) expect(-account.balance <= paidIn + refundsOwed - paidOut).toBe(true);
       }
     }
+  });
+});
+
+describe("returns", () => {
+  const returned = (billId: string, returnId: string, amount: bigint, at?: string) =>
+    entry("return", -amount, { billId, returnId, ...(at ? { at } : {}) });
+  const writeAll = (list: ReturnType<typeof returnEffect>["give"], billId: string, returnId: string, newBill: string, at: string) =>
+    list.map((e) => entry(e.type, e.amount, { billId: e.type === "return_used" ? newBill : billId, returnId, at }));
+  // value of a return of bill `id`, settled from the account as the API would
+  const takeBack = (history: Entry[], id: string, value: bigint, counterPaid = 0n, use = 0n) => {
+    const st = standingOf(history, id);
+    return settle(value, { ...st, counterPaid }, use);
+  };
+
+  it("lowers the open part, then frees what was paid for the other bills and the refund", () => {
+    const history = [bill("A", 500n), pay(400n), bill("B", 50n)];
+    expect(standingOf(history, "A")).toEqual({ open: 100n, accountPaid: 400n, writtenOff: 0n, returned: 0n, otherOpen: 50n });
+    const m = takeBack(history, "A", 200n);
+    const { give, keep } = returnEffect(m);
+    expect(give).toEqual([write("return", -200n), write("refund", 50n)]);
+    expect(keep).toEqual([write("return", -200n)]);
+    const after = [...history, ...writeAll(give, "A", "r1", "", "90000000")];
+    expect(accountOf(after)).toMatchObject({ balance: 0n, open: [], unbacked: 0n });
+    expect(standingOf(after, "A")).toEqual({ open: 0n, accountPaid: 300n, writtenOff: 0n, returned: 200n, otherOpen: 0n });
+    const kept = [...history, ...writeAll(keep, "A", "r1", "", "90000000")];
+    expect(accountOf(kept)).toMatchObject({ balance: -50n, open: [] });
+  });
+  it("keeps the counter's money as credit, and gives it without any entry", () => {
+    const m = takeBack([], "A", 200n, 500n);
+    expect(returnEffect(m)).toEqual({ give: [], keep: [write("credit_kept", -200n)] });
+  });
+  it.each(["as returned", "reversed", "used stamped later"])("an exchange spends the freed money before other bills (%s)", (order) => {
+    const history = [bill("A", 500n), pay(500n), bill("B", 300n)];
+    const m = takeBack(history, "A", 500n, 0n, 450n);
+    const { give } = returnEffect(m);
+    expect(give).toEqual([write("return", -500n), write("return_used", 450n)]);
+    const written = writeAll(give, "A", "r1", "N", "90000000");
+    if (order === "used stamped later") written[1]!.at = "90000001";
+    if (order === "reversed") written.reverse();
+    const account = accountOf([...history, ...written]);
+    expect(account).toMatchObject({ balance: 250n, unbacked: 0n });
+    expect(account.open.map((d) => [d.billId, d.left])).toEqual([["B", 250n]]);
+  });
+  it("pairs each return's refund with its own return", () => {
+    // two returns of one bill, the first kept as credit, the second paid out while B is owed
+    const history = [bill("A", 500n), pay(500n)];
+    const first = writeAll(returnEffect(takeBack(history, "A", 100n)).keep, "A", "r1", "", "90000000");
+    const kept = entry("credit_kept", -1n, { billId: "A", returnId: "r1", at: "90000000" });
+    const b = entry("bill", 150n, { billId: "B", at: "90000001" });
+    const before = [...history, ...first, kept, b];
+    const second = writeAll(returnEffect(takeBack(before, "A", 200n)).give, "A", "r2", "", "90000002");
+    expect(second.map((e) => [e.type, e.amount])).toEqual([["return", -200n], ["refund", 151n]]);
+    for (const list of [[...before, ...second], [...second, ...before].reverse()]) {
+      expect(accountOf(list)).toMatchObject({ balance: 0n, open: [], unbacked: 0n });
+    }
+  });
+  it("frees nothing that was written off, and names the bills each write-off forgave", () => {
+    const history = [bill("A", 100n), bill("B", 100n)];
+    const forgiven = writeOff(150n);
+    const later = [...history, forgiven];
+    expect(billsForgivenBy(later, forgiven.id)).toEqual(["A", "B"]);
+    expect(standingOf(later, "A")).toEqual({ open: 0n, accountPaid: 0n, writtenOff: 100n, returned: 0n, otherOpen: 50n });
+    const m = takeBack(later, "A", 100n);
+    expect(m).toMatchObject({ lost: 100n });
+    expect(returnEffect(m)).toEqual({ give: [], keep: [] });
+    // why that reversal must be refused: A came back, and reversing would make it owed again
+    expect(lefts([...later, entry("reversal", 150n, { reverses: forgiven.id })])).toEqual([["A", 100n], ["B", 100n]]);
+    const opening = entry("opening", 10n);
+    const other = writeOff(10n);
+    expect(billsForgivenBy([opening, other], other.id)).toEqual([]);
+    expect(billsForgivenBy(later, "another")).toEqual([]);
+  });
+  it("reopens what a reversed payment had paid, less what came back", () => {
+    const paid = pay(400n);
+    const history = [bill("A", 500n), paid];
+    const after = [...history, returned("A", "r1", 200n)];
+    const reversal = entry("reversal", 400n, { reverses: paid.id });
+    // 100 was open and 100 of the paid part came back, now held as credit: it goes first
+    expect(accountOf([...after, reversal])).toMatchObject({ balance: 300n, unbacked: 0n });
+    expect(lefts([...after, reversal])).toEqual([["A", 300n]]);
+  });
+  it("cancels an exchange's new bill: the exchange money goes back on the account before it is paid out", () => {
+    const paid = pay(500n);
+    const history = [bill("A", 500n), paid];
+    const { give } = returnEffect(takeBack(history, "A", 500n, 0n, 500n));
+    const after = [...history, ...writeAll(give, "A", "r1", "N", "90000000"), entry("bill", 70n, { billId: "N", at: "90000000" })];
+    const effect = cancelEffect(after, "N", 500n);
+    expect(effect).toMatchObject({ giveBack: 500n, overpaid: 0n, balanceIfGiven: 0n, balanceIfKept: -500n });
+    expect(effect.give).toEqual([write("bill_cancel", -70n), write("credit_kept", -500n), write("refund", 500n)]);
+    expect(effect.keep).toEqual([write("bill_cancel", -70n), write("credit_kept", -500n)]);
+    const given = [...after, ...effect.give.map((e) => entry(e.type, e.amount, { billId: "N", at: "90000001" }))];
+    const bounced = accountOf([...given, entry("reversal", 500n, { reverses: paid.id, at: "90000002" })]);
+    expect(bounced).toMatchObject({ balance: 500n, unbacked: 0n });
+  });
+  it("3,000 random histories with returns and exchanges", () => {
+    let seed = 11n;
+    const rnd = (k: bigint) => {
+      seed = (seed * 6364136223846793005n + 1442695040888963407n) % (1n << 64n);
+      return (seed >> 32n) % k;
+    };
+    const seen = { returns: 0, exchanges: 0, fromAccount: 0, covered: 0, lost: 0, cancelledNew: 0 };
+    type Sold = { id: string; counter: bigint; total: bigint; value: bigint; kept: bigint; returns: number; exchange: boolean };
+    for (let run = 0; run < 3000; run++) {
+      const entries: Entry[] = [];
+      const bills: Sold[] = [];
+      let paidIn = 0n;
+      let paidOut = 0n;
+      let everPaidIn = 0n;
+      let tick = 0;
+      const stamp = () => String(tick).padStart(4, "0");
+      const add = (type: EntryType, amount: bigint, more: Partial<Entry> = {}) =>
+        entries.push(entry(type, amount, { at: stamp(), ...more }));
+      const sale = (id: string, counter: bigint, udhaar: bigint, exchange = false) => {
+        if (udhaar > 0n) add("bill", udhaar, { billId: id });
+        bills.push({ id, counter, total: counter + udhaar, value: 0n, kept: 0n, returns: 0, exchange });
+      };
+
+      for (let step = 0; step < 24; step++) {
+        tick += 1;
+        const account0 = accountOf(entries);
+        const { balance } = account0;
+        const action = [0n, 1n, 1n, 1n, 2n, 2n, 2n, 3n, 3n, 4n, 5n, 6n, 7n, 7n, 7n, 7n][Number(rnd(16n))]!;
+        if (action === 0n) {
+          add("opening", rnd(500n) + 1n, { on: `2026-0${rnd(9n) + 1n}-01` });
+        } else if (action === 1n) {
+          const credit = balance >= 0n ? 0n : rnd(2n) === 0n ? -balance : rnd(-balance + 1n);
+          const cash = rnd(3n) === 0n ? rnd(500n) : 0n;
+          if (credit > 0n) add("credit_used", credit, { billId: `b${step}` });
+          paidIn += cash;
+          everPaidIn += cash;
+          sale(`b${step}`, cash + credit, rnd(4n) === 0n ? 0n : rnd(500n) + 1n);
+        } else if (action === 2n && balance > 0n) {
+          const amount = rnd(balance) + 1n;
+          add("payment", -amount);
+          paidIn += amount;
+          everPaidIn += amount;
+        } else if (action === 3n && balance > 0n) {
+          add("write_off", -(rnd(balance) + 1n));
+        } else if (action === 4n && entries.length > 0) {
+          const target = entries[Number(rnd(BigInt(entries.length)))]!;
+          if (!["opening", "payment", "write_off"].includes(target.type) || entries.some((e) => e.reverses === target.id)) continue;
+          if (target.type === "opening" && account0.writtenOff.has(target.id)) continue;
+          // refused: a write-off that forgave a bill with a return
+          if (billsForgivenBy(entries, target.id).some((id) => bills.some((b) => b.id === id && b.returns > 0))) continue;
+          add("reversal", -target.amount, { reverses: target.id });
+          if (accountOf(entries).unbacked > 0n) {
+            entries.pop();
+            continue;
+          }
+          if (target.type === "payment") paidIn += target.amount;
+        } else if (action === 5n) {
+          const open = bills.filter((b) => b.returns === 0); // a bill with a return is never cancelled
+          if (open.length === 0) continue;
+          const b = open[Number(rnd(BigInt(open.length)))]!;
+          bills.splice(bills.indexOf(b), 1);
+          const effect = cancelEffect(entries, b.id, b.counter);
+          const give = rnd(2n) === 0n;
+          (give ? effect.give : effect.keep).forEach((e) => add(e.type, e.amount, { billId: b.id, reverses: e.reverses }));
+          if (give) paidOut += effect.giveBack;
+          if (b.exchange) seen.cancelledNew++;
+          expect(accountOf(entries).balance).toBe(give ? effect.balanceIfGiven : effect.balanceIfKept);
+        } else if (action === 6n && balance < 0n) {
+          const amount = rnd(-balance) + 1n;
+          add("refund", amount);
+          paidOut += amount;
+        } else if (action === 7n) {
+          const open = bills.filter((b) => b.value < b.total);
+          if (open.length === 0) continue;
+          const b = open[Number(rnd(BigInt(open.length)))]!;
+          const value = rnd(2n) === 0n ? b.total - b.value : rnd(b.total - b.value) + 1n;
+          const st = standingOf(entries, b.id);
+          const counterPaid = b.counter - (b.kept - st.returned);
+          expect(counterPaid >= 0n).toBe(true);
+          const exchange = rnd(3n) === 0n;
+          const m = settle(value, { ...st, counterPaid }, exchange ? rnd(value + 2n) : 0n);
+          expect(m.lowered + m.used + m.covered + m.give + m.lost).toBe(value);
+          const give = rnd(2n) === 0n;
+          const returnId = `r${step}`;
+          const newId = `x${step}`;
+          const list = returnEffect(m)[give ? "give" : "keep"];
+          const apart = rnd(2n) === 0n;
+          list.forEach((e, i) => add(e.type, e.amount, {
+            billId: e.type === "return_used" ? newId : b.id, returnId, at: `${stamp()}${apart ? i : ""}`,
+          }));
+          if (give) paidOut += m.give;
+          b.value += value;
+          b.kept += value - m.lost;
+          b.returns += 1;
+          const after = standingOf(entries, b.id);
+          expect(after).toMatchObject({
+            open: st.open - m.lowered, accountPaid: st.accountPaid - m.fromAccount, writtenOff: st.writtenOff,
+            returned: st.returned + m.lowered + m.fromAccount,
+          });
+          // counter money kept as credit pays other bills too, after what the account's money covered
+          const keptCounter = give ? 0n : -sum(list.filter((e) => e.type === "credit_kept"), (e) => e.amount);
+          const rest = st.otherOpen - m.covered;
+          expect(after.otherOpen).toBe(rest > keptCounter ? rest - keptCounter : 0n);
+          const newUdhaar = exchange && rnd(2n) === 0n ? rnd(m.lowered + 1n) : 0n;
+          if (exchange) {
+            const cash = rnd(3n) === 0n ? rnd(100n) : 0n;
+            paidIn += cash;
+            everPaidIn += cash;
+            sale(newId, m.used + cash, newUdhaar, true);
+            seen.exchanges++;
+          }
+          seen.returns++;
+          if (m.fromAccount > 0n) seen.fromAccount++;
+          if (m.covered > 0n) seen.covered++;
+          if (m.lost > 0n) seen.lost++;
+        }
+
+        const account = accountOf(entries);
+        expect(account.balance).toBe(sum(entries, (e) => e.amount));
+        expect(sum(account.open, (d) => d.left)).toBe(account.balance > 0n ? account.balance : 0n);
+        expect(account.unbacked).toBe(0n);
+        const refundsOwed = sum(entries.filter((e) => e.type === "refund"), (e) =>
+          (account.writtenOff.get(e.id) ?? 0n) + sum(account.open.filter((d) => d.entryId === e.id), (d) => d.left));
+        expect(paidOut <= paidIn + refundsOwed).toBe(true);
+        expect(paidOut <= everPaidIn).toBe(true);
+        if (account.balance < 0n) expect(-account.balance <= paidIn + refundsOwed - paidOut).toBe(true);
+      }
+    }
+    for (const n of Object.values(seen)) expect(n).toBeGreaterThan(100);
   });
 });

@@ -5,7 +5,7 @@ import { closeDb } from '../src/db/client.ts';
 import { HEADINGS } from '../src/import.ts';
 import { ALL_PERMISSIONS } from '../src/shared/permissions.ts';
 import { STARTER_KEYS, STARTER_LISTS, STARTER_REASONS, type StarterKey } from '../src/shared/starter-lists.ts';
-import { loginAs, loginPlatformAs, OWNER_PASSWORD, resetDb, seedPlatformAdmin, type Client, type Reply } from './helpers.ts';
+import { asSuperuser, loginAs, loginPlatformAs, OWNER_PASSWORD, resetDb, seedPlatformAdmin, type Client, type Reply } from './helpers.ts';
 
 // Every shop starts from the "Any shop" list and is set up through the public HTTP routes: lists, settings, products,
 // stock. The one exception is the route list: the cost test reads the shop routes buildApp reports (its onRoute hook),
@@ -725,7 +725,148 @@ describe('a short day of selling in every kind of shop', () => {
       udhaarReversed: ways('0.00'),
       cancelReturns: ways('300.00'),
       creditHandedBack: ways('0.00'),
+      returnsGiven: ways('0.00'),
       net: ways(services ? '670.00' : '320.00', '440.00', '300.00'),
+    });
+  }, 30_000);
+});
+
+// After the sale, in the same kinds of shop: a return, an exchange and points, in each shop's own units. Where the list
+// sells by the pack, pieces come back loose; where it has a decimal unit, part of it comes back and can't be sold again;
+// where it has options, one size is swapped for another, else a dearer product is taken instead; where it has services,
+// one with a typed price comes back. One point for every full 10, 10 points to the rupee.
+describe('returns, exchanges and points in every kind of shop', () => {
+  it.each(DAYS)('$name: goods come back, are exchanged and earn and use points, as worked out by hand', async ({ key, services }) => {
+    const s = await start('any-after', key);
+    const list = STARTER_LISTS[key];
+    const pcs = await unitId(s, 'pcs');
+    body(await s.c.patch('/shop/settings', { loyaltyEnabled: true, earnPer: '10', minPoints: 10 }), 200);
+    const goods = async (name: string, price: string, openingQty: string, over: Json = {}) =>
+      detail(s, await newProduct(s, { name, unitId: pcs, gstRate: '0', variants: [variant([], price, { openingQty })], ...over }));
+
+    const main = list.usesOptions
+      ? await goods('Main item', '200', '10', { optionNames: ['Size'], variants: ['S', 'M'].map((size) => variant([size], '200', { openingQty: '10' })) })
+      : await goods('Main item', '200', '10');
+    const other = list.usesOptions ? null : await goods('Other item', '250', '3');
+    const packUnit = list.units.find((u) => u.name === 'box' || u.name === 'pack');
+    // Where the list has dates, the packed item is dated, so its pieces go back to their date.
+    const dated = list.usesExpiry ? { tracksExpiry: true } : {};
+    const opening = (price: string) => [variant([], price, { openingQty: '5', ...(list.usesExpiry ? { openingExpiry: daysFromToday(30) } : {}) })];
+    const packed = list.usesPacks
+      ? await goods('Packed item', '100', '5', { unitId: await unitId(s, packUnit!.name), pieceUnitId: pcs, packSize: '10', variants: opening('100'), ...dated })
+      : await goods('Packed item', '50', '5', { variants: opening('50'), ...dated });
+    const decimalUnit = list.units.find((u) => u.allowsDecimals);
+    const loose = decimalUnit
+      ? await goods('Loose item', '100', '10', { unitId: await unitId(s, decimalUnit.name) })
+      : await goods('Loose item', '50', '10');
+    const service = async (name: string, price: string, asksPrice: boolean) =>
+      detail(s, await newProduct(s, { name, unitId: pcs, gstRate: '0', countsStock: false, asksPrice, variants: [variant([], price)] }));
+    const fitting = services ? await service('Fitting', '100', false) : null;
+    const repair = services ? await service('Repair', '0', true) : null;
+
+    const line = (variantId: string, price: string, qty: string, over: Json = {}): Json => ({
+      variantId, inPieces: false, qty, discount: null, seen: { price, gstRate: '0' }, ...over,
+    });
+    const mainS = list.usesOptions ? vid(main, 'S') : vid(main);
+    const customer = { phone: '9876543210', name: 'Asha', gstin: '', placeOfSupply: '', address: '' };
+    const newBill = (lines: Json[], total: string, payments: Json, more: Json = {}): Json => ({
+      kind: 'normal', lines, discount: null, customer, payments, seenTotal: total, seen: { pricesIncludeGst: true, roundBills: true }, ...more,
+    });
+    const sell = async (lines: Json[], total: string, more: Json = {}): Promise<Json> =>
+      body(await s.c.post('/bills', { requestKey: randomUUID(), ...newBill(lines, total, { cash: total }, more) }, at(s)), 201);
+
+    // Bill A, cash: 2 main at 200, one pack and 5 pieces (or 3 at 50), 1.5 (or 3) of the loose item: 700. With the
+    // services, one fitting at 100 and one repair at the 250 typed: 1050.
+    const lines = [
+      line(mainS, '200', '2'),
+      ...(list.usesPacks ? [line(vid(packed), '100', '1'), line(vid(packed), '10', '5', { inPieces: true })] : [line(vid(packed), '50', '3')]),
+      line(vid(loose), decimalUnit ? '100' : '50', decimalUnit ? '1.5' : '3'),
+      ...(services ? [line(vid(fitting!), '100', '1'), line(vid(repair!), '0', '1', { typedPrice: '250' })] : []),
+    ];
+    const a = await sell(lines, services ? '1050' : '700');
+    const cid = a.customer.id as string;
+    const asha = async (): Promise<Json> => body(await s.c.get(`/customers/${cid}`), 200);
+    // 1 point for every 10: 70, or 105.
+    expect((await asha()).loyalty.points).toBe(services ? 105 : 70);
+
+    // The return: the 5 pieces (or 1 at 50) back to stock, 0.5 (or 1) of the loose item that can't be sold again: 50 + 50.
+    // With the services, the repair too: 350. All as cash.
+    const back = async (billId: string, returned: Json[], value: string): Promise<Json> =>
+      body(
+        await s.c.post(
+          `/bills/${billId}/returns`,
+          { requestKey: randomUUID(), lines: returned, give: 'money', method: 'cash', outsideRules: false, seen: { value, lowered: '0', give: value, returns: 0 } },
+          at(s),
+        ),
+        201,
+      );
+    const looseLine = list.usesPacks ? 4 : 3;
+    const slip = await back(
+      a.id,
+      [
+        { lineNo: looseLine - 1, qty: list.usesPacks ? '5' : '1', sellable: true },
+        { lineNo: looseLine, qty: decimalUnit ? '0.5' : '1', sellable: false },
+        ...(services ? [{ lineNo: looseLine + 2, qty: '1', sellable: true }] : []),
+      ],
+      services ? '350' : '100',
+    );
+    expect(slip).toMatchObject({ value: services ? '350.00' : '100.00', given: services ? '350.00' : '100.00', everything: false });
+    // Earned worked out again on what is left, 600 or 700: 60 or 70.
+    expect((await asha()).loyalty.points).toBe(services ? 70 : 60);
+    const stockOf = async (d: Json, at_ = 0) => (await detail(s, d.id)).variants[at_].stock;
+    // Packs: 5, less one sold, less one opened for the 5 pieces; the 5 pieces come back loose. Else 5 - 3 + 1.
+    expect(await stockOf(packed)).toEqual(list.usesPacks ? { packs: '3', loose: '10' } : { packs: '3', loose: '0' });
+    // What can't be sold again leaves stock as it was: 10 - 1.5, or 10 - 3.
+    expect(await stockOf(loose)).toEqual({ packs: decimalUnit ? '8.5' : '7', loose: '0' });
+    if (services) for (const d of [fitting!, repair!]) expect((await detail(s, d.id)).variants[0].status).toBeNull();
+
+    // The exchange of one main item: size S for size M costs nothing; with no options, the other item at 250 costs 50 more.
+    const swaps = list.usesOptions;
+    const exchanged = body(
+      await s.c.post(
+        `/bills/${a.id}/exchange`,
+        {
+          requestKey: randomUUID(),
+          back: { lines: [{ lineNo: 1, qty: '1', sellable: true }], outsideRules: false },
+          bill: newBill(
+            [swaps ? line(vid(main, 'M'), '200', '1', { swapOf: 1 }) : line(vid(other!), '250', '1')],
+            swaps ? '200' : '250',
+            swaps ? {} : { cash: '50' },
+            { customer: null },
+          ),
+          rest: { give: null },
+          seen: { value: '200', lowered: '0', used: '200', give: '0', returns: 1 },
+        },
+        at(s),
+      ),
+      201,
+    );
+    expect(exchanged.return).toMatchObject({ value: '200.00', exchanged: '200.00', given: '0.00' });
+    expect(exchanged.bill).toMatchObject({ total: swaps ? '200.00' : '250.00', customer: { id: cid } });
+    // A swap moves no points. Else 20 are taken back with the 200, and the 250 earns 25.
+    const points = (services ? 70 : 60) + (swaps ? 0 : 5);
+    expect((await asha()).loyalty.points).toBe(points);
+
+    // Bill B uses 50 points, worth 5: 200 - 5 = 195, which earns 19. All of it comes back, and the points with it.
+    const b = await sell([line(mainS, '200', '1')], '195', { points: 50 });
+    expect((await asha()).loyalty.points).toBe(points - 50 + 19);
+    expect(await back(b.id, [{ lineNo: 1, qty: '1', sellable: true }], '195')).toMatchObject({ given: '195.00', everything: true });
+    expect((await asha()).loyalty.points).toBe(points);
+
+    // Main: 10 - 2 + 1 back in the exchange, and B's 1 came back. Size M gave 1 to the swap; the other item 1 of 3.
+    expect(await stockOf(main)).toEqual({ packs: '9', loose: '0' });
+    expect(await stockOf(swaps ? main : other!, swaps ? 1 : 0)).toEqual({ packs: swaps ? '9' : '2', loose: '0' });
+
+    // The customer spent their bills less what came back: the same as the cash that stayed in the till.
+    const kept = (services ? 700 : 600) + (swaps ? 0 : 50);
+    expect((await asha()).spend).toBe(`${kept}.00`);
+    const day = body(await s.c.get(`/bills/summary?date=${a.date}`, at(s)), 200);
+    const cash = (services ? 1050 : 700) + (swaps ? 0 : 50) + 195;
+    expect(day).toMatchObject({
+      bills: 3,
+      billPayments: { cash: `${cash}.00`, upi: '0.00', card: '0.00', udhaar: '0.00', credit: '0.00' },
+      returnsGiven: { cash: `${(services ? 350 : 100) + 195}.00`, upi: '0.00', card: '0.00' },
+      net: { cash: `${kept}.00`, upi: '0.00', card: '0.00' },
     });
   }, 30_000);
 });
@@ -803,6 +944,12 @@ const CALLED_ROUTES = [
   'GET /bills/:id',
   'GET /bills/:id/cancel',
   'POST /bills/:id/cancel',
+  'GET /bills/by-number',
+  'GET /bills/:id/return',
+  'POST /bills/:id/returns',
+  'POST /bills/:id/exchange',
+  'GET /returns/:id',
+  'POST /returns/search',
   'PATCH /stock/batches/:id',
   'POST /stock/batches/:id/write-off',
   'POST /products/import/preview',
@@ -815,6 +962,7 @@ const CALLED_ROUTES = [
   'PATCH /customers/:id',
   'DELETE /customers/:id',
   'PUT /customers/:id/limit',
+  'GET /customers/:id/points',
   'GET /customers/:id/entries',
   'POST /customers/:id/payments',
   'POST /customers/:id/opening',
@@ -960,7 +1108,9 @@ describe('cost never reaches a person without items.cost', () => {
     for (const movement of clerkLog) expect(movement).not.toHaveProperty('lossValue');
     answer(await call(clerk, 'DELETE', '/products/:id', teaUrl), 'DELETE /products/:id (archive)', 204);
 
-    // Billing: Rice costs 987.65, and nothing on the billing screen or the bill says so.
+    // Billing: Rice costs 987.65, and nothing on the billing screen or the bill says so. Loyalty is on, so the answers
+    // carry its figures too.
+    await asSuperuser('update shop_settings set loyalty_enabled = true');
     const tiles = answer(await call(clerk, 'GET', '/billing/products', '/billing/products?offset=0&search=Rice'), 'GET /billing/products', 200);
     const riceRow = tiles.items[0];
     expect(riceRow.name).toBe('Rice');
@@ -988,6 +1138,48 @@ describe('cost never reaches a person without items.cost', () => {
     const undo = { requestKey: randomUUID(), reason: 'Wrong item', money: 'give_back', method: 'cash', seenGiveBack: shown.giveBack };
     expect(answer(await call(clerk, 'POST', '/bills/:id/cancel', `/bills/${made.id}/cancel`, undo), 'POST /bills/:id/cancel', 200).cancelled.reason).toBe('Wrong item');
 
+    // A return of Rice that can't be sold again: the loss is at cost, and no answer says it.
+    const buyer = { phone: '9876543210', name: 'Asha', gstin: '', placeOfSupply: '', address: '' };
+    const sold = answer(await call(clerk, 'POST', '/bills', '/bills', { ...sale, requestKey: randomUUID(), customer: buyer }), 'POST /bills (to return)', 201);
+    answer(await call(clerk, 'GET', '/bills/by-number', `/bills/by-number?number=${sold.number}`), 'GET /bills/by-number', 200);
+    const form = answer(await call(clerk, 'GET', '/bills/:id/return', `/bills/${sold.id}/return`), 'GET /bills/:id/return', 200);
+    const back = {
+      requestKey: randomUUID(),
+      lines: [{ lineNo: 1, qty: '1', sellable: false }],
+      give: 'money',
+      method: 'cash',
+      outsideRules: false,
+      seen: { value: form.total, lowered: '0', give: form.total, returns: 0 },
+    };
+    const slip = answer(await call(clerk, 'POST', '/bills/:id/returns', `/bills/${sold.id}/returns`, back), 'POST /bills/:id/returns', 201);
+    answer(await call(clerk, 'GET', '/returns/:id', `/returns/${slip.id}`), 'GET /returns/:id', 200);
+    answer(await call(clerk, 'POST', '/returns/search', '/returns/search', {}), 'POST /returns/search', 200);
+
+    // An exchange of Rice for Rice.
+    const swapped = answer(await call(clerk, 'POST', '/bills', '/bills', { ...sale, requestKey: randomUUID() }), 'POST /bills (to exchange)', 201);
+    const before = answer(await call(clerk, 'GET', '/bills/:id/return', `/bills/${swapped.id}/return`), 'GET /bills/:id/return (to exchange)', 200);
+    const { requestKey: _key, ...fresh } = sale;
+    const exchange = {
+      requestKey: randomUUID(),
+      back: { lines: [{ lineNo: 1, qty: '1', sellable: true }], outsideRules: false },
+      bill: { ...fresh, lines: [{ ...sale.lines[0]!, swapOf: 1 }], payments: {} },
+      rest: { give: null },
+      seen: { value: before.total, lowered: '0', used: before.total, give: '0', returns: 0 },
+    };
+    const got = answer(await call(clerk, 'POST', '/bills/:id/exchange', `/bills/${swapped.id}/exchange`, exchange), 'POST /bills/:id/exchange', 201);
+    // Every answer about them afterwards: the refusal with the new form, the old and new bills, the list, the day and cancelling.
+    const late = answer(await call(clerk, 'POST', '/bills/:id/exchange', `/bills/${swapped.id}/exchange`, { ...exchange, requestKey: randomUUID() }), 'exchange again', 409);
+    expect(late.error.code).toBe('RETURN_CHANGED');
+    answer(await call(clerk, 'POST', '/bills/:id/returns', `/bills/${sold.id}/returns`, { ...back, requestKey: randomUUID() }), 'return again', 409);
+    answer(await call(clerk, 'GET', '/bills/:id/return', `/bills/${sold.id}/return`), 'return form after', 200);
+    answer(await call(clerk, 'GET', '/bills/:id', `/bills/${sold.id}`), 'returned bill', 200);
+    answer(await call(clerk, 'GET', '/bills/:id', `/bills/${got.bill.id}`), 'exchange bill', 200);
+    expect(answer(await call(clerk, 'POST', '/bills/search', '/bills/search', { returned: true }), 'bills with a return', 200).items.length).toBe(2);
+    answer(await call(clerk, 'GET', '/bills/summary', `/bills/summary?date=${sold.date}`), 'day with returns', 200);
+    const preview2 = answer(await call(clerk, 'GET', '/bills/:id/cancel', `/bills/${got.bill.id}/cancel`), 'cancel preview of an exchange bill', 200);
+    const cancel2 = { requestKey: randomUUID(), reason: 'Wrong size', money: 'give_back', method: 'cash', seenGiveBack: preview2.giveBack, seenMustKeep: preview2.mustKeep };
+    answer(await call(clerk, 'POST', '/bills/:id/cancel', `/bills/${got.bill.id}/cancel`, cancel2), 'cancel of an exchange bill', 200);
+
     // Customers and udhaar: a bill of Rice on udhaar, then every route of the account.
     const made2 = answer(await call(clerk, 'POST', '/bills', '/bills', { ...sale, requestKey: randomUUID(), payments: { udhaar: sale.seenTotal }, customer: { phone: '9876543210', name: 'Asha', gstin: '', placeOfSupply: '', address: '' } }), 'POST /bills (udhaar)', 201);
     const cid = made2.customer.id as string;
@@ -1006,6 +1198,8 @@ describe('cost never reaches a person without items.cost', () => {
     // The shop holds nothing of theirs, so a refund is refused; the refusal is checked for cost like any answer.
     answer(await call(clerk, 'POST', '/customers/:id/refunds', `${account}/refunds`, { requestKey: randomUUID(), amount: '1', method: 'cash' }), 'POST /customers/:id/refunds', 400);
     expect(answer(await call(clerk, 'GET', '/customers/:id/entries', `${account}/entries`), 'GET /customers/:id/entries', 200).items.length).toBeGreaterThan(0);
+    answer(await call(clerk, 'POST', '/customers/search', '/customers/search', { occasion: 'week', sort: 'name', offset: 0 }), 'customers by occasion', 200);
+    answer(await call(clerk, 'GET', '/customers/:id/points', `${account}/points`), 'GET /customers/:id/points', 200);
     const other = answer(await call(clerk, 'POST', '/customers', '/customers', { phone: '9000000001', name: 'Ravi' }), 'POST /customers', 201).id as string;
     answer(await call(clerk, 'DELETE', '/customers/:id', `/customers/${other}`), 'DELETE /customers/:id', 204);
 

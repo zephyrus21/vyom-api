@@ -719,3 +719,206 @@ describe('the indexes the bill pages use', () => {
     expect(columns).toContain('(shop_id, branch_id, created_at)');
   });
 });
+
+const returnSql = (shopId: string, branchId: string, billId: string, number: string, more: Record<string, unknown> = {}) => {
+  const row: Record<string, unknown> = {
+    shop_id: shopId, branch_id: branchId, bill_id: billId, number, kind: 'normal', return_date: '2026-12-24', goods: 10, round_off: 0,
+    value: 10, taxable: 10, cgst: 0, sgst: 0, igst: 0, lowered: 10, exchanged: 0, given: 0, kept: 0, covered: 0, lost: 0,
+    everything: true, actor_name: 'Owner', ...more,
+  };
+  return sql`insert into bill_return (${sql.raw(Object.keys(row).join(', '))})
+    values (${sql.join(Object.values(row).map((v) => sql`${v}`), sql`, `)}) returning id`;
+};
+
+const returnLineSql = (shopId: string, returnId: string, billId: string, lineNo = 1, more: { qty?: string; taxable?: string } = {}) => sql`
+  insert into bill_return_line (shop_id, return_id, bill_id, line_no, qty, sellable, taxable, cgst, sgst, igst, total)
+  values (${shopId}, ${returnId}, ${billId}, ${lineNo}, ${more.qty ?? '1'}, true, ${more.taxable ?? '10'}, 0, 0, 0, 10)`;
+
+const pointsSql = (shopId: string, branchId: string, customerId: string, billId: string, returnId: string | null = null, points = 5) => sql`
+  insert into points_entry (shop_id, customer_id, branch_id, bill_id, return_id, type, points, actor_name)
+  values (${shopId}, ${customerId}, ${branchId}, ${billId}, ${returnId}, 'earn', ${points}, 'Owner')`;
+
+async function seedReturn(shopId: string, branchId: string) {
+  const billing = await seedBilling(shopId, branchId);
+  const returnId = await withShop(shopId, async (tx) => {
+    const [row] = (await tx.execute(returnSql(shopId, branchId, billing.billId, 'MN/NC2627/0001', { customer_id: billing.customerId }))).rows;
+    const id = row!.id as string;
+    await tx.execute(returnLineSql(shopId, id, billing.billId));
+    await tx.execute(pointsSql(shopId, branchId, billing.customerId, billing.billId, id));
+    return id;
+  });
+  return { ...billing, returnId };
+}
+
+describe('returns with row-level security', () => {
+  let mine: Awaited<ReturnType<typeof seedReturn>>;
+  let theirs: Awaited<ReturnType<typeof seedReturn>>;
+
+  beforeEach(async () => {
+    mine = await seedReturn(a.shopId, a.branchId);
+    theirs = await seedReturn(b.shopId, b.branchId);
+  });
+
+  const run = (text: ReturnType<typeof sql>) => withShop(a.shopId, async (tx) => (await tx.execute(text)).rows);
+  const refused = (text: ReturnType<typeof sql>) => rejectionText(run(text));
+  const TABLES = ['bill_return', 'bill_return_line', 'points_entry'];
+  const secondBill = async (branchId = a.branchId) => (await run(billSql(a.shopId, branchId, 'MN/N2627/0002')))[0]!.id as string;
+
+  it('shows only the current shop, and nothing with no shop set', async () => {
+    for (const table of TABLES) {
+      expect((await run(sql.raw(`select shop_id from ${table}`))).map((r) => r.shop_id), table).toEqual([a.shopId]);
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+  });
+
+  it('can be written and read, but never changed or deleted', async () => {
+    for (const table of TABLES) {
+      expect(await refused(sql.raw(`update ${table} set shop_id = shop_id`)), table).toMatch(/permission denied/);
+      expect(await refused(sql.raw(`delete from ${table}`)), table).toMatch(/permission denied/);
+    }
+    for (const change of [sql`update bill set rounded = true`, sql`update bill set exchange_return_id = ${mine.returnId}`, sql`update bill_line set swap = true`, sql`update customer_entry set return_id = ${mine.returnId}`]) {
+      expect(await refused(change)).toMatch(/permission denied/);
+    }
+  });
+
+  it("inserts nothing as another shop, or pointing at another shop's rows", async () => {
+    const second = await secondBill();
+    const empty = (await run(returnSql(a.shopId, a.branchId, mine.billId, 'X/9')))[0]!.id as string;
+    // The second bill has the line, so only the pairing with the return is wrong.
+    await run(lineSql(a.shopId, a.branchId, second, mine.variantId, mine.unitId));
+    const asThem: [string, ReturnType<typeof sql>][] = [
+      ['bill_return', returnSql(b.shopId, b.branchId, theirs.billId, 'X/1')],
+      ['bill_return_line', returnLineSql(b.shopId, theirs.returnId, theirs.billId, 1)],
+      ['points_entry', pointsSql(b.shopId, b.branchId, theirs.customerId, theirs.billId)],
+    ];
+    for (const [table, text] of asThem) expect(await refused(text), table).toMatch(/row-level security/);
+
+    const atThem: [string, ReturnType<typeof sql>][] = [
+      ['points of their customer', pointsSql(a.shopId, a.branchId, theirs.customerId, mine.billId)],
+      ['points in their branch', pointsSql(a.shopId, b.branchId, mine.customerId, mine.billId)],
+      ['points for their bill', pointsSql(a.shopId, a.branchId, mine.customerId, theirs.billId)],
+      ['points for their return', pointsSql(a.shopId, a.branchId, mine.customerId, mine.billId, theirs.returnId)],
+      ['a return of their bill', returnSql(a.shopId, a.branchId, theirs.billId, 'X/2')],
+      ['a return in their branch', returnSql(a.shopId, b.branchId, mine.billId, 'X/3')],
+      ['a return for their customer', returnSql(a.shopId, a.branchId, mine.billId, 'X/4', { customer_id: theirs.customerId })],
+      ['a line of their return', returnLineSql(a.shopId, theirs.returnId, mine.billId)],
+      ['a line on their bill', returnLineSql(a.shopId, empty, theirs.billId)],
+      ['a line of another bill than the return', returnLineSql(a.shopId, empty, second)],
+      ['a line the bill does not have', returnLineSql(a.shopId, empty, mine.billId, 2)],
+      ['an entry of their return', sql`insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor_name, bill_id, return_id)
+        values (${a.shopId}, ${mine.customerId}, ${a.branchId}, 'return', -1, '2026-12-24', 'Owner', ${mine.billId}, ${theirs.returnId})`],
+      ['a bill exchanged for their return', sql`insert into bill (shop_id, branch_id, number, invoice_type, bill_date, seller, prices_include_gst,
+        subtotal, discount, taxable, cgst, sgst, igst, round_off, total, short, actor_name, exchange_return_id)
+        values (${a.shopId}, ${a.branchId}, 'X/5', 'normal', '2026-12-24', '{}', true, 1, 0, 1, 0, 0, 0, 0, 1, 0, 'Owner', ${theirs.returnId})`],
+    ];
+    for (const [what, text] of atThem) expect(await refused(text), what).toMatch(/foreign key/);
+  });
+
+  it("refuses a return in another branch than its bill's, and a new bill in another branch than the return", async () => {
+    const [{ id: second }] = await asSuperuser("insert into branch (shop_id, name, code) values ($1, 'Second', 'SE') returning id", [a.shopId]);
+    expect(await refused(returnSql(a.shopId, second as string, mine.billId, 'X/1'))).toMatch(/foreign key/);
+    const away = await secondBill(second as string);
+    expect(await rejectionText(asSuperuser('update bill set exchange_return_id = $1 where id = $2', [mine.returnId, away]))).toMatch(/foreign key/);
+  });
+
+  it('refuses points that move nothing', async () => {
+    expect(await refused(pointsSql(a.shopId, a.branchId, mine.customerId, mine.billId, null, 0))).toMatch(/points_entry_points_check/);
+  });
+
+  it('lets one bill only be the exchange of a return', async () => {
+    const second = await secondBill();
+    await asSuperuser('update bill set exchange_return_id = $1 where id = $2', [mine.returnId, mine.billId]);
+    expect(await rejectionText(asSuperuser('update bill set exchange_return_id = $1 where id = $2', [mine.returnId, second]))).toMatch(/bill_shop_exchange_return_key/);
+  });
+
+  it('keeps the return when a staff member is deleted, and clears who it was', async () => {
+    const staff = await seedStaff(a.shopId, { userId: 'seller', branchIds: [a.branchId] });
+    await run(returnSql(a.shopId, a.branchId, mine.billId, 'MN/NC2627/0002', { actor: staff }));
+    await run(sql`delete from app_user where id = ${staff}`);
+    expect(await asSuperuser("select actor, actor_name from bill_return where shop_id = $1 and number = 'MN/NC2627/0002'", [a.shopId]))
+      .toEqual([{ actor: null, actor_name: 'Owner' }]);
+  });
+
+  it('keeps the sign of the two new entry types, which name a return and a bill', async () => {
+    const add = (type: string, amount: string, billId: string | null, returnId: string | null) => sql`
+      insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor_name, bill_id, return_id)
+      values (${a.shopId}, ${mine.customerId}, ${a.branchId}, ${type}, ${amount}, '2026-12-24', 'Owner', ${billId}, ${returnId})`;
+    for (const [type, good, bad] of [['return', '-5', '5'], ['return_used', '5', '-5']] as const) {
+      await run(add(type, good, mine.billId, mine.returnId));
+      for (const amount of [bad, '0', 'NaN']) expect(await refused(add(type, amount, mine.billId, mine.returnId)), `${type} ${amount}`).toMatch(/customer_entry_amount_check/);
+      expect(await refused(add(type, good, mine.billId, null)), type).toMatch(/customer_entry_return_check/);
+      expect(await refused(add(type, good, null, mine.returnId)), type).toMatch(/customer_entry_return_check/);
+    }
+  });
+
+  it('takes the new payment method, number series and movement type', async () => {
+    await run(sql`insert into bill_payment (shop_id, bill_id, method, amount) values (${a.shopId}, ${mine.billId}, 'exchange', 1)`);
+    for (const series of ['return_gst', 'return']) {
+      await run(sql`insert into bill_counter (shop_id, branch_id, series, year, next_no) values (${a.shopId}, ${a.branchId}, ${series}, 2026, 1)`);
+    }
+    await run(sql`insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name) values (${a.shopId}, ${a.branchId}, ${mine.variantId}, 'sale_return', 1, 'Owner')`);
+    expect(await run(sql`select rounded, exchange_return_id from bill`)).toEqual([{ rounded: false, exchange_return_id: null }]);
+    expect(await run(sql`select swap from bill_line`)).toEqual([{ swap: false }]);
+    expect(await run(sql`select returnable from product`)).toEqual([{ returnable: true }]);
+    expect(await run(sql`select return_money, return_exchange, return_credit, return_days from shop_settings`))
+      .toEqual([{ return_money: true, return_exchange: true, return_credit: true, return_days: null }]);
+  });
+
+  // What the sum check needs: 10 = lowered + exchanged + given + kept + covered + lost.
+  const badReturns: [string, Record<string, unknown>][] = [
+    ['bill_return_sum_check', { lowered: 9 }],
+    ['bill_return_money_check', { goods: -1 }],
+    ['bill_return_money_check', { taxable: 'NaN' }],
+    ['bill_return_money_check', { lowered: -5, lost: 15 }],
+    ['bill_return_round_off_check', { round_off: 'NaN' }],
+    ['bill_return_balance_check', { balance_after: 'NaN' }],
+    ['bill_return_kind_check', { kind: 'estimate' }],
+    ['bill_return_given_check', { lowered: 0, given: 10 }],
+    ['bill_return_given_check', { given_method: 'cash' }],
+    ['bill_return_given_method_check', { lowered: 0, given: 10, given_method: 'udhaar' }],
+    ['bill_return_reason_check', { outside_rules: true }],
+    ['bill_return_shop_number_key', { number: 'MN/NC2627/0001' }],
+  ];
+  it.each(badReturns)('keeps %s: %o', async (name, more) => {
+    expect(await refused(returnSql(a.shopId, a.branchId, mine.billId, 'MN/NC2627/0009', more))).toContain(name);
+  });
+
+  it('takes money given, a balance below zero and a return outside the rules with a reason', async () => {
+    await run(returnSql(a.shopId, a.branchId, mine.billId, 'X/1', { lowered: 0, given: 10, given_method: 'upi', balance_after: -5, outside_rules: true, reason: 'Kept too long', round_off: -1 }));
+  });
+
+  // Swapped lines of an exchange are not rounded again, so its bill and the returns of it can pass a rupee.
+  it('holds only a bill that is no exchange to a rupee of round off, and never takes NaN', async () => {
+    await run(returnSql(a.shopId, a.branchId, mine.billId, 'X/1', { round_off: -2.5 }));
+    const change = (round: string) => asSuperuser(`update bill set exchange_return_id = $1, round_off = ${round} where id = $2`, [mine.returnId, mine.billId]);
+    await change('2.5');
+    expect(await rejectionText(change("'NaN'"))).toContain('bill_round_off_check');
+  });
+
+  const badLines: [string, { qty?: string; taxable?: string }][] = [
+    ['bill_return_line_qty_check', { qty: '0' }],
+    ['bill_return_line_qty_check', { qty: 'NaN' }],
+    ['bill_return_line_money_check', { taxable: '-1' }],
+    ['bill_return_line_money_check', { taxable: 'NaN' }],
+  ];
+  it.each(badLines)('keeps %s: %o', async (name, more) => {
+    const [r] = await run(returnSql(a.shopId, a.branchId, mine.billId, 'X/1'));
+    expect(await refused(returnLineSql(a.shopId, r!.id as string, mine.billId, 1, more))).toContain(name);
+  });
+
+  it('has a line of the bill once in a return', async () => {
+    expect(await refused(returnLineSql(a.shopId, mine.returnId, mine.billId))).toMatch(/duplicate key/);
+  });
+
+  it('keeps the return days from 1 to 365', async () => {
+    for (const days of [1, 365]) await run(sql`update shop_settings set return_days = ${days}`);
+    for (const days of [0, 366]) expect(await refused(sql`update shop_settings set return_days = ${days}`), String(days)).toMatch(/shop_settings_return_days_check/);
+  });
+
+  it('has returns by bill and by branch and day', async () => {
+    const rows = await asSuperuser("select indexdef from pg_indexes where tablename = 'bill_return'");
+    const columns = rows.map((r) => (r.indexdef as string).replace(/^.*USING btree /, ''));
+    expect(columns).toContain('(shop_id, bill_id)');
+    expect(columns).toContain('(shop_id, branch_id, return_date)');
+  });
+});

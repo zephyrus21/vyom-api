@@ -1,7 +1,7 @@
 // Bodies and answers of the billing screen and of a bill. Separate from bill-schemas.ts, which schemas.ts imports.
 import { z } from "zod";
 import { billKind, billMethod, discountKind, moneyMethod } from "./bill-schemas.ts";
-import { phoneInput } from "./customer-schemas.ts";
+import { occasion, phoneInput } from "./customer-schemas.ts";
 import { GST_STATES } from "./gst-states.ts";
 import { date, gstRate, money, positiveMoney, positiveQuantity, requestId } from "./product-schemas.ts";
 import { address, gstin, gstStateCode } from "./schemas.ts";
@@ -16,7 +16,7 @@ const discount = z
   .nullable();
 const upTo = (max: number, what: string) => z.string().trim().max(max, `Use up to ${max} characters for the ${what}.`);
 
-const billLineBody = z.strictObject({
+export const billLineBody = z.strictObject({
   variantId: requestId,
   inPieces: z.boolean(),
   qty: positiveQuantity,
@@ -54,9 +54,11 @@ export const billBody = z.strictObject({
   }),
   cashReceived: money.optional(),
   letGo: z.strictObject({ note: upTo(200, "reason") }).optional(),
+  // Points to use. Needs loyalty.redeem and a phone number. Fewer are used where the bill comes to less.
+  points: z.int().min(1).optional(),
   seenTotal: money,
-  // The settings the form worked its figures out with.
-  seen: z.strictObject({ pricesIncludeGst: z.boolean(), roundBills: z.boolean() }),
+  // The settings the form worked its figures out with, and the offer it took off (left out or null: none).
+  seen: z.strictObject({ pricesIncludeGst: z.boolean(), roundBills: z.boolean(), offer: occasion.nullable().optional() }),
 });
 export type BillBody = z.infer<typeof billBody>;
 
@@ -76,6 +78,7 @@ export const billSearchBody = z.strictObject({
   cancelled: z.boolean().optional(), // left out: both
   udhaar: z.boolean().optional(), // left out: both
   kind: billKind.optional(),
+  returned: z.boolean().optional(), // something on the bill came back; left out: both
   staffId: requestId.optional(),
   // All branches of the person, not only the active one: for the customer's page.
   customerId: requestId.optional(),
@@ -92,6 +95,10 @@ export const billCancelBody = z.strictObject({
   method: moneyMethod.optional(), // needed only when money is handed back
   // `giveBack` as the preview showed it. Compared, never paid out.
   seenGiveBack: money,
+  // `mustKeep` as the preview showed it; left out means "0.00". Compared too.
+  seenMustKeep: money.optional(),
+  // Who keeps the credit where the bill has no live customer account and something is kept (a walk-in's exchange).
+  customer: z.strictObject({ phone: phoneInput, name: upTo(80, "name").default("") }).optional(),
 });
 export type BillCancelBody = z.infer<typeof billCancelBody>;
 
@@ -131,6 +138,9 @@ export const scanResponse = z.object({ product: billingProduct, variantId: z.uui
 export const billingLinesResponse = z.object({ items: z.array(billingProduct) });
 
 const shownDiscount = z.object({ kind: discountKind, value: z.string() }).nullable();
+
+// A return of a bill, as the bill and the return form list it.
+export const returnRef = z.object({ id: z.uuid(), number: z.string(), date: z.string(), value: z.string() });
 
 // Everything a receipt, an A4 invoice and the bill page show, from the bill's own copies. Only `tagline` and `footer`
 // are the shop's present ones.
@@ -177,6 +187,8 @@ export const billDetail = z.object({
       sgst: z.string(),
       igst: z.string(),
       total: z.string(), // before round off
+      returned: z.string(), // how much of qty came back
+      swap: z.boolean(), // on an exchange's new bill: the same product back at what was paid for it
     }),
   ),
   billDiscount: shownDiscount, // as typed
@@ -199,6 +211,20 @@ export const billDetail = z.object({
   cancelled: z
     .object({ at: z.string(), byName: z.string(), reason: z.string(), returnedMethod: moneyMethod.nullable(), returnedAmount: z.string() })
     .nullable(),
+  returns: z.array(returnRef),
+  // Set on the new bill of an exchange: the return it is the exchange for.
+  exchangeOf: z.object({ returnId: z.uuid(), number: z.string() }).nullable(),
+  // Left out while loyalty is off, and for a bill without a customer account or from before loyalty. The offer's and the
+  // points' amounts are part of `discount` and of the lines' `billDiscount`.
+  loyalty: z
+    .object({
+      offer: z.object({ kind: occasion, amount: z.string() }).nullable(),
+      used: z.int(), // points
+      value: z.string(), // what they took off
+      earned: z.int(),
+      balance: z.int(), // the customer's points just after this bill
+    })
+    .optional(),
 });
 export type BillDetail = z.infer<typeof billDetail>;
 
@@ -236,7 +262,9 @@ export const daySummaryResponse = z.object({
   udhaarReversed: byWay, // such payments taken back that day, whenever they were made
   cancelReturns: byWay, // handed back for the cancellations of that day
   creditHandedBack: byWay, // held credit handed back without a cancellation
-  net: byWay, // billPayments + udhaarReceived - udhaarReversed - cancelReturns - creditHandedBack; may be below zero
+  returnsGiven: byWay, // handed back on the returns and exchanges of that day
+  // billPayments + udhaarReceived - udhaarReversed - cancelReturns - creditHandedBack - returnsGiven; may be below zero
+  net: byWay,
 });
 
 export const cancelPreview = z.object({
@@ -247,6 +275,10 @@ export const cancelPreview = z.object({
   reversedWriteOff: z.string(),
   overpaid: z.string(), // what had been paid towards this bill's udhaar and nothing else takes
   giveBack: z.string(), // overpaid + paid
+  // Of giveBack, what stays as credit even with money "give_back": an exchange's part where the shop gives no money
+  // back for returns. "0.00" otherwise. Without a live account the cancel then needs `customer`.
+  mustKeep: z.string(),
+  keepAllowed: z.boolean(), // false: an exchange's bill in a shop that gives money back and keeps no credit
   // null: no account. "deleted": the money can only be given back.
   account: z.enum(["live", "deleted"]).nullable(),
   // Below zero the shop holds the customer's money. null unless the account is live.
@@ -264,6 +296,8 @@ export const cancelPreview = z.object({
     }),
   ),
   earlierMonth: z.boolean(),
+  // Points that go back to the customer (used on the bill) and are taken back (earned). Live accounts only.
+  loyalty: z.object({ back: z.int(), taken: z.int() }).optional(),
 });
 export type CancelPreview = z.infer<typeof cancelPreview>;
 

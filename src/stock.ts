@@ -204,7 +204,7 @@ async function findBatch(tx: Tx, t: StockTarget, v: LockedVariant, batchId: stri
 }
 
 type Move = {
-  type: 'opening' | 'in' | 'out' | 'write_off' | 'expiry_change' | 'sale' | 'sale_cancel' | 'count';
+  type: 'opening' | 'in' | 'out' | 'write_off' | 'expiry_change' | 'sale' | 'sale_cancel' | 'sale_return' | 'count';
   qty: bigint;
   inPieces: boolean;
   reason?: string;
@@ -468,6 +468,57 @@ export async function returnSale(
   }
   return [movement(t, v, { type: 'sale_cancel', qty: total, inPieces: o.inPieces })];
 }
+
+// Part of a sold line coming back. In the order it comes back, a line is what was sold without stock, then what was
+// taken, earliest date first; `back` is how much of that came back into stock before. The first part lowers the
+// shortage as far as one is left and otherwise goes to stock without a date. What can't be sold again comes in and
+// goes straight out as a loss at `cost` (of one of what was sold), so stock on hand does not change.
+// The caller decides whether the line can still go back at all, as for returnSale.
+export async function returnPart(
+  tx: Tx,
+  t: StockTarget,
+  v: LockedVariant,
+  o: {
+    inPieces: boolean;
+    taken: { expiryDate: string | null; qty: bigint }[];
+    short: bigint;
+    back: bigint;
+    qty: bigint;
+    sellable: boolean;
+    cost: bigint;
+  },
+): Promise<Movement[]> {
+  if (!v.countsStock || o.qty === 0n) return [];
+  const came = movement(t, v, { type: 'sale_return', qty: o.qty, inPieces: o.inPieces });
+  if (!o.sellable) {
+    const lossValue = formatMoney(lineValue(o.cost, o.qty));
+    return [came, movement(t, v, { type: 'write_off', qty: o.qty, inPieces: o.inPieces, reason: 'Returned, not sellable', isLoss: true, lossValue })];
+  }
+  let skip = o.back;
+  let left = o.qty;
+  const part = (have: bigint) => {
+    const skipped = min(skip, have);
+    skip -= skipped;
+    const used = min(have - skipped, left);
+    left -= used;
+    return used;
+  };
+  const put = (expiryDate: string | null, qty: bigint) => putInBatch(tx, t, v, expiryDate, o.inPieces ? 0n : qty, o.inPieces ? qty : 0n);
+
+  const short = part(o.short);
+  if (short > 0n) {
+    const now = await readShort(tx, t, v);
+    const settled = min(o.inPieces ? now.loose : now.packs, short);
+    if (settled > 0n) await writeShort(tx, t, v, o.inPieces ? { ...now, loose: now.loose - settled } : { ...now, packs: now.packs - settled });
+    await put(null, short - settled);
+  }
+  for (const x of byDate(o.taken)) await put(x.expiryDate, part(x.qty));
+  return [came];
+}
+
+// Earliest date first, no date last.
+export const byDate = <T extends { expiryDate: string | null }>(taken: T[]): T[] =>
+  [...taken].sort((a, b) => (a.expiryDate ?? '9999').localeCompare(b.expiryDate ?? '9999'));
 
 // "Correct the count": nothing is sold without stock any more, because the count was wrong. A movement for each of
 // packs and pieces, so that movements still add up to the batches less the shortage. Nothing short changes nothing.

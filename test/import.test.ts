@@ -405,3 +405,43 @@ describe('the column "Count stock"', () => {
     ]);
   });
 });
+
+describe('the column "Can be returned"', () => {
+  const flags = () => asSuperuser('select name, returnable from product where shop_id = $1 order by name', [ctx.shopId]);
+
+  it('reads yes, no and empty, empty meaning yes', async () => {
+    const body = csvOf(
+      row({ Name: 'Cloth', Unit: 'pcs', 'Sell price': '150', 'Can be returned': 'No' }),
+      row({ Name: 'Rice', Unit: 'pcs', 'Sell price': '100', 'Can be returned': 'YES' }),
+      row({ Name: 'Salt', Unit: 'pcs', 'Sell price': '20' }),
+    );
+
+    expect((await importFile(ctx.owner, body)).statusCode).toBe(201);
+    expect(await flags()).toEqual([
+      { name: 'Cloth', returnable: false },
+      { name: 'Rice', returnable: true },
+      { name: 'Salt', returnable: true },
+    ]);
+  });
+
+  it('imports a file made before the column as before', async () => {
+    const body = 'Name,Unit,Sell price,Count stock,Brand\nRice,pcs,100,Yes,Acme';
+
+    expect((await preview(ctx.owner, body)).json().errors).toEqual([]);
+    expect((await importFile(ctx.owner, body)).statusCode).toBe(201);
+    expect(await flags()).toEqual([{ name: 'Rice', returnable: true }]);
+  });
+
+  it('names the rows with another word, or that differ', async () => {
+    const body = csvOf(
+      row({ Name: 'Rice', Unit: 'pcs', 'Sell price': '100', 'Can be returned': 'maybe' }),
+      row({ Name: 'Tee', Unit: 'pcs', 'Sell price': '1', 'Option 1': 'Size', 'Value 1': 'S' }),
+      row({ Name: 'Tee', Unit: 'pcs', 'Sell price': '1', 'Option 1': 'Size', 'Value 1': 'M', 'Can be returned': 'No' }),
+    );
+
+    expect((await preview(ctx.owner, body)).json().errors).toEqual([
+      { row: 2, message: 'Can be returned must be Yes or No, or left empty.' },
+      { row: 4, message: 'Can be returned differs from row 3. Rows for one product must match.' },
+    ]);
+  });
+});

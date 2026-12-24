@@ -64,6 +64,55 @@
       "when": 1798095459147,
       "tag": "0008_bill_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798117429449,
+      "tag": "0009_returns",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1798117430064,
+      "tag": "0010_returns_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1798119897752,
+      "tag": "0011_return_round_off",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798122603859,
+      "tag": "0012_return_keeper",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1798125690162,
+      "tag": "0013_loyalty",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798125690754,
+      "tag": "0014_loyalty_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1798129685388,
+      "tag": "0015_carried_points",
+      "breakpoints": true
     }
   ]
 }

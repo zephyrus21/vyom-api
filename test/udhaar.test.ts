@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp, type App } from '../src/app.ts';
-import { nextNumber, numberBranch } from '../src/bill-number.ts';
+import { nextNumber, numberBranch, type Series } from '../src/bill-number.ts';
 import { addEntry, entriesOf } from '../src/customers.ts';
 import { closeDb, withShop } from '../src/db/client.ts';
 import { formatSignedMoney, parseMoney } from '../src/shared/decimal.ts';
@@ -234,6 +234,30 @@ describe('reversing', () => {
     body(await reverse(first), 200);
   });
 
+  it('says so in the plural where the credit went on several bills', async () => {
+    const first = await opening('100');
+    const paid = (await pay('100')).id;
+    body(await reverse(first), 200);
+    const bills = [await bill(), await bill(shop.branchId, 'MN/N2627/0002')];
+    for (const id of bills) await entry('credit_used', 5_000n, id);
+    expect(error(await reverse(paid)).message).toBe('The credit this would take away was already used on bills. Cancel those bills first.');
+
+    const back = async (billId: string) => asSuperuser(
+      `insert into bill_return (shop_id, branch_id, bill_id, number, kind, return_date, goods, round_off, value, taxable, cgst, sgst, igst,
+        lowered, exchanged, given, kept, covered, lost, everything, actor_name)
+       select shop_id, branch_id, id, 'R/' || left(id::text, 8), 'normal', current_date, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, false, 'Owner' from bill where id = $1`,
+      [billId],
+    );
+    await back(bills[0]!);
+    expect(error(await reverse(paid)).message).toBe(
+      'The credit this would take away was already used on bills. Cancel one of them first, if nothing on it was returned.',
+    );
+    await back(bills[1]!);
+    expect(error(await reverse(paid)).message).toBe(
+      "The credit this would take away paid for bills that have returns. Those bills can't be cancelled, so this can't be reversed.",
+    );
+  });
+
   it('refuses a reversal that would take away credit already used on a bill', async () => {
     const first = await opening('100');
     const paid = (await pay('100')).id;
@@ -350,8 +374,28 @@ describe('the account and who owes', () => {
   });
 });
 
+describe("a return's entries", () => {
+  it('are read back with the return they belong to', async () => {
+    const billId = await bill();
+    const [r] = await asSuperuser(
+      `insert into bill_return (shop_id, branch_id, bill_id, number, kind, return_date, goods, round_off, value, taxable, cgst, sgst, igst,
+         lowered, exchanged, given, kept, covered, lost, everything, actor_name)
+       values ($1, $2, $3, 'MN/NC2627/0001', 'normal', $4, 10, 0, 10, 10, 0, 0, 0, 10, 0, 0, 0, 0, 0, false, 'Owner') returning id`,
+      [shop.shopId, shop.branchId, billId, today()],
+    );
+    await entry('bill', 1_000n, billId);
+    await withShop(shop.shopId, (tx) =>
+      addEntry(tx, { shopId: shop.shopId, customerId: id, branchId: shop.branchId, type: 'return', amount: -1_000n, billId, returnId: r!.id, onDate: today(), actor: { id: shop.ownerId, name: 'Owner' } }),
+    );
+
+    const got = await withShop(shop.shopId, (tx) => entriesOf(tx, shop.shopId, id));
+    expect(got.sort((x, y) => x.type.localeCompare(y.type)).map((e) => [e.type, e.amount, e.returnId])).toEqual([['bill', 1_000n, null], ['return', -1_000n, r!.id]]);
+    expect((await entries()).items.map((i: any) => i.type)).toEqual(['return', 'bill']);
+  });
+});
+
 describe('numbers', () => {
-  const take = (branchId: string, series: 'gst' | 'normal' | 'receipt', date: string, fail = false) =>
+  const take = (branchId: string, series: Series, date: string, fail = false) =>
     withShop(shop.shopId, async (tx) => {
       const number = await nextNumber(tx, await numberBranch(tx, shop.shopId, branchId), series, date);
       if (fail) throw new Error('the bill failed');
@@ -372,6 +416,17 @@ describe('numbers', () => {
     expect(await take(shop.branchId, 'receipt', '2026-12-24')).toBe('MN/R2627/0001');
     await asSuperuser("update bill_counter set next_no = 9999 where series = 'gst'");
     expect([await take(shop.branchId, 'gst', '2026-12-24'), await take(shop.branchId, 'gst', '2026-12-24')]).toEqual(['MN/2627/9999', 'MN/2627/10000']);
+  });
+
+  it('gives returns series of their own, within 16 characters for a GST one', async () => {
+    expect(await take(shop.branchId, 'gst', '2026-12-24')).toBe('MN/2627/0001');
+    expect(await take(shop.branchId, 'return_gst', '2026-12-24')).toBe('MN/C2627/0001');
+    expect(await take(shop.branchId, 'return', '2026-12-24')).toBe('MN/NC2627/0001');
+    expect(await take(shop.branchId, 'return_gst', '2026-12-24')).toBe('MN/C2627/0002');
+    await asSuperuser("update branch set code = 'ABCD' where id = $1", [shop.branchId]);
+    await asSuperuser("update bill_counter set next_no = 99999 where series = 'return_gst'");
+    const longest = await take(shop.branchId, 'return_gst', '2026-12-24');
+    expect([longest, longest.length]).toEqual(['ABCD/C2627/99999', 16]);
   });
 
   it("starts again on 1 April in the shop's timezone", async () => {
