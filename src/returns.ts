@@ -30,7 +30,8 @@ const money = (text: string) => formatMoney(parseMoney(text));
 /** The bill, if it is this branch's and not cancelled. `lock` holds its row until commit. */
 async function openBill(tx: Tx, a: BillContext, billId: string, lock: boolean): Promise<Bill> {
   const query = tx.select().from(bill).where(and(eq(bill.shopId, a.shopId), eq(bill.id, billId)));
-  const [b] = lock ? await query.for('update') : await query;
+  // Not FOR UPDATE: a bill line that names this bill as its offer's takes a key share on it, with a number already held.
+  const [b] = lock ? await query.for('no key update') : await query;
   if (!b || !a.actor.branchIds.includes(b.branchId)) throw new AppError('NOT_FOUND');
   if (b.branchId !== a.branchId) throw new AppError('NOT_FOUND', 'This bill is from another branch. Switch to that branch, then take the return.');
   if (b.cancelledAt !== null) throw new AppError('ALREADY_CANCELLED', 'This bill is cancelled, so nothing on it can be returned.');

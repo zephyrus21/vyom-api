@@ -838,3 +838,18 @@ describe("a customer's spend", () => {
     expect((await get(`/customers/${await idOf()}`)).spend).toBe('100.00');
   });
 });
+
+it('two counters can swap goods of the same offer at once, one on the bill and one on its exchange', async () => {
+  for (let i = 0; i < 8; i++) {
+    const phone = String(9100000000 + i);
+    const id = await k.customerRow(phone, 'A');
+    await q('update customer set birthday = $2, birthday_set_on = $3 where id = $1', [id, todayMd(), daysAgo(30)]);
+    const bill = await sold([[ring, 2]], { who: phone, offer: 'birthday' });
+    const swap = [{ item: ring, swapOf: 1 }];
+    const next = (await exchange(bill.id, [[1, '1']], swap)).bill;
+    const [a, b] = [await exchangeForm(k, next.id, [[1, '1']], swap), await exchangeForm(k, bill.id, [[1, '1']], swap)];
+    const first = post(`/bills/${next.id}/exchange`, a);
+    await new Promise((done) => setTimeout(done, i * 3));
+    for (const r of await Promise.all([first, post(`/bills/${bill.id}/exchange`, b)])) ok(r, 201);
+  }
+}, 30_000);
