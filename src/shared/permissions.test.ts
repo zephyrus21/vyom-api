@@ -59,6 +59,7 @@ describe("catalogue", () => {
         "bill.create", "bill.discount", "bill.print", "bill.cancel", "bill.history", "bill.return", "bill.return_any",
         "customers.view", "customers.edit", "credit.give", "credit.receive", "credit.manage",
         "loyalty.redeem", "loyalty.settings",
+        "cashbook.view", "cashbook.entry", "cashbook.close", "cashbook.bank", "expense.view", "expense.create", "expense.pay", "expense.cancel",
       ]),
     );
     for (const key of AVAILABLE_PERMISSIONS) expect(ALL_PERMISSIONS).toContain(key);
@@ -153,7 +154,6 @@ describe("presets", () => {
     const shared = ROLE_PRESETS.Cashier.filter((k) => ROLE_PRESETS.Manager.includes(k));
     expect(shared.sort()).toEqual([
       "cashbook.close",
-      "cashbook.view",
       "credit.receive",
       "customers.edit",
       "customers.view",
@@ -296,6 +296,16 @@ describe("return rights", () => {
   it("sit in the Billing group with their labels", () => {
     expect(PERMISSION_CATALOG.find((g) => g.title === "Billing")!.perms.map((p) => p.key)).toEqual(expect.arrayContaining([...RIGHTS]));
     expect(RIGHTS.map(permissionLabel)).toEqual(["Take returns and exchanges", "Return outside the rules"]);
+  });
+});
+
+describe("cash book rights", () => {
+  const has = (role: PresetRole, k: PermissionKey) => ROLE_PRESETS[role].includes(k);
+  it("keep the drawer's balance from whoever counts it", () => {
+    expect([has("Cashier", "cashbook.view"), has("Cashier", "cashbook.close"), has("Cashier", "expense.create"), has("Cashier", "expense.view")]).toEqual([false, true, true, true]);
+  });
+  it("give bank accounts to Admin only", () => {
+    expect([has("Admin", "cashbook.bank"), has("Manager", "cashbook.bank"), has("Cashier", "cashbook.bank"), has("Manager", "cashbook.view")]).toEqual([true, false, false, true]);
   });
 });
 

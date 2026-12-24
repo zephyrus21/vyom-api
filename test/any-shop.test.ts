@@ -992,6 +992,24 @@ const EXEMPT_ROUTES: { why: string; routes: string[] }[] = [
     routes: ['GET /shop/settings', 'PATCH /shop', 'PATCH /shop/settings', 'PUT /shop/logo', 'DELETE /shop/logo'],
   },
 ];
+EXEMPT_ROUTES.push({
+  why: 'expenses: money the shop paid out, never the cost of a product',
+  routes: [
+    'POST /expenses', 'POST /expenses/search', 'GET /expenses/payees', 'GET /expenses/:id', 'PATCH /expenses/:id',
+    'POST /expenses/:id/pay', 'POST /expenses/:id/refuse', 'POST /expenses/:id/cancel',
+    'PUT /expenses/:id/photos/:no', 'GET /expenses/:id/photos/:no', 'DELETE /expenses/:id/photos/:no',
+    'GET /expense-categories', 'POST /expense-categories', 'PATCH /expense-categories/:id',
+  ],
+});
+EXEMPT_ROUTES.push({
+  why: 'the cash book and bank accounts: money in the drawer and the bank, never the cost of a product',
+  routes: [
+    'GET /cashbook/here', 'GET /cashbook/drawer', 'POST /cashbook/counts', 'GET /cashbook/counts', 'GET /cashbook/counts/:no',
+    'POST /cashbook/counts/:no/note', 'POST /cashbook/lines/search', 'POST /cashbook/money', 'POST /cashbook/moves',
+    'POST /cashbook/lines/:id/undo', 'GET /cashbook/banks', 'POST /cashbook/banks/:id/checks', 'POST /cashbook/checks/:id/difference',
+    'GET /bank-accounts', 'POST /bank-accounts', 'PATCH /bank-accounts/:id',
+  ],
+});
 const EXEMPT = new Set(EXEMPT_ROUTES.flatMap((group) => group.routes));
 
 describe('cost never reaches a person without items.cost', () => {

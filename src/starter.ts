@@ -1,8 +1,8 @@
 import type { Tx } from './db/client.ts';
-import { category, shopSettings, stockReason, unit } from './db/schema.ts';
-import { STARTER_LISTS, STARTER_REASONS, type StarterKey } from './shared/starter-lists.ts';
+import { category, expenseCategory, moneyAccount, shopSettings, stockReason, unit } from './db/schema.ts';
+import { EXPENSE_CATEGORIES, STARTER_LISTS, STARTER_REASONS, type StarterKey } from './shared/starter-lists.ts';
 
-// Writes a new shop's first lists and switches. Called inside the transaction that creates the shop, so a failure
+// Writes a new shop's first lists, switches and bank account. The branches made after it take the account (0017). Called inside the transaction that creates the shop, so a failure
 // leaves nothing behind. The key is not stored: nothing reads it after this.
 export async function seedStarter(tx: Tx, shopId: string, key: StarterKey): Promise<void> {
   const list = STARTER_LISTS[key];
@@ -15,6 +15,8 @@ export async function seedStarter(tx: Tx, shopId: string, key: StarterKey): Prom
     lowStockLevel: '5',
     expiringSoonDays: list.expiringSoonDays,
   });
+  await tx.insert(moneyAccount).values({ shopId, name: 'Bank' });
+  await tx.insert(expenseCategory).values(EXPENSE_CATEGORIES.map((name, i) => ({ shopId, name, sortOrder: i + 1 })));
   if (list.categories.length > 0) {
     await tx.insert(category).values(list.categories.map((name, i) => ({ shopId, name, sortOrder: i + 1 })));
   }

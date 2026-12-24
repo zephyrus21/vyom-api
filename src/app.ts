@@ -27,7 +27,9 @@ import { authRoutes } from './routes/auth.ts';
 import { billingRoutes } from './routes/billing.ts';
 import { billRoutes } from './routes/bills.ts';
 import { branchRoutes } from './routes/branches.ts';
+import { cashbookRoutes } from './routes/cashbook.ts';
 import { customerRoutes } from './routes/customers.ts';
+import { expenseRoutes } from './routes/expenses.ts';
 import { listRoutes } from './routes/lists.ts';
 import { importRoutes } from './routes/import.ts';
 import { meRoutes } from './routes/me.ts';
@@ -263,6 +265,7 @@ export async function buildApp(
   meRoutes(app, limit);
   shopRoutes(app);
   branchRoutes(app);
+  cashbookRoutes(app);
   staffRoutes(app);
   productRoutes(app);
   importRoutes(app);
@@ -273,6 +276,7 @@ export async function buildApp(
   billingRoutes(app);
   billRoutes(app);
   returnRoutes(app);
+  expenseRoutes(app);
   publicRoutes(app);
   platformRoutes(app, limit, ipLimit);
 

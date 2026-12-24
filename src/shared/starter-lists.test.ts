@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { STARTER_KEYS, STARTER_LISTS, STARTER_REASONS } from "./starter-lists.ts";
+import { EXPENSE_CATEGORIES, STARTER_KEYS, STARTER_LISTS, STARTER_REASONS } from "./starter-lists.ts";
 
 // The design's full table, written out again here so a change to starter-lists.ts shows up.
 const u = (name: string, d = false) => ({ name, allowsDecimals: d });
@@ -27,6 +27,13 @@ describe("starter lists", () => {
       switches: [l.usesOptions, l.usesExpiry, l.usesPacks],
       days: l.expiringSoonDays,
     }).toEqual({ label: t.label, categories: t.categories, units: t.units, switches: t.switches, days: t.days });
+  });
+
+  it("starts every shop with the design's expense categories, in order", () => {
+    expect(EXPENSE_CATEGORIES).toEqual([
+      "Rent", "Electricity and water", "Phone and internet", "Transport and fuel", "Packaging", "Repairs", "Cleaning", "Stationery",
+      "Advertising", "Staff food and welfare", "Salaries and wages", "Goods bought", "Bank charges", "Taxes and fees", "Other",
+    ]);
   });
 
   it("lists the stock-out reasons, with the three losses first", () => {

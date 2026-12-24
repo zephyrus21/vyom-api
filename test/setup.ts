@@ -4,12 +4,15 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 
 // Runs before every test file. Each Vitest worker gets its own database, so files in different workers
-// can run at once. The name always has the vyom_test_ prefix, so it can never be the development database.
+// can run at once. The name always starts with vyom_test, so it can never be the development database. Two runs at
+// once need a prefix each: TEST_DB_PREFIX=vyom_test_b pnpm test.
 // Overwrites whatever the shell or .env had, so tests cannot reach the dev database.
 // Without a worker id, two workers would share one database, so refuse to run rather than guess.
 const poolId = process.env.VITEST_POOL_ID;
 if (!poolId) throw new Error('VITEST_POOL_ID is not set. Run the tests with pnpm test.');
-const TEST_DB = `vyom_test_${poolId}`;
+const prefix = process.env.TEST_DB_PREFIX ?? 'vyom_test';
+if (!/^vyom_test[a-z0-9_]*$/.test(prefix)) throw new Error('TEST_DB_PREFIX must start with vyom_test and hold only a-z, 0-9 and _.');
+const TEST_DB = `${prefix}_${poolId}`;
 const host = '127.0.0.1:54329';
 Object.assign(process.env, {
   DATABASE_URL: `postgres://vyom_app:vyom_app_dev@${host}/${TEST_DB}`,

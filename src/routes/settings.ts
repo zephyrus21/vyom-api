@@ -1,11 +1,14 @@
-import { eq } from 'drizzle-orm';
-import type { z } from 'zod';
+import { and, asc, eq, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import type { App } from '../app.ts';
 import { logActivity } from '../audit.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { adminWrite } from '../auth/shop-write.ts';
 import { withShop, type Tx } from '../db/client.ts';
-import { shopSettings } from '../db/schema.ts';
+import { uniqueViolation } from '../db/constraints.ts';
+import { branch, cashLine, moneyAccount, shopSettings } from '../db/schema.ts';
+import { accountBody, accountPatchBody, bankAccountsResponse } from '../shared/cashbook-schemas.ts';
+import { idResponse } from '../shared/schemas.ts';
 import { formatMoney, formatQty, parseMoney, parseQty } from '../shared/decimal.ts';
 import { AppError } from '../shared/errors.ts';
 import { hasPermission, type PermissionKey } from '../shared/permissions.ts';
@@ -82,7 +85,91 @@ async function settingsOf(tx: Tx, shopId: string): Promise<Settings> {
   return { ...row!, ...money, lowStockLevel: formatQty(parseQty(row!.lowStockLevel)) };
 }
 
+// Names are unique among the accounts in use.
+const nameTaken = (error: unknown): unknown => (uniqueViolation(error) === 'money_account_shop_name_key' ? new AppError('LIST_NAME_TAKEN') : error);
+
+// Put away only once no branch uses it and nothing is left in it. The message names no amount: this needs no cashbook.bank.
+async function checkAccountDone(tx: Tx, shopId: string, id: string): Promise<void> {
+  const [used] = await tx.select({ id: branch.id }).from(branch).where(and(eq(branch.shopId, shopId), or(eq(branch.upiAccountId, id), eq(branch.cardAccountId, id)))).limit(1);
+  if (used) throw new AppError('IN_USE', 'A branch still uses this account. Choose another account for its UPI and card money first.');
+  const [left] = await tx
+    .select({ sum: sql<string>`coalesce(sum(${cashLine.amount}), 0)::text` })
+    .from(cashLine)
+    .where(and(eq(cashLine.shopId, shopId), eq(cashLine.accountId, id)));
+  if (Number(left!.sum) !== 0) throw new AppError('IN_USE', 'This account still has money in it. Move the money out first.');
+}
+
+function bankAccountRoutes(app: App): void {
+  app.get('/bank-accounts', { config: { access: 'shop' }, schema: { response: { 200: bankAccountsResponse } } }, async (req) => {
+    requirePermission(req, 'store.settings');
+    const { shopId, user } = req.shop;
+    return withShop(shopId, async (tx) => {
+      const rows = await tx.select().from(moneyAccount).where(eq(moneyAccount.shopId, shopId)).orderBy(asc(moneyAccount.createdAt), asc(moneyAccount.id));
+      const all = await tx
+        .select({ id: branch.id, name: branch.name, upiAccountId: branch.upiAccountId, cardAccountId: branch.cardAccountId, archivedAt: branch.archivedAt })
+        .from(branch)
+        .where(eq(branch.shopId, shopId))
+        .orderBy(asc(branch.createdAt), asc(branch.id));
+      const used = new Set(all.flatMap((b) => [b.upiAccountId, b.cardAccountId]));
+      return {
+        accounts: rows.map((a) => ({ id: a.id, name: a.name, archived: a.archivedAt !== null, inUse: used.has(a.id) })),
+        branches: all.filter((b) => b.archivedAt === null && user.branchIds.includes(b.id)).map(({ archivedAt: _, ...b }) => b),
+      };
+    });
+  });
+
+  app.post('/bank-accounts', { config: { access: 'shop' }, schema: { body: accountBody, response: { 201: idResponse } } }, async (req, reply) => {
+    const { shopId, user } = req.shop;
+    const { name } = req.body;
+    try {
+      const id = await adminWrite(req, 'store.settings', async (tx) => {
+        const [made] = await tx.insert(moneyAccount).values({ shopId, name }).returning({ id: moneyAccount.id });
+        await logActivity(tx, { shopId, actor: user.id, type: 'shop', notes: `Added the bank account ${name}.` });
+        return made!.id;
+      });
+      return reply.code(201).send({ id });
+    } catch (error) {
+      throw nameTaken(error);
+    }
+  });
+
+  app.patch(
+    '/bank-accounts/:id',
+    { config: { access: 'shop' }, schema: { params: z.object({ id: z.string() }), body: accountPatchBody, response: { 200: idResponse } } },
+    async (req) => {
+      const { shopId, user } = req.shop;
+      const b = req.body;
+      const parsed = z.uuid().safeParse(req.params.id);
+      try {
+        return await adminWrite(req, 'store.settings', async (tx) => {
+          const [current] = parsed.success
+            ? await tx.select().from(moneyAccount).where(and(eq(moneyAccount.shopId, shopId), eq(moneyAccount.id, parsed.data)))
+            : [];
+          if (!current) throw new AppError('NOT_FOUND');
+          const name = b.name ?? current.name;
+          const archived = b.archived ?? current.archivedAt !== null;
+          const notes: string[] = [];
+          if (name !== current.name) notes.push(`Renamed the bank account ${current.name} to ${name}.`);
+          if (archived !== (current.archivedAt !== null)) {
+            if (archived) await checkAccountDone(tx, shopId, current.id);
+            notes.push(`${archived ? 'Put away' : 'Brought back'} the bank account ${name}.`);
+          }
+          if (notes.length > 0) {
+            const archivedAt = archived ? (current.archivedAt ?? new Date()) : null;
+            await tx.update(moneyAccount).set({ name, archivedAt }).where(eq(moneyAccount.id, current.id));
+            await logActivity(tx, { shopId, actor: user.id, type: 'shop', notes: notes.join(' ') });
+          }
+          return { id: current.id };
+        });
+      } catch (error) {
+        throw nameTaken(error);
+      }
+    },
+  );
+}
+
 export function settingsRoutes(app: App): void {
+  bankAccountRoutes(app);
   app.get('/shop/settings', { config: { access: 'shop' }, schema: { response: { 200: settingsResponse } } }, async (req) => {
     const { shopId, user } = req.shop;
     return shownTo(user, await withShop(shopId, (tx) => settingsOf(tx, shopId)));

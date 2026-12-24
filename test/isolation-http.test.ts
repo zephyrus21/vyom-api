@@ -21,7 +21,7 @@ import {
 
 // Shop A's people act on the routes. Shop B is the victim: every id and every value below is its own.
 type Run = 'owner' | 'manager';
-type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return';
+type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return' | 'expense' | 'expenseCategory' | 'account' | 'cashLine' | 'bankCheck';
 
 type Case = {
   route: string;
@@ -38,7 +38,8 @@ type Case = {
 const BOTH: Run[] = ['owner', 'manager'];
 // Routes whose parameter names no record, so nothing in them can name another shop's row. Only these may lack a victim case.
 // POST /lists/:kind takes a kind (categories, units or reasons), not an id.
-const NAMES_NO_RECORD = ['POST /lists/:kind'];
+// A count's number is one of the own branch's, so it names no record of another.
+const NAMES_NO_RECORD = ['POST /lists/:kind', 'GET /cashbook/counts/:no', 'POST /cashbook/counts/:no/note'];
 const OWNER_ONLY: Run[] = ['owner'];
 const MANAGER_PERMISSIONS: PermissionKey[] = [
   'store.settings',
@@ -60,6 +61,15 @@ const MANAGER_PERMISSIONS: PermissionKey[] = [
   'bill.history',
   'bill.return',
   'bill.cancel',
+  'cashbook.view',
+  'cashbook.entry',
+  'cashbook.close',
+  'cashbook.bank',
+  'expense.view',
+  'expense.create',
+  'expense.pay',
+  'expense.cancel',
+  'store.lists',
 ];
 const LOGO = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -144,6 +154,17 @@ const exchangeFor = () => ({
   rest: { give: null },
   seen: { value: '1', lowered: '0', used: '1', give: '0', returns: 0 },
 });
+
+const expenseFor = (categoryId: string) => ({ requestKey: randomUUID(), categoryId, costDate: '2026-01-05', amount: '1', pay: null });
+const expenseUndo = () => ({ requestKey: randomUUID(), version: 1, reason: 'x' });
+
+// Shop A's own bank account.
+let aAccountId = '';
+const inA = () => ({ 'x-branch-id': aBranchId });
+const aDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+const moneyFor = (accountId: string | null) => ({ requestKey: randomUUID(), kind: 'owner_in', amount: '1', accountId, date: aDay() });
+const moveFor = (to: Record<string, string>) => ({ requestKey: randomUUID(), from: { branchId: aBranchId }, to, amount: '1', date: aDay() });
+const countFor = () => ({ requestKey: randomUUID(), counted: '1', openedAt: new Date().toISOString() });
 
 // Every route with access "shop" needs at least one case here. A missing route fails the coverage test, and so does a case with no route.
 const CASES: Case[] = [
@@ -750,6 +771,59 @@ const CASES: Case[] = [
     code: 'NOT_FOUND',
     send: (c, _run, id) => c.get(`/customers/${aCustomerId}/entries/${id}/receipt`),
   },
+  {
+    route: 'POST /expenses',
+    runs: BOTH,
+    victim: 'expenseCategory',
+    status: 400,
+    code: 'VALIDATION',
+    send: (c, _run, id) => c.post('/expenses', expenseFor(id), { 'x-branch-id': aBranchId }),
+  },
+  { route: 'POST /expenses/search', runs: BOTH, status: 200, send: (c) => c.post('/expenses/search', {}, { 'x-branch-id': aBranchId }) },
+  { route: 'GET /expenses/payees', runs: BOTH, status: 200, send: (c) => c.get('/expenses/payees', { 'x-branch-id': aBranchId }) },
+  ...(
+    [
+      ['GET /expenses/:id', (c, id) => c.get(`/expenses/${id}`)],
+      ['PATCH /expenses/:id', (c, id) => c.patch(`/expenses/${id}`, { version: 1, note: 'Hijacked' }, { 'x-branch-id': aBranchId })],
+      ['POST /expenses/:id/pay', (c, id) => c.post(`/expenses/${id}/pay`, { requestKey: randomUUID(), version: 1, pay: null }, { 'x-branch-id': aBranchId })],
+      ['POST /expenses/:id/refuse', (c, id) => c.post(`/expenses/${id}/refuse`, expenseUndo(), { 'x-branch-id': aBranchId })],
+      ['POST /expenses/:id/cancel', (c, id) => c.post(`/expenses/${id}/cancel`, expenseUndo(), { 'x-branch-id': aBranchId })],
+      ['PUT /expenses/:id/photos/:no', (c, id) => c.put(`/expenses/${id}/photos/1`, LOGO, { 'content-type': 'image/png', 'x-branch-id': aBranchId })],
+      ['GET /expenses/:id/photos/:no', (c, id) => c.get(`/expenses/${id}/photos/1`)],
+      ['DELETE /expenses/:id/photos/:no', (c, id) => c.del(`/expenses/${id}/photos/1`, { 'x-branch-id': aBranchId })],
+    ] as [string, (c: Client, id: string) => Promise<Reply>][]
+  ).map(([route, send]): Case => ({ route, runs: BOTH, victim: 'expense', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => send(c, id) })),
+  { route: 'GET /expense-categories', runs: BOTH, status: 200, send: (c) => c.get('/expense-categories') },
+  { route: 'POST /expense-categories', runs: BOTH, status: 201, send: (c, run) => c.post('/expense-categories', { name: `Kind of ${run}` }) },
+  {
+    route: 'PATCH /expense-categories/:id',
+    runs: BOTH,
+    victim: 'expenseCategory',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => c.patch(`/expense-categories/${id}`, { name: 'Hijacked' }),
+  },
+  { route: 'GET /cashbook/here', runs: BOTH, status: 200, send: (c) => c.get('/cashbook/here', inA()) },
+  { route: 'POST /cashbook/counts', runs: BOTH, status: 201, send: (c) => c.post('/cashbook/counts', countFor(), inA()) },
+  { route: 'GET /cashbook/drawer', runs: BOTH, status: 200, send: (c) => c.get('/cashbook/drawer', inA()) },
+  { route: 'GET /cashbook/counts', runs: BOTH, status: 200, send: (c) => c.get('/cashbook/counts', inA()) },
+  { route: 'GET /cashbook/counts/:no', runs: BOTH, status: 200, send: (c) => c.get('/cashbook/counts/1', inA()) },
+  { route: 'POST /cashbook/counts/:no/note', runs: OWNER_ONLY, status: 200, send: (c) => c.post('/cashbook/counts/1/note', { note: 'x' }, inA()) },
+  { route: 'POST /cashbook/lines/search', runs: BOTH, status: 200, send: (c) => c.post('/cashbook/lines/search', {}, inA()) },
+  { route: 'POST /cashbook/lines/search', label: 'B account', runs: BOTH, status: 200, send: (c) => c.post('/cashbook/lines/search', { place: victimIds.account }, inA()) },
+  { route: 'POST /cashbook/money', runs: BOTH, status: 201, send: (c) => c.post('/cashbook/money', moneyFor(null), inA()) },
+  { route: 'POST /cashbook/money', label: 'B account', runs: BOTH, victim: 'account', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post('/cashbook/money', moneyFor(id), inA()) },
+  { route: 'POST /cashbook/moves', runs: BOTH, status: 201, send: (c) => c.post('/cashbook/moves', moveFor({ accountId: aAccountId }), inA()) },
+  { route: 'POST /cashbook/moves', label: 'B account', runs: BOTH, victim: 'account', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post('/cashbook/moves', moveFor({ accountId: id }), inA()) },
+  { route: 'POST /cashbook/moves', label: 'B branch', runs: BOTH, victim: 'branch', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post('/cashbook/moves', moveFor({ branchId: id }), inA()) },
+  { route: 'POST /cashbook/lines/:id/undo', runs: BOTH, victim: 'cashLine', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/cashbook/lines/${id}/undo`, { requestKey: randomUUID(), reason: 'x' }, inA()) },
+  { route: 'GET /cashbook/banks', runs: BOTH, status: 200, send: (c) => c.get('/cashbook/banks') },
+  { route: 'POST /cashbook/banks/:id/checks', runs: BOTH, victim: 'account', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/cashbook/banks/${id}/checks`, { requestKey: randomUUID(), shown: '1' }, inA()) },
+  { route: 'POST /cashbook/checks/:id/difference', runs: BOTH, victim: 'bankCheck', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/cashbook/checks/${id}/difference`, { requestKey: randomUUID() }, inA()) },
+  { route: 'GET /bank-accounts', runs: BOTH, status: 200, send: (c) => c.get('/bank-accounts') },
+  { route: 'POST /bank-accounts', runs: BOTH, status: 201, send: (c, run) => c.post('/bank-accounts', { name: `Account of ${run}` }) },
+  { route: 'PATCH /bank-accounts/:id', runs: BOTH, victim: 'account', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.patch(`/bank-accounts/${id}`, { name: 'Hijacked' }) },
+  { route: 'PATCH /branches/:id', label: 'B account', runs: BOTH, victim: 'account', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.patch(`/branches/${aBranchId}`, { upiAccountId: id }) },
 ];
 
 type Route = { method: string; url: string; branch?: boolean };
@@ -831,6 +905,13 @@ async function snapshotVictim(shopId: string) {
     bill_counter: await q('select * from bill_counter where shop_id = $1'),
     bill_return: await q('select * from bill_return where shop_id = $1'),
     bill_return_line: await q('select * from bill_return_line where shop_id = $1'),
+    money_account: await q('select * from money_account where shop_id = $1 order by id'),
+    cash_line: await q('select * from cash_line where shop_id = $1 order by id'),
+    cash_count: await q('select * from cash_count where shop_id = $1 order by branch_id, no'),
+    bank_check: await q('select * from bank_check where shop_id = $1'),
+    expense: await q('select * from expense where shop_id = $1'),
+    expense_category: await q('select * from expense_category where shop_id = $1 order by id'),
+    expense_photo: await q('select * from expense_photo where shop_id = $1'),
   };
 }
 
@@ -990,8 +1071,38 @@ beforeAll(async () => {
     [b.shopId, b.branchId, victimBill],
   );
   victimIds.return = victimReturn as string;
+  // Shop B's expense, with a photo.
+  const [{ id: victimKind }] = await asSuperuser("insert into expense_category (shop_id, name, sort_order) values ($1, 'Victim outlay', 99) returning id", [b.shopId]);
+  victimIds.expenseCategory = victimKind as string;
+  const [{ id: victimExpense }] = await asSuperuser(
+    `insert into expense (shop_id, branch_id, number, category_id, cost_date, amount, payee, state, actor_name)
+     values ($1, $2, 'QZX/E2627/0001', $3, '2026-01-05', 4321.09, 'Victim Vendor', 'waiting', 'x') returning id`,
+    [b.shopId, b.branchId, victimKind],
+  );
+  victimIds.expense = victimExpense as string;
+  await asSuperuser("insert into expense_photo (shop_id, expense_id, no, bytes, type, version) values ($1, $2, 1, $3, 'image/png', 7)", [b.shopId, victimExpense, VICTIM_PHOTO]);
+  // Shop B's bank account, a line in it and a check of it.
+  const [{ id: victimAccount }] = await asSuperuser('select upi_account_id as id from branch where id = $1', [b.branchId]);
+  const [{ id: aAccount }] = await asSuperuser('select upi_account_id as id from branch where id = $1', [aBranchId]);
+  aAccountId = aAccount as string;
+  const [{ id: victimLine }] = await asSuperuser(
+    `insert into cash_line (shop_id, branch_id, account_id, amount, kind, on_date, note, actor_name)
+     values ($1, $2, $3, 8765.43, 'owner_in', current_date, 'Victim deposit', 'x') returning id`,
+    [b.shopId, b.branchId, victimAccount],
+  );
+  const [{ id: victimCheck }] = await asSuperuser("insert into bank_check (shop_id, account_id, branch_id, shown, book, actor_name) values ($1, $2, $3, 5, 4, 'x') returning id", [b.shopId, victimAccount, b.branchId]);
+  victimIds.account = victimAccount as string;
+  victimIds.cashLine = victimLine as string;
+  victimIds.bankCheck = victimCheck as string;
   before = await snapshotVictim(b.shopId);
   victimTokens = [
+    ['bank account id', victimAccount as string],
+    ['cash line id', victimLine as string],
+    ['cash line note', 'Victim deposit'],
+    ['bank check id', victimCheck as string],
+    ['expense id', victimExpense as string],
+    ['expense payee', 'Victim Vendor'],
+    ['expense category', 'Victim outlay'],
     ['shop id', b.shopId],
     ['shop slug', SHOP_B.slug],
     ['shop name', SHOP_B.name],
@@ -1092,6 +1203,27 @@ const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply
   'POST /customers/:id/entries/:entryId/reverse': (client, id) =>
     client.post(`/customers/${randomUUID()}/entries/${randomUUID()}/reverse`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': id }),
   'POST /stock/batches/:id/write-off': (client, id) => client.post(`/stock/batches/${randomUUID()}/write-off`, { version: 0 }, { 'x-branch-id': id }),
+  'POST /expenses': (client, id) => client.post('/expenses', expenseFor(randomUUID()), { 'x-branch-id': id }),
+  'POST /expenses/search': (client, id) => client.post('/expenses/search', {}, { 'x-branch-id': id }),
+  'GET /expenses/payees': (client, id) => client.get('/expenses/payees', { 'x-branch-id': id }),
+  'PATCH /expenses/:id': (client, id) => client.patch(`/expenses/${randomUUID()}`, { version: 1 }, { 'x-branch-id': id }),
+  'POST /expenses/:id/pay': (client, id) => client.post(`/expenses/${randomUUID()}/pay`, { requestKey: randomUUID(), version: 1, pay: null }, { 'x-branch-id': id }),
+  'POST /expenses/:id/refuse': (client, id) => client.post(`/expenses/${randomUUID()}/refuse`, expenseUndo(), { 'x-branch-id': id }),
+  'POST /expenses/:id/cancel': (client, id) => client.post(`/expenses/${randomUUID()}/cancel`, expenseUndo(), { 'x-branch-id': id }),
+  'PUT /expenses/:id/photos/:no': (client, id) => client.put(`/expenses/${randomUUID()}/photos/1`, LOGO, { 'content-type': 'image/png', 'x-branch-id': id }),
+  'DELETE /expenses/:id/photos/:no': (client, id) => client.del(`/expenses/${randomUUID()}/photos/1`, { 'x-branch-id': id }),
+  'GET /cashbook/here': (client, id) => client.get('/cashbook/here', { 'x-branch-id': id }),
+  'GET /cashbook/drawer': (client, id) => client.get('/cashbook/drawer', { 'x-branch-id': id }),
+  'POST /cashbook/counts': (client, id) => client.post('/cashbook/counts', countFor(), { 'x-branch-id': id }),
+  'GET /cashbook/counts': (client, id) => client.get('/cashbook/counts', { 'x-branch-id': id }),
+  'GET /cashbook/counts/:no': (client, id) => client.get('/cashbook/counts/1', { 'x-branch-id': id }),
+  'POST /cashbook/counts/:no/note': (client, id) => client.post('/cashbook/counts/1/note', { note: 'x' }, { 'x-branch-id': id }),
+  'POST /cashbook/lines/search': (client, id) => client.post('/cashbook/lines/search', {}, { 'x-branch-id': id }),
+  'POST /cashbook/money': (client, id) => client.post('/cashbook/money', moneyFor(null), { 'x-branch-id': id }),
+  'POST /cashbook/moves': (client, id) => client.post('/cashbook/moves', moveFor({ accountId: randomUUID() }), { 'x-branch-id': id }),
+  'POST /cashbook/lines/:id/undo': (client, id) => client.post(`/cashbook/lines/${randomUUID()}/undo`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': id }),
+  'POST /cashbook/banks/:id/checks': (client, id) => client.post(`/cashbook/banks/${randomUUID()}/checks`, { requestKey: randomUUID(), shown: '1' }, { 'x-branch-id': id }),
+  'POST /cashbook/checks/:id/difference': (client, id) => client.post(`/cashbook/checks/${randomUUID()}/difference`, { requestKey: randomUUID() }, { 'x-branch-id': id }),
 };
 
 describe('isolation across every shop route', () => {

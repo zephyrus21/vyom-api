@@ -61,6 +61,7 @@ export type PermissionKey =
   | "cashbook.close"
   | "cashbook.reopen"
   | "cashbook.reports"
+  | "cashbook.bank"
   // Expenses
   | "expense.view"
   | "expense.create"
@@ -203,9 +204,10 @@ export const PERMISSION_CATALOG: PermissionGroup[] = [
   {
     title: "Cashbook",
     perms: [
-      { key: "cashbook.view", label: "View cashbook", hint: "Cash and bank balances, and every transaction" },
-      { key: "cashbook.entry", label: "Add & adjust entries", hint: "Record cash taken out or added, and move money between cash and bank" },
-      { key: "cashbook.close", label: "Close the day", hint: "Count the drawer and lock the day's cash book" },
+      { key: "cashbook.view", label: "View cash book", hint: "The branch's drawer balance, its lines and counts" },
+      { key: "cashbook.entry", label: "Money in, out and moves", hint: "Record money put in or taken out, move it between drawer and bank, and undo those entries" },
+      { key: "cashbook.close", label: "Count the drawer", hint: "Count the cash and see whether any is missing or extra" },
+      { key: "cashbook.bank", label: "Bank accounts", hint: "Balances and lines of the shop's bank accounts, and checking them against the bank" },
       { key: "cashbook.reopen", label: "Reopen a closed day", hint: "Unlock a day that was already counted — needs a written reason" },
       { key: "cashbook.reports", label: "Financial reports", hint: "Day book, cash flow, expense and discrepancy reports" },
     ],
@@ -213,10 +215,10 @@ export const PERMISSION_CATALOG: PermissionGroup[] = [
   {
     title: "Expenses",
     perms: [
-      { key: "expense.view", label: "View expenses", hint: "The expense register and its details" },
-      { key: "expense.create", label: "Record expenses", hint: "Log a spend — held for approval without the pay permission" },
-      { key: "expense.pay", label: "Approve & pay expenses", hint: "Record an expense as paid, or approve and reject others'" },
-      { key: "expense.cancel", label: "Void a paid expense", hint: "Cancel a paid expense and put the money back" },
+      { key: "expense.view", label: "View expenses", hint: "All of the branch's expenses; without this, only those one recorded" },
+      { key: "expense.create", label: "Record expenses", hint: "Record what was spent; without the pay right it waits for approval" },
+      { key: "expense.pay", label: "Approve & pay expenses", hint: "Record an expense as paid, or approve and refuse others'" },
+      { key: "expense.cancel", label: "Cancel paid expenses", hint: "Cancel a paid expense and put the money back" },
     ],
   },
   {
@@ -301,6 +303,14 @@ export const AVAILABLE_PERMISSIONS: PermissionKey[] = [
   "credit.manage",
   "loyalty.redeem",
   "loyalty.settings",
+  "cashbook.view",
+  "cashbook.entry",
+  "cashbook.close",
+  "cashbook.bank",
+  "expense.view",
+  "expense.create",
+  "expense.pay",
+  "expense.cancel",
 ];
 
 export type PresetRole = "Admin" | "Manager" | "Cashier" | "Storekeeper";
@@ -402,7 +412,7 @@ export const ROLE_PRESETS: Record<PresetRole, PermissionKey[]> = {
     "customers.view",
     "customers.edit",
     "credit.receive",
-    "cashbook.view",
+    // Not cashbook.view: whoever counts the drawer should not see beforehand what should be in it.
     "cashbook.close",
     "expense.view",
     "expense.create",

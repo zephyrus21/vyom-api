@@ -9,6 +9,7 @@ import {
   integer,
   jsonb,
   numeric,
+  bigint,
   pgTable,
   type PgTableExtraConfigValue,
   primaryKey,
@@ -61,9 +62,15 @@ export const branch = pgTable(
     statusChangedAt: timestamp('status_changed_at', { withTimezone: true }),
     statusChangedBy: uuid('status_changed_by'),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
+    // Where UPI and card money of this branch goes. A branch made without them takes the shop's oldest live account
+    // (the trigger of drizzle/0017), so the default here only lets an insert leave them out.
+    upiAccountId: uuid('upi_account_id').notNull().default(sql`null`),
+    cardAccountId: uuid('card_account_id').notNull().default(sql`null`),
     createdAt: now(),
   },
-  (t) => [
+  (t): PgTableExtraConfigValue[] => [
+    foreignKey({ columns: [t.shopId, t.upiAccountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
+    foreignKey({ columns: [t.shopId, t.cardAccountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
     unique('branch_shop_id_id_key').on(t.shopId, t.id),
     unique('branch_shop_id_code_key').on(t.shopId, t.code),
     check('branch_gst_scheme_check', sql`${t.gstScheme} in ('regular', 'composition')`),
@@ -709,6 +716,7 @@ export const customerEntry = pgTable(
   },
   (t) => [
     unique('customer_entry_shop_customer_id_key').on(t.shopId, t.customerId, t.id),
+    unique('customer_entry_shop_id_id_key').on(t.shopId, t.id),
     unique('customer_entry_shop_receipt_no_key').on(t.shopId, t.receiptNo),
     foreignKey({ columns: [t.shopId, t.customerId], foreignColumns: [customer.shopId, customer.id] }),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
@@ -746,7 +754,7 @@ export const billCounter = pgTable(
   (t) => [
     primaryKey({ columns: [t.shopId, t.branchId, t.series, t.year] }),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
-    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt', 'return_gst', 'return')`),
+    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt', 'return_gst', 'return', 'expense')`),
     check('bill_counter_next_no_check', sql`${t.nextNo} >= 1`),
   ],
 );
@@ -886,5 +894,224 @@ export const pointsEntry = pgTable(
     foreignKey({ columns: [t.shopId, t.returnId, t.billId], foreignColumns: [billReturn.shopId, billReturn.id, billReturn.billId] }),
     check('points_entry_type_check', sql`${t.type} in ('earn', 'use', 'return', 'cancel')`),
     check('points_entry_points_check', sql`${t.points} <> 0`),
+  ],
+);
+
+// ─── Cash book and expenses ────────────────────────────────────────────────
+// Lines, counts and checks are append-only for the shop role (drizzle/0017). The actor foreign keys are
+// `on delete set null (<column>)`, so they are there as well. A drawer is a branch and has no table of its own.
+
+export const moneyAccount = pgTable(
+  'money_account',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    name: text('name').notNull(),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('money_account_shop_id_id_key').on(t.shopId, t.id),
+    uniqueIndex('money_account_shop_name_key').on(t.shopId, sql`lower(${t.name})`).where(sql`${t.archivedAt} is null`),
+  ],
+);
+
+export const cashCount = pgTable(
+  'cash_count',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    no: integer('no').notNull(),
+    expected: money('expected'), // null for the first
+    counted: money('counted').notNull(),
+    difference: money('difference').notNull(),
+    note: text('note').notNull().default(''),
+    laterNote: text('later_note'),
+    openedAt: timestamp('opened_at', { withTimezone: true }).notNull(),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    // The clock, not the transaction's start: the count may have waited for sales, which are before it.
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.branchId, t.no] }),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    check('cash_count_no_check', sql`${t.no} >= 1 and (${t.expected} is null) = (${t.no} = 1)`),
+    check('cash_count_money_check', sql`${t.expected} <> 'NaN'::numeric and ${t.counted} >= 0 and ${t.counted} <> 'NaN'::numeric and ${t.difference} <> 'NaN'::numeric`),
+  ],
+);
+
+export const bankCheck = pgTable(
+  'bank_check',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    accountId: uuid('account_id').notNull(),
+    branchId: uuid('branch_id').notNull(),
+    shown: money('shown').notNull(), // what the bank shows
+    book: money('book'), // what the cash book had then; null for the first check
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('bank_check_shop_id_id_key').on(t.shopId, t.id),
+    index('bank_check_shop_account_idx').on(t.shopId, t.accountId, t.createdAt),
+    foreignKey({ columns: [t.shopId, t.accountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    check('bank_check_money_check', sql`${t.shown} <> 'NaN'::numeric and ${t.book} <> 'NaN'::numeric`),
+  ],
+);
+
+// One line of the cash book: a drawer's (no account, in the period after `period` counts) or a bank account's.
+export const cashLine = pgTable(
+  'cash_line',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    seq: bigint('seq', { mode: 'bigint' }).generatedAlwaysAsIdentity(),
+    // The drawer's branch, or for an account line the branch it was recorded in.
+    branchId: uuid('branch_id').notNull(),
+    accountId: uuid('account_id'),
+    period: integer('period'),
+    amount: money('amount').notNull(), // signed
+    way: text('way'),
+    kind: text('kind').notNull(),
+    onDate: date('on_date', { mode: 'string' }).notNull(),
+    note: text('note').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+    // What the line belongs to.
+    billId: uuid('bill_id'),
+    returnId: uuid('return_id'),
+    entryId: uuid('entry_id'),
+    expenseId: uuid('expense_id'),
+    countNo: integer('count_no'),
+    checkId: uuid('check_id'),
+    moveId: uuid('move_id'), // shared by the two lines of a move
+    undoes: uuid('undoes'),
+    covers: uuid('covers'), // of an "already counted" line: the line it takes back out of the balance
+  },
+  (t): PgTableExtraConfigValue[] => [
+    unique('cash_line_shop_id_id_key').on(t.shopId, t.id),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.accountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
+    foreignKey({ columns: [t.shopId, t.billId], foreignColumns: [bill.shopId, bill.id] }),
+    foreignKey({ columns: [t.shopId, t.returnId], foreignColumns: [billReturn.shopId, billReturn.id] }),
+    foreignKey({ columns: [t.shopId, t.entryId], foreignColumns: [customerEntry.shopId, customerEntry.id] }),
+    foreignKey({ columns: [t.shopId, t.expenseId], foreignColumns: [expense.shopId, expense.id] }),
+    foreignKey({ columns: [t.shopId, t.branchId, t.countNo], foreignColumns: [cashCount.shopId, cashCount.branchId, cashCount.no] }),
+    foreignKey({ columns: [t.shopId, t.checkId], foreignColumns: [bankCheck.shopId, bankCheck.id] }),
+    foreignKey({ columns: [t.shopId, t.undoes], foreignColumns: [t.shopId, t.id] }),
+    foreignKey({ columns: [t.shopId, t.covers], foreignColumns: [t.shopId, t.id] }),
+    index('cash_line_shop_drawer_period_idx').on(t.shopId, t.branchId, t.period).where(sql`${t.accountId} is null`),
+    index('cash_line_shop_branch_date_idx').on(t.shopId, t.branchId, t.onDate, t.seq),
+    index('cash_line_shop_account_date_idx').on(t.shopId, t.accountId, t.onDate, t.seq).where(sql`${t.accountId} is not null`),
+    index('cash_line_shop_bill_idx').on(t.shopId, t.billId).where(sql`${t.billId} is not null`),
+    index('cash_line_shop_return_idx').on(t.shopId, t.returnId).where(sql`${t.returnId} is not null`),
+    index('cash_line_shop_entry_idx').on(t.shopId, t.entryId).where(sql`${t.entryId} is not null`),
+    index('cash_line_shop_expense_idx').on(t.shopId, t.expenseId).where(sql`${t.expenseId} is not null`),
+    index('cash_line_shop_move_idx').on(t.shopId, t.moveId).where(sql`${t.moveId} is not null`),
+    index('cash_line_shop_covers_idx').on(t.shopId, t.covers).where(sql`${t.covers} is not null`),
+    // A line can be undone once.
+    uniqueIndex('cash_line_shop_undoes_key').on(t.shopId, t.undoes).where(sql`${t.undoes} is not null`),
+    check('cash_line_amount_check', sql`${t.amount} <> 0 and ${t.amount} <> 'NaN'::numeric`),
+    check('cash_line_period_check', sql`(${t.period} is null) = (${t.accountId} is not null) and ${t.period} >= 0`),
+    check('cash_line_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque')`),
+    check(
+      'cash_line_kind_check',
+      sql`${t.kind} in ('bill', 'cancel', 'return', 'payment', 'reversal', 'refund', 'expense', 'expense_undone', 'owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move', 'undo', 'start', 'count', 'bank_difference', 'already_counted')`,
+    ),
+  ],
+);
+
+export const expenseCategory = pgTable(
+  'expense_category',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    name: text('name').notNull(),
+    sortOrder: integer('sort_order').notNull(),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
+  },
+  (t) => [
+    unique('expense_category_shop_id_id_key').on(t.shopId, t.id),
+    uniqueIndex('expense_category_shop_name_key').on(t.shopId, sql`lower(${t.name})`).where(sql`${t.archivedAt} is null`),
+  ],
+);
+
+export const expense = pgTable(
+  'expense',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    number: text('number').notNull(),
+    categoryId: uuid('category_id').notNull(),
+    costDate: date('cost_date', { mode: 'string' }).notNull(),
+    paidDate: date('paid_date', { mode: 'string' }),
+    amount: money('amount').notNull(),
+    gst: money('gst'), // inside the amount
+    payee: text('payee').notNull().default(''),
+    payeeBillNo: text('payee_bill_no').notNull().default(''),
+    note: text('note').notNull().default(''),
+    state: text('state').notNull(),
+    // Waiting, and the cash was already taken from the drawer.
+    taken: boolean('taken').notNull().default(false),
+    reason: text('reason').notNull().default(''), // of a refusal or cancellation
+    actor: uuid('actor'), // who recorded it
+    actorName: text('actor_name').notNull(),
+    decidedBy: uuid('decided_by'), // who paid, refused or cancelled it
+    decidedByName: text('decided_by_name'),
+    version: integer('version').notNull().default(1),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('expense_shop_id_id_key').on(t.shopId, t.id),
+    unique('expense_shop_number_key').on(t.shopId, t.number),
+    index('expense_shop_branch_date_idx').on(t.shopId, t.branchId, t.costDate),
+    index('expense_shop_branch_waiting_idx').on(t.shopId, t.branchId).where(sql`${t.state} = 'waiting'`),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.categoryId], foreignColumns: [expenseCategory.shopId, expenseCategory.id] }),
+    check('expense_state_check', sql`${t.state} in ('waiting', 'paid', 'refused', 'cancelled')`),
+    check('expense_money_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric and ${t.gst} >= 0 and ${t.gst} < ${t.amount}`),
+  ],
+);
+
+// How an expense is paid. Cash leaves the drawer; every other way, an account. Replaced while the expense waits.
+export const expensePayment = pgTable(
+  'expense_payment',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    expenseId: uuid('expense_id').notNull(),
+    way: text('way').notNull(),
+    accountId: uuid('account_id'),
+    amount: money('amount').notNull(),
+  },
+  (t) => [
+    unique('expense_payment_key').on(t.shopId, t.expenseId, t.way, t.accountId).nullsNotDistinct(),
+    foreignKey({ columns: [t.shopId, t.expenseId], foreignColumns: [expense.shopId, expense.id] }),
+    foreignKey({ columns: [t.shopId, t.accountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
+    check('expense_payment_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque') and (${t.way} = 'cash') = (${t.accountId} is null)`),
+    check('expense_payment_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+export const expensePhoto = pgTable(
+  'expense_photo',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    expenseId: uuid('expense_id').notNull(),
+    no: integer('no').notNull(),
+    bytes: bytea('bytes').notNull(),
+    type: text('type').notNull(),
+    version: integer('version').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.expenseId, t.no] }),
+    foreignKey({ columns: [t.shopId, t.expenseId], foreignColumns: [expense.shopId, expense.id] }),
+    check('expense_photo_no_check', sql`${t.no} between 1 and 3`),
+    check('expense_photo_type_check', sql`${t.type} in ('image/png', 'image/jpeg', 'image/webp')`),
   ],
 );

@@ -4,6 +4,7 @@
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import { logActivity } from './audit.ts';
 import { nextNumber, numberBranch, type NumberBranch } from './bill-number.ts';
+import { accountFor, lockDrawers, postLines } from './cashbook.ts';
 import { billDetailOf, priceBill, refuseEarly, writeBill, type BillContext, type Carried, type ExchangePart, type NewBill, type Priced, type Swaps } from './bills.ts';
 import { problemOf } from './cancel.ts';
 import { addEntry, balanceOf, entriesOf, findOrCreateCustomer, paise, type Customer } from './customers.ts';
@@ -443,6 +444,8 @@ export async function writeReturn(tx: Tx, a: BillContext, c: CheckedReturn, vari
     );
   }
 
+  // The drawer before the number, and only where cash moves.
+  if (c.givenMethod === 'cash') await lockDrawers(tx, shopId, [branchId]);
   const number = await nextNumber(tx, c.locked.branchRef, b.kind === 'normal' ? 'return' : 'return_gst', f.today);
   const sum = (key: 'taxable' | 'cgst' | 'sgst' | 'igst') => formatMoney(figures.lines.reduce((n, l) => n + l[key], 0n));
   const [made] = await tx
@@ -506,6 +509,11 @@ export async function writeReturn(tx: Tx, a: BillContext, c: CheckedReturn, vari
   for (const e of c.entries) if (e.type !== 'return_used') await addEntry(tx, { ...entry, ...e });
   if (f.account) {
     await addPoints(tx, { shopId, customerId: f.account.id, branchId, billId: b.id, returnId: id, type: 'return', points: c.points.back - c.points.taken, actor });
+  }
+  if (c.givenMethod !== null) {
+    const way = c.givenMethod;
+    const accountId = way === 'cash' ? null : await accountFor(tx, shopId, branchId, way, { billId: b.id });
+    await postLines(tx, { shopId, actor }, [{ branchId, accountId, amount: -c.given, way, kind: 'return', onDate: f.today, source: { returnId: id } }]);
   }
   await writeMovements(tx, movements, number);
   // Numbers and the amount only: the reason is on the return, and may name the customer.
@@ -602,7 +610,7 @@ function swapsOf(f: Facts, back: ExchangeBody['back'], figures: ReturnType<typeo
 
 /**
  * A return and a new bill, together or not at all, once per request key. The order of the locks: request key, old bill,
- * branch, the variants and stock of both sides, the customers, then the return's number and the bill's.
+ * branch, the variants and stock of both sides, the customers, the drawer, then the return's number and the bill's.
  */
 export async function createExchange(tx: Tx, a: BillContext, billId: string, body: ExchangeBody): Promise<ExchangeAnswer> {
   const { shopId, branchId } = a;
@@ -637,6 +645,8 @@ export async function createExchange(tx: Tx, a: BillContext, billId: string, bod
     // The new bill's customer, locked before any number is taken.
     if (bill_.customer!.phone !== undefined) await findOrCreateCustomer(tx, shopId, bill_.customer!.phone, bill_.customer!.name);
 
+    // The return takes its number before the new bill does, so cash on either side locks the drawer here.
+    if (checked.givenMethod === 'cash' || parseMoney(bill_.payments.cash ?? '0') > 0n) await lockDrawers(tx, shopId, [branchId]);
     const slip = await writeReturn(tx, a, checked, variants);
     const newBill = await writeBill(tx, a, bill_, priced, locked.branchRef, { returnId: slip.id, ...part });
     if (slip.used) {

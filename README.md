@@ -248,7 +248,7 @@ pnpm test                   # the whole suite, against real PostgreSQL
 pnpm typecheck
 ```
 
-Each Vitest worker gets its own database, `vyom_test_<pool id>`, which `test/setup.ts` drops and recreates for every test file, using the compose superuser. Those databases are never the development database. The isolation tests are in `test/isolation-db.test.ts` (the database rules) and `test/isolation-http.test.ts` (every shop route, over HTTP).
+Each Vitest worker gets its own database, `vyom_test_<pool id>` (two runs at once need a prefix each: `TEST_DB_PREFIX=vyom_test_b pnpm test`), which `test/setup.ts` drops and recreates for every test file, using the compose superuser. Those databases are never the development database. The isolation tests are in `test/isolation-db.test.ts` (the database rules) and `test/isolation-http.test.ts` (every shop route, over HTTP).
 
 ## Building and running the image
 

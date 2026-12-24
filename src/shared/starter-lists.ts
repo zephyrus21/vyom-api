@@ -91,3 +91,9 @@ export const STARTER_REASONS: { name: string; isLoss: boolean }[] = [
   { name: "Given away", isLoss: false },
   { name: "Correction", isLoss: false },
 ];
+
+// What every shop's expense categories start with. The shop can add, rename and put them away.
+export const EXPENSE_CATEGORIES: string[] = [
+  "Rent", "Electricity and water", "Phone and internet", "Transport and fuel", "Packaging", "Repairs", "Cleaning", "Stationery",
+  "Advertising", "Staff food and welfare", "Salaries and wages", "Goods bought", "Bank charges", "Taxes and fees", "Other",
+];

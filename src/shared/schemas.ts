@@ -103,7 +103,8 @@ export const branchCreateBody = z
   .refine(gstAgrees, gstAgreesError);
 
 export const branchPatchBody = z
-  .strictObject({ ...branchFields, gstin, gstStateCode, gstScheme })
+  // The two accounts say where the branch's UPI and card money goes.
+  .strictObject({ ...branchFields, gstin, gstStateCode, gstScheme, upiAccountId: z.uuid(), cardAccountId: z.uuid() })
   .partial()
   .refine(gstAgrees, gstAgreesError)
   .refine(hasAnyField, NOTHING_TO_CHANGE);

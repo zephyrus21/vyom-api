@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { nextNumber, numberBranch, type NumberBranch } from './bill-number.ts';
+import { lockDrawers, postLines } from './cashbook.ts';
 import { addEntry, balanceOf, entriesOf, findOrCreateCustomer, paise } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { bill, billLine, billPayment, billReturn, billReturnLine, branch, customer, shop, shopSettings } from './db/schema.ts';
@@ -369,6 +370,8 @@ export async function writeBill(tx: Tx, a: BillContext, body: NewBill, priced: P
   }
 
   const date = todayIn(s!.timezone);
+  // The drawer after the customer and before the number, and only where cash moves.
+  if (cash > 0n) await lockDrawers(tx, shopId, [branchId]);
   // A bill of supply is a GST document too, so it takes that series: 16 characters at most. A branch never gives both.
   const number = await nextNumber(tx, branchRef, kind === 'normal' ? 'normal' : 'gst', date);
   const id = randomUUID();
@@ -471,6 +474,16 @@ export async function writeBill(tx: Tx, a: BillContext, body: NewBill, priced: P
   if (amounts.length > 0) {
     await tx.insert(billPayment).values(amounts.map((p) => ({ shopId, billId: id, method: p.method, amount: formatMoney(p.amount) })));
   }
+  const goesTo = { cash: null, upi: here.upiAccountId, card: here.cardAccountId };
+  await postLines(
+    tx,
+    { shopId, actor: t.actor },
+    amounts.flatMap(({ method, amount }) =>
+      method === 'cash' || method === 'upi' || method === 'card'
+        ? [{ branchId, accountId: goesTo[method], amount, way: method, kind: 'bill' as const, onDate: date, source: { billId: id } }]
+        : [],
+    ),
+  );
   if (account) {
     const entry = { shopId, customerId: account.id, branchId, billId: id, onDate: date, actor: t.actor };
     if (credit > 0n) await addEntry(tx, { ...entry, type: 'credit_used', amount: credit });

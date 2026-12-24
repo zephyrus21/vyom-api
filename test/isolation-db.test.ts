@@ -922,3 +922,43 @@ describe('returns with row-level security', () => {
     expect(columns).toContain('(shop_id, branch_id, return_date)');
   });
 });
+
+describe('the cash book tables', () => {
+  const run = (text: ReturnType<typeof sql>) => withShop(a.shopId, async (tx) => (await tx.execute(text)).rows);
+  const refused = (text: ReturnType<typeof sql>) => rejectionText(run(text));
+  const add = async (shopId: string, branchId: string) =>
+    withShop(shopId, async (tx) => {
+      await tx.execute(sql`insert into cash_count (shop_id, branch_id, no, counted, difference, opened_at, actor_name)
+        values (${shopId}, ${branchId}, 1, 100, 0, now(), 'Owner')`);
+      await tx.execute(sql`insert into cash_line (shop_id, branch_id, period, amount, way, kind, on_date, actor_name)
+        values (${shopId}, ${branchId}, 1, 100, 'cash', 'owner_in', '2026-12-24', 'Owner')`);
+      await tx.execute(sql`insert into bank_check (shop_id, account_id, branch_id, shown, actor_name)
+        select ${shopId}, id, ${branchId}, 100, 'Owner' from money_account`);
+    });
+
+  it('are written once: the shop role changes nothing but a later note, once, and sees no other shop', async () => {
+    await add(a.shopId, a.branchId);
+    await add(b.shopId, b.branchId);
+    for (const table of ['cash_line', 'cash_count', 'bank_check', 'money_account', 'expense_category']) {
+      expect((await run(sql.raw(`select distinct shop_id from ${table}`))).map((r) => r.shop_id), table).toEqual([a.shopId]);
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+    for (const table of ['cash_line', 'cash_count', 'bank_check']) {
+      expect(await refused(sql.raw(`update ${table} set shop_id = shop_id`)), table).toMatch(/permission denied/);
+      expect(await refused(sql.raw(`delete from ${table}`)), table).toMatch(/permission denied/);
+    }
+    expect(await run(sql`update cash_count set later_note = 'seen' returning no`)).toHaveLength(1);
+    expect(await run(sql`update cash_count set later_note = 'again' returning no`)).toHaveLength(0);
+    expect(await refused(sql`update cash_count set counted = 1`)).toMatch(/permission denied/);
+    // Another shop's branch or account.
+    expect(await refused(sql`insert into cash_line (shop_id, branch_id, period, amount, kind, on_date, actor_name)
+      values (${a.shopId}, ${b.branchId}, 0, 1, 'owner_in', '2026-12-24', 'x')`)).toMatch(/violates foreign key/);
+  });
+
+  it('keep a drawer line in a period and an account line out of one, and take no amount of nothing', async () => {
+    const line = (period: number | null, amount: number) => sql`insert into cash_line (shop_id, branch_id, period, amount, kind, on_date, actor_name)
+      values (${a.shopId}, ${a.branchId}, ${period}, ${amount}, 'owner_in', '2026-12-24', 'x')`;
+    expect(await refused(line(null, 1))).toMatch(/cash_line_period_check/);
+    expect(await refused(line(0, 0))).toMatch(/cash_line_amount_check/);
+  });
+});

@@ -1,4 +1,4 @@
-import { and, asc, count, eq, gte, inArray, isNull, type SQL } from 'drizzle-orm';
+import { and, asc, count, eq, gte, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import type { App } from '../app.ts';
 import { logActivity } from '../audit.ts';
@@ -7,7 +7,9 @@ import { requireOwner, requirePermission } from '../auth/guard.ts';
 import { adminWrite } from '../auth/shop-write.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
-import { appUser, bill, billCounter, branch, shop } from '../db/schema.ts';
+import { appUser, bill, billCounter, branch, cashCount, cashLine, expense, moneyAccount, shop } from '../db/schema.ts';
+import { formatSignedMoney } from '../shared/decimal.ts';
+import { paise } from '../customers.ts';
 import { AppError } from '../shared/errors.ts';
 import {
   archiveBody,
@@ -26,10 +28,10 @@ import { financialYearStart, todayIn } from '../shared/stock-rules.ts';
 const params = z.object({ id: z.string() });
 const NO_GSTIN_MESSAGE = 'Add the GSTIN before you choose the GST scheme.';
 const CODE_CONSTRAINT = 'branch_shop_id_code_key';
-const LABELS = { name: 'name', code: 'code', address: 'address', phone: 'phone', gstin: 'GSTIN', gstStateCode: 'GST state code', gstScheme: 'GST scheme' } as const;
+const LABELS = { name: 'name', code: 'code', address: 'address', phone: 'phone', gstin: 'GSTIN', gstStateCode: 'GST state code', gstScheme: 'GST scheme', upiAccountId: 'UPI account', cardAccountId: 'card account' } as const;
 type Field = keyof typeof LABELS;
-// Staff with store.settings may change only these three on a branch they are assigned to.
-const STAFF_FIELDS: ReadonlySet<string> = new Set(['name', 'address', 'phone']);
+// Staff with store.settings may change only these on a branch they are assigned to.
+const STAFF_FIELDS: ReadonlySet<string> = new Set(['name', 'address', 'phone', 'upiAccountId', 'cardAccountId']);
 
 // A malformed id is refused before PostgreSQL sees it, so the cast cannot fail with a database error.
 function branchIdParam(raw: string): string {
@@ -115,6 +117,33 @@ async function checkCodeFree(tx: Tx, shopId: string, branchId: string): Promise<
   if (billed || numbered) throw new AppError('BRANCH_CODE_LOCKED');
 }
 
+// A branch is archived only with an empty drawer. A drawer never counted has no balance yet, so it does not stop it.
+async function checkDrawerDone(tx: Tx, shopId: string, branchId: string): Promise<void> {
+  // FOR UPDATE, before looking: whoever writes a cash line holds a key share on the branch (lockDrawers) until commit.
+  await tx.select({ id: branch.id }).from(branch).where(eq(branch.id, branchId)).for('update');
+  const [waiting] = await tx
+    .select({ id: expense.id })
+    .from(expense)
+    .where(and(eq(expense.shopId, shopId), eq(expense.branchId, branchId), eq(expense.state, 'waiting')))
+    .limit(1);
+  if (waiting) throw new AppError('VALIDATION', 'Expenses are waiting for approval in this branch. Approve or refuse them, then archive it.');
+  const [counted] = await tx.select({ no: cashCount.no }).from(cashCount).where(and(eq(cashCount.shopId, shopId), eq(cashCount.branchId, branchId))).limit(1);
+  if (!counted) return;
+  const [drawer] = await tx
+    .select({ sum: sql<string>`coalesce(sum(${cashLine.amount}), 0)::text` })
+    .from(cashLine)
+    .where(and(eq(cashLine.shopId, shopId), eq(cashLine.branchId, branchId), isNull(cashLine.accountId)));
+  const amount = paise(drawer!.sum);
+  if (amount !== 0n) throw new AppError('DRAWER_NOT_EMPTY', undefined, { amount: formatSignedMoney(amount) });
+}
+
+// A branch's UPI and card money can only be sent to an account that is in use.
+async function checkAccountLive(tx: Tx, shopId: string, id: string): Promise<void> {
+  const [a] = await tx.select({ archivedAt: moneyAccount.archivedAt }).from(moneyAccount).where(and(eq(moneyAccount.shopId, shopId), eq(moneyAccount.id, id)));
+  if (!a) throw new AppError('NOT_FOUND');
+  if (a.archivedAt !== null) throw new AppError('VALIDATION', 'That account was put away. Choose another one.');
+}
+
 // The code is unique per shop, and an archived branch still holds its code. Any other error passes through.
 function codeTakenOr(error: unknown): unknown {
   return uniqueViolation(error) === CODE_CONSTRAINT ? new AppError('BRANCH_CODE_TAKEN') : error;
@@ -181,6 +210,8 @@ export function branchRoutes(app: App): void {
             gstin: current.gstin ?? '',
             gstStateCode: current.gstStateCode ?? '',
             gstScheme: current.gstScheme,
+            upiAccountId: current.upiAccountId,
+            cardAccountId: current.cardAccountId,
           };
           // The GST rule applies to the merged row, because a request may change only one of the two fields.
           const next = { ...stored, ...body };
@@ -188,6 +219,7 @@ export function branchRoutes(app: App): void {
           // A scheme kept from earlier stays when the GSTIN is removed; only a change needs one.
           if (next.gstScheme !== stored.gstScheme && next.gstin === '') throw new AppError('VALIDATION', NO_GSTIN_MESSAGE);
           if (next.code !== stored.code) await checkCodeFree(tx, shopId, id);
+          for (const key of ['upiAccountId', 'cardAccountId'] as const) if (next[key] !== stored[key]) await checkAccountLive(tx, shopId, next[key]);
 
           const fields = (Object.keys(LABELS) as Field[]).filter((f) => next[f] !== stored[f]);
           if (fields.length > 0) {
@@ -223,6 +255,7 @@ export function branchRoutes(app: App): void {
             .from(branch)
             .where(and(eq(branch.shopId, shopId), isNull(branch.archivedAt)));
           if (active <= 1) throw new AppError('LAST_BRANCH');
+          await checkDrawerDone(tx, shopId, id);
         }
         await tx.update(branch).set({ archivedAt: archived ? new Date() : null }).where(eq(branch.id, id));
         await logActivity(tx, {

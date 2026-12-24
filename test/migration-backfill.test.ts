@@ -7,16 +7,17 @@ import pg from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { STARTER_LISTS, STARTER_REASONS } from '../src/shared/starter-lists.ts';
+import { EXPENSE_CATEGORIES, STARTER_LISTS, STARTER_REASONS } from '../src/shared/starter-lists.ts';
+import { ROLE_PRESETS, type PermissionKey } from '../src/shared/permissions.ts';
 import { billTotals } from '../src/shared/bill-math.ts';
 import { formatMoney, formatSignedMoney, parseMoney, parseQty } from '../src/shared/decimal.ts';
 import type { Body } from './bill-kit.ts';
 import type { Client } from './helpers.ts';
 
 // Each database is built with drizzle's own migrate(), as scripts/migrate.ts runs it. The name is always
-// vyom_test_mig_ plus the worker id, and every database made here is dropped in afterAll.
+// TEST_DB_PREFIX (see setup.ts), _mig_ and the worker id, and every database made here is dropped in afterAll.
 const HOST = '127.0.0.1:54329';
-const BASE = `vyom_test_mig_${process.env.VITEST_POOL_ID}`;
+const BASE = `${process.env.TEST_DB_PREFIX ?? 'vyom_test'}_mig_${process.env.VITEST_POOL_ID}`;
 const DRIZZLE = fileURLToPath(new URL('../drizzle', import.meta.url));
 const JOURNAL = JSON.parse(readFileSync(join(DRIZZLE, 'meta', '_journal.json'), 'utf8')) as {
   entries: { idx: number; tag: string }[];
@@ -216,7 +217,7 @@ const BILLING_TABLES = ['customer', 'bill', 'bill_line', 'bill_payment', 'custom
 // The columns part 2a adds to old tables, with the value every existing row gets.
 const ADDED: Record<string, Record<string, unknown>> = {
   shop_settings: { sell_without_stock: true, show_tiles: true, round_bills: true, receipt_footer: '', return_money: true, return_exchange: true, return_credit: true, return_days: null, loyalty_enabled: false, earn_points: 1, earn_per: 100, points_per_rupee: 10, min_points: 100, offer_percent: 10, offer_cap: 200 },
-  branch: { gst_scheme: 'regular' },
+  branch: { gst_scheme: 'regular', upi_account_id: expect.any(String), card_account_id: expect.any(String) },
   product: { counts_stock: true, asks_price: false, returnable: true },
   stock: { short_qty: 0, short_loose: 0 },
   stock_movement: { bill_number: null },
@@ -549,5 +550,79 @@ describe('returning, exchanging and cancelling the bills of part 2a', () => {
     expect(await q('select count(*)::int as n from bill where points_used <> 0 or points_earned <> 0')).toEqual([{ n: 0 }]);
     // Paid back to the customer all that they paid and no more: their account is at nothing.
     expect(await q('select sum(amount)::float as n from customer_entry')).toEqual([{ n: 0 }]);
+  });
+});
+
+// Part 3a on a database that already holds part 2b data.
+const BEFORE_CASHBOOK = TAGS.slice(0, 16); // 0000 to 0015
+const PART_2B = ['shop', 'branch', 'app_user', 'bill', 'bill_line', 'bill_payment', 'customer', 'customer_entry', 'bill_counter'];
+
+describe('the cash book on a database with part 2b data', () => {
+  const DB = `${BASE}_cashbook`;
+  // The Cashier role as stage 1 and part 2a had it (and as part 2b has it, which is today's set with cashbook.view).
+  const STAGE_1: PermissionKey[] = [
+    'bill.create', 'bill.discount', 'bill.print', 'bill.cancel', 'bill.history', 'loyalty.redeem', 'customers.view', 'customers.edit',
+    'cashbook.view', 'cashbook.close', 'expense.view', 'expense.create',
+  ];
+  const STAGE_2A: PermissionKey[] = [...STAGE_1, 'credit.receive'];
+  const STAGE_2B: PermissionKey[] = [...STAGE_2A, 'bill.return'];
+  const people: Record<string, PermissionKey[]> = {
+    one: STAGE_1,
+    two: [...STAGE_2A].reverse(),
+    three: STAGE_2B,
+    less: STAGE_2B.slice(1),
+    more: [...STAGE_2B, 'stock.view'],
+    manager: ROLE_PRESETS.Manager,
+  };
+  const rows = async (table: string) => (await query(DB, `select to_jsonb(t) as row from ${table} t order by to_jsonb(t)::text`)).map((r) => r.row);
+
+  it('adds one Bank and the categories to each shop, takes cashbook.view from the old Cashier role only, and nothing else', async () => {
+    expect(STAGE_2B).toHaveLength(ROLE_PRESETS.Cashier.length + 1);
+    await createDb(DB);
+    await migrateDb(DB, folderWith(BEFORE_BILLING));
+    await addShops(DB);
+    await query(DB, part1Data);
+    await migrateDb(DB, folderWith(BEFORE_CASHBOOK));
+    await query(DB, part2aData);
+    await query(DB, "insert into branch (shop_id, name, code) select id, 'Second', 'SE' from shop where slug = 'alpha'");
+    await query(DB, "insert into branch (shop_id, name, code, archived_at) select id, 'Old', 'OL', now() from shop where slug = 'alpha'");
+    for (const [userId, perms] of Object.entries(people)) {
+      await query(DB, `insert into auth_user (name, email) values ('${userId}', '${userId}@example.test')`);
+      await query(DB, `insert into app_user (shop_id, auth_user_id, user_id, name, role, perms)
+        select s.id, u.id, '${userId}', '${userId}', 'Staff', '{${perms.join(',')}}' from shop s, auth_user u where s.slug = 'alpha' and u.email = '${userId}@example.test'`);
+    }
+    const before: Record<string, Record<string, unknown>[]> = {};
+    for (const table of PART_2B) before[table] = await rows(table);
+
+    await migrateDb(DB, DRIZZLE);
+
+    const accounts = await query(DB, 'select id, shop_id, name, archived_at from money_account');
+    expect(accounts.map((a) => [a.name, a.archived_at])).toEqual([['Bank', null], ['Bank', null]]);
+    const bankOf = new Map(accounts.map((a) => [a.shop_id, a.id]));
+    expect(bankOf.size).toBe(2);
+    const branches = await rows('branch');
+    expect(branches).toHaveLength(4);
+    for (const b of branches) expect([b.upi_account_id, b.card_account_id]).toEqual([bankOf.get(b.shop_id), bankOf.get(b.shop_id)]);
+    for (const shopId of bankOf.keys()) {
+      const names = await query(DB, `select name from expense_category where shop_id = '${shopId}' order by sort_order`);
+      expect(names.map((r) => r.name)).toEqual(EXPENSE_CATEGORIES);
+    }
+    expect(await query(DB, 'select (select count(*) from cash_line)::int + (select count(*) from cash_count)::int as n')).toEqual([{ n: 0 }]);
+
+    for (const table of PART_2B) {
+      const after = await rows(table);
+      const expected = before[table]!.map((row) => {
+        if (table === 'branch') return { ...row, upi_account_id: bankOf.get(row.shop_id), card_account_id: bankOf.get(row.shop_id) };
+        if (table === 'app_user' && ['one', 'two', 'three'].includes(row.user_id as string)) {
+          return { ...row, perms: (row.perms as string[]).filter((p) => p !== 'cashbook.view') };
+        }
+        return row;
+      });
+      expect(after, table).toHaveLength(expected.length);
+      expect(after, table).toEqual(expect.arrayContaining(expected));
+    }
+    const forced = await query(DB, `select relname from pg_class where relname in ('shop', 'branch', 'app_user', 'money_account', 'expense_category',
+      'cash_line', 'cash_count', 'bank_check', 'expense', 'expense_payment', 'expense_photo') and relrowsecurity and relforcerowsecurity`);
+    expect(forced).toHaveLength(11);
   });
 });

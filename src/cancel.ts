@@ -2,6 +2,7 @@
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { logActivity } from './audit.ts';
 import type { BillContext } from './bills.ts';
+import { accountFor, coverOfUndo, lockDrawers, postLines, unchangedNote, type NewLine } from './cashbook.ts';
 import { addEntry, entriesOf, findOrCreateCustomer, paise, type Customer } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { bill, billLine, billPayment, billReturn, customer, product, shop, shopSettings, variant } from './db/schema.ts';
@@ -121,7 +122,7 @@ export async function cancelBill(tx: Tx, a: BillContext, billId: string, body: B
   return once(tx, a.shopId, body.requestKey, `POST /bills/:id/cancel ${a.actor.id} ${a.branchId} ${billId}`, () => writeCancel(tx, a, billId, body));
 }
 
-// The order of the locks: request key, bill, variants and stock, customer. No number is taken.
+// The order of the locks: request key, bill, variants and stock, customer, drawer. No number is taken.
 async function writeCancel(tx: Tx, a: BillContext, billId: string, body: BillCancelBody) {
   const { shopId, branchId } = a;
   const actor = { id: a.actor.id, name: a.actor.name };
@@ -174,6 +175,23 @@ async function writeCancel(tx: Tx, a: BillContext, billId: string, body: BillCan
     }
     keeper = await findOrCreateCustomer(tx, shopId, body.customer.phone, body.customer.name);
   }
+  // What is handed back, out of the drawer or of the account it went into.
+  let line: NewLine | null = null;
+  let unchanged = '';
+  if (method !== null) {
+    const drawer = method === 'cash' ? (await lockDrawers(tx, shopId, [branchId])).get(branchId)! : null;
+    line = {
+      branchId,
+      accountId: method === 'cash' ? null : await accountFor(tx, shopId, branchId, method, { billId: b.id }),
+      amount: -returned,
+      way: method,
+      kind: 'cancel',
+      onDate: today,
+      source: { billId: b.id },
+      covered: drawer !== null && (await coverOfUndo(tx, drawer, { billId: b.id }, body.cashBack)),
+    };
+    unchanged = unchangedNote(drawer, line.covered);
+  }
   let entries = account ? effect[keepAll && live ? 'keep' : 'give'] : [];
   if (live && !keepAll && keep > 0n) {
     // Less is handed out of the account; what of it was never on the account is put there.
@@ -200,10 +218,11 @@ async function writeCancel(tx: Tx, a: BillContext, billId: string, body: BillCan
       returnedAmount: formatMoney(returned),
     })
     .where(and(eq(bill.shopId, shopId), eq(bill.id, b.id)));
+  if (line) await postLines(tx, { shopId, actor }, [line]);
   await writeMovements(tx, movements, b.number);
   // Ids and amounts only: the reason is on the bill, and may name the customer.
   const gave = method === null ? '' : ` Gave back ${formatMoney(returned)} ${method === 'upi' ? 'by UPI' : method === 'card' ? 'by card' : 'in cash'}.`;
   const held = keepAll || keep === 0n ? '' : ` Kept ${formatMoney(keep)} as credit.`;
-  await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'bill', notes: `Cancelled bill ${b.number} of ${formatMoney(paise(b.total))}.${gave}${held}` });
+  await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'bill', notes: `Cancelled bill ${b.number} of ${formatMoney(paise(b.total))}.${gave}${unchanged}${held}` });
   return { id: b.id, kept };
 }

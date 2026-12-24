@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { moneyMethod } from "./bill-schemas.ts";
+import { cashBack, moneyMethod } from "./bill-schemas.ts";
 import { date, money, positiveMoney, requestId } from "./product-schemas.ts";
 import { address, gstin, gstStateCode } from "./schemas.ts";
 import type { EntryType } from "./udhaar.ts";
@@ -62,11 +62,12 @@ export const customerSearchBody = z.strictObject({
 export const customerCreateBody = z.strictObject({ phone: phoneInput, ...z.object(details).partial().shape });
 export const customerPatchBody = z.strictObject({ version: z.int().min(0), ...z.object({ phone: phoneInput, ...details }).partial().shape });
 export const creditLimitBody = z.strictObject({ limit: money.nullable() });
-export const paymentBody = z.strictObject({ requestKey: requestId, amount: positiveMoney, method: moneyMethod });
-export const refundBody = paymentBody;
+export const refundBody = z.strictObject({ requestKey: requestId, amount: positiveMoney, method: moneyMethod });
+// `cash`: whether cash was taken now (the default) or before the drawer's last count.
+export const paymentBody = refundBody.extend({ cash: z.enum(["now", "before"]).optional() });
 export const openingBody = z.strictObject({ requestKey: requestId, amount: positiveMoney, date });
 export const debtWriteOffBody = z.strictObject({ requestKey: requestId, amount: positiveMoney, reason });
-export const reverseBody = z.strictObject({ requestKey: requestId, reason });
+export const reverseBody = z.strictObject({ requestKey: requestId, reason, cashBack: cashBack.optional() });
 export const owingQuery = z.strictObject({
   sort: z.enum(["amount", "age"]),
   offset: z.string().regex(/^[0-9]{1,9}$/, "Use a page number of 0 or more.").transform(Number),

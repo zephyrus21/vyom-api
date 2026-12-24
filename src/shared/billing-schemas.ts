@@ -1,6 +1,6 @@
 // Bodies and answers of the billing screen and of a bill. Separate from bill-schemas.ts, which schemas.ts imports.
 import { z } from "zod";
-import { billKind, billMethod, discountKind, moneyMethod } from "./bill-schemas.ts";
+import { cashBack, billKind, billMethod, discountKind, moneyMethod } from "./bill-schemas.ts";
 import { occasion, phoneInput } from "./customer-schemas.ts";
 import { GST_STATES } from "./gst-states.ts";
 import { date, gstRate, money, positiveMoney, positiveQuantity, requestId } from "./product-schemas.ts";
@@ -93,6 +93,7 @@ export const billCancelBody = z.strictObject({
   // What happens to the money paid at the counter.
   money: z.enum(["give_back", "keep"]),
   method: moneyMethod.optional(), // needed only when money is handed back
+  cashBack: cashBack.optional(), // needed only for cash, after CASH_QUESTION
   // `giveBack` as the preview showed it. Compared, never paid out.
   seenGiveBack: money,
   // `mustKeep` as the preview showed it; left out means "0.00". Compared too.

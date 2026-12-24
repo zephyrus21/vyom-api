@@ -34,7 +34,7 @@ export async function resetDb(): Promise<void> {
   await client.connect();
   try {
     await client.query(
-      'truncate shop, branch, app_user, user_branch, activity_log, platform_admin, platform_log, auth_user, auth_session, auth_account, auth_verification, shop_settings, category, unit, stock_reason, product, variant, product_photo, stock, stock_batch, stock_movement, request_key, customer, bill, bill_line, bill_payment, customer_entry, bill_counter, bill_return, bill_return_line, points_entry',
+      'truncate shop, branch, app_user, user_branch, activity_log, platform_admin, platform_log, auth_user, auth_session, auth_account, auth_verification, shop_settings, category, unit, stock_reason, product, variant, product_photo, stock, stock_batch, stock_movement, request_key, customer, bill, bill_line, bill_payment, customer_entry, bill_counter, bill_return, bill_return_line, points_entry, money_account, cash_count, cash_line, bank_check, expense_category, expense, expense_payment, expense_photo',
     );
   } finally {
     await client.end();

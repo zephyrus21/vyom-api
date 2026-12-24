@@ -6,6 +6,7 @@ import { logActivity } from '../audit.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { branchWrite, shopWrite } from '../auth/shop-write.ts';
 import { nextNumber, numberBranch, type NumberBranch } from '../bill-number.ts';
+import { accountFor, coverOfUndo, isCovered, lockDrawers, postLines, unchangedNote, type NewLine } from '../cashbook.ts';
 import { addEntry, balanceOf, entriesOf, entryAt, findOrCreateCustomer, lockCustomer, paise, searchPatterns, type Customer, type NewEntry } from '../customers.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
@@ -128,6 +129,7 @@ function setOn(changes: { birthday?: string | null; anniversary?: string | null 
 type Account = {
   tx: Tx;
   shopId: string;
+  branchId: string;
   customerId: string;
   entries: Entry[];
   balance: bigint;
@@ -136,6 +138,8 @@ type Account = {
   numbering?: NumberBranch;
   // Writes one entry of this customer, by this person, in this branch, dated today unless it says otherwise.
   add: (e: Pick<NewEntry, 'type' | 'amount'> & Partial<NewEntry>) => Promise<string>;
+  // Writes the cash book line of an entry that moved money.
+  post: (line: NewLine) => Promise<void>;
   // A change made with credit.manage. Ids and amounts only: no name or phone number outlives a deleted customer.
   log: (notes: string) => Promise<void>;
 };
@@ -170,12 +174,14 @@ function onAccount<T>(
           id: await write({
             tx,
             shopId,
+            branchId,
             customerId,
             entries,
             balance: balanceOf(entries),
             today,
             numbering,
             add: (e) => addEntry(tx, { shopId, customerId, branchId, actor: by, onDate: today, ...e }),
+            post: (line) => postLines(tx, { shopId, actor: by }, [line]),
             log: (notes) => logActivity(tx, { shopId, branchId, actor: actor.id, type: 'udhaar', notes }),
           }),
         };
@@ -603,9 +609,16 @@ export function customerRoutes(app: App): void {
         const amount = parseMoney(b.amount);
         if (a.balance <= 0n) throw refuse('Nothing is owed on this account.');
         if (amount > a.balance) throw refuse(`Only ${formatMoney(a.balance)} is owed. Enter that or less.`);
+        const drawer = b.method === 'cash' ? (await lockDrawers(a.tx, a.shopId, [a.branchId])).get(a.branchId)! : null;
+        if (drawer && b.cash === 'before' && isCovered(drawer, true)) {
+          await a.log(`Recorded a payment of ${formatMoney(amount)} for customer ${a.customerId} as cash from before the last count: the drawer's balance is unchanged.`);
+        }
+        const accountId = b.method === 'cash' ? null : await accountFor(a.tx, a.shopId, a.branchId, b.method);
         // The number is the last lock of the transaction.
         const receiptNo = await nextNumber(a.tx, a.numbering!, 'receipt', a.today);
-        return a.add({ type: 'payment', amount: -amount, method: b.method, receiptNo });
+        const id = await a.add({ type: 'payment', amount: -amount, method: b.method, receiptNo });
+        await a.post({ branchId: a.branchId, accountId, amount, way: b.method, kind: 'payment', onDate: a.today, source: { entryId: id }, covered: b.cash === 'before' });
+        return id;
       };
       return onAccount(req, 'credit.receive', b.requestKey, write, receipt);
     },
@@ -635,7 +648,11 @@ export function customerRoutes(app: App): void {
     if (credit <= 0n) throw refuse("The shop holds none of this customer's money.");
     if (amount > credit) throw refuse(`The shop holds only ${formatMoney(credit)} of this customer's money.`);
     await a.log(`Handed back ${formatMoney(amount)} to customer ${a.customerId}.`);
-    return a.add({ type: 'refund', amount, method: b.method });
+    if (b.method === 'cash') await lockDrawers(a.tx, a.shopId, [a.branchId]);
+    const accountId = b.method === 'cash' ? null : await accountFor(a.tx, a.shopId, a.branchId, b.method);
+    const id = await a.add({ type: 'refund', amount, method: b.method });
+    await a.post({ branchId: a.branchId, accountId, amount: -amount, way: b.method, kind: 'refund', onDate: a.today, source: { entryId: id } });
+    return id;
   });
 
   change('/customers/:id/entries/:entryId/reverse', reverseBody, async (a, b, req) => {
@@ -681,7 +698,30 @@ export function customerRoutes(app: App): void {
       const only = kept > 0 ? ', if nothing on it was returned' : '';
       throw refuse(`The credit this would take away was already used on ${one ? 'a bill' : 'bills'}. Cancel ${which} first${only}.`);
     }
-    await a.log(`Reversed ${kind} of ${formatMoney(left < 0n ? -left : left)} for customer ${a.customerId}.`);
-    return a.add({ type: 'reversal', amount: -left, reverses: target.id, note: b.reason });
+    // A payment's money goes out of the drawer or account it went into, in the branch that took it.
+    let line: Omit<NewLine, 'source'> | null = null;
+    let unchanged = '';
+    if (target.type === 'payment') {
+      const [p] = await a.tx
+        .select({ method: customerEntry.method, branchId: customerEntry.branchId })
+        .from(customerEntry)
+        .where(and(eq(customerEntry.shopId, a.shopId), eq(customerEntry.id, target.id)));
+      const way = p!.method as 'cash' | 'upi' | 'card';
+      const drawer = way === 'cash' ? (await lockDrawers(a.tx, a.shopId, [p!.branchId])).get(p!.branchId)! : null;
+      line = {
+        branchId: p!.branchId,
+        accountId: way === 'cash' ? null : await accountFor(a.tx, a.shopId, p!.branchId, way, { entryId: target.id }),
+        amount: left, // below zero, as the payment is
+        way,
+        kind: 'reversal',
+        onDate: a.today,
+        covered: drawer !== null && (await coverOfUndo(a.tx, drawer, { entryId: target.id }, b.cashBack)),
+      };
+      unchanged = unchangedNote(drawer, line.covered);
+    }
+    await a.log(`Reversed ${kind} of ${formatMoney(left < 0n ? -left : left)} for customer ${a.customerId}.${unchanged}`);
+    const id = await a.add({ type: 'reversal', amount: -left, reverses: target.id, note: b.reason });
+    if (line) await a.post({ ...line, source: { entryId: id } });
+    return id;
   });
 }
