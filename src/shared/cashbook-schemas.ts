@@ -136,10 +136,15 @@ export const linesBody = z.strictObject({
   before: z.uuid().optional(), // the last line of the page before
 });
 export const linesResponse = z.object({
-  lines: z.array(cashLineRow), // newest day first, 50 at most
+  // Newest day first, 50 at most. `balance`: of the line's drawer or account up to this line, whatever the filters; null
+  // before the drawer's first count, and for an account without cashbook.bank.
+  lines: z.array(cashLineRow.extend({ balance: signedText.nullable() })),
   more: z.boolean(),
   totalIn: signedText,
   totalOut: signedText, // below zero
+  // This branch's money from bills (less cancels and returns) and its expenses, of the dates only; null without cashbook.view.
+  sales: signedText.nullable(),
+  expenses: signedText.nullable(),
 });
 
 // ─── By hand ────────────────────────────────────────────────────────────────

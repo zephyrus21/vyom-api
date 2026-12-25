@@ -800,6 +800,7 @@ describe('the category of a product on the billing screen', () => {
     expect(list.items.map((i: Body) => [i.name, i.categoryId])).toEqual([['Alpha', category], ['Beta', null]]);
     expect(ok(await owner.get('/billing/scan?barcode=00123', at())).product.categoryId).toBe(category);
     const held = ok(await owner.post('/billing/lines', { variantIds: [a.variant, b.variant] }, at()));
-    expect(held.items.map((i: Body) => i.categoryId)).toEqual([category, null]);
+    // In no promised order.
+    expect(Object.fromEntries(held.items.map((i: Body) => [i.name, i.categoryId]))).toEqual({ Alpha: category, Beta: null });
   });
 });

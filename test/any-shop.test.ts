@@ -728,6 +728,7 @@ describe('a short day of selling in every kind of shop', () => {
       creditHandedBack: ways('0.00'),
       returnsGiven: ways('0.00'),
       net: ways(services ? '670.00' : '320.00', '440.00', '300.00'),
+      taken: services ? '1410.00' : '1060.00',
     });
   }, 30_000);
 });

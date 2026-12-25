@@ -141,6 +141,30 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
 
 const sumOf = (lines: { amount: string }[]): bigint => lines.reduce((s, l) => s + paise(l.amount), 0n);
 
+// The balance of each line's place (a drawer, or an account in the whole shop) up to and with the line, in the table's
+// order. Null for a drawer line before its start, and for an account the person may not see the balance of.
+// ponytail: reads the whole history of the page's places; keep a running balance per day if that gets slow.
+async function balancesOf(tx: Tx, user: Actor, shopId: string, rows: CashLineRow[]): Promise<Map<string, string | null>> {
+  const found = new Map<string, string | null>();
+  if (rows.length === 0) return found;
+  const accounts = [...new Set(rows.flatMap((r) => (r.accountId !== null && hasPermission(user, 'cashbook.bank') ? [r.accountId] : [])))];
+  const branches = [...new Set(rows.flatMap((r) => (r.accountId === null ? [r.branchId] : [])))];
+  const places = [
+    ...(accounts.length ? [sql`l.account_id in (${sql.join(accounts.map((id) => sql`${id}::uuid`), sql`, `)})`] : []),
+    ...(branches.length ? [sql`(l.account_id is null and l.branch_id in (${sql.join(branches.map((id) => sql`${id}::uuid`), sql`, `)}))`] : []),
+  ];
+  if (places.length === 0) return found;
+  const { rows: balances } = await tx.execute(sql`
+    select b.id, case when b.account_id is not null or b.started then b.balance::text end as balance from (
+      select l.id, l.account_id, sum(l.amount) over w as balance, bool_or(l.kind = 'start') over w as started
+      from cash_line l
+      where l.shop_id = ${shopId}::uuid and (${sql.join(places, sql` or `)})
+      window w as (partition by l.account_id, case when l.account_id is null then l.branch_id end order by l.on_date, l.seq)
+    ) b where b.id in (${sql.join(rows.map((r) => sql`${r.id}::uuid`), sql`, `)})`);
+  for (const r of balances as { id: string; balance: string | null }[]) found.set(r.id, r.balance);
+  return found;
+}
+
 // ─── Counts ─────────────────────────────────────────────────────────────────
 
 // Without cashbook.view, a person sees only their own counts.
@@ -392,14 +416,33 @@ export function cashbookRoutes(app: App): void {
         page = sql`${where} and (l.on_date, l.seq) < (select on_date, seq from cash_line where id = ${b.before}::uuid)`;
       }
       const rows = await lineRows(tx, user, shopId, page, PAGE + 1);
+      const shown = rows.slice(0, PAGE);
+      const balances = await balancesOf(tx, user, shopId, shown);
       const { rows: totals } = await tx.execute(sql`
         select coalesce(sum(l.amount) filter (where l.amount > 0), 0.00)::text as in, coalesce(sum(l.amount) filter (where l.amount < 0), 0.00)::text as out
         from cash_line l where l.shop_id = ${shopId}::uuid and ${where}`);
+      // This branch's sales and expenses, of the dates only.
+      let sales: string | null = null;
+      let expenses: string | null = null;
+      if (hasPermission(user, 'cashbook.view')) {
+        const period = sql.join(
+          [sql`l.shop_id = ${shopId}::uuid`, sql`l.branch_id = ${branchId}::uuid`, ...(b.from ? [sql`l.on_date >= ${b.from}`] : []), ...(b.to ? [sql`l.on_date <= ${b.to}`] : [])],
+          sql` and `,
+        );
+        const { rows: sums } = await tx.execute(sql`
+          select coalesce(sum(l.amount) filter (where l.kind in ('bill', 'cancel', 'return')), 0.00)::text as sales,
+            (-coalesce(sum(l.amount) filter (where l.kind in ('expense', 'expense_undone')), 0.00))::text as expenses
+          from cash_line l where ${period}`);
+        sales = formatSignedMoney(paise(sums[0]!.sales as string));
+        expenses = formatSignedMoney(paise(sums[0]!.expenses as string));
+      }
       return {
-        lines: rows.slice(0, PAGE),
+        lines: shown.map((r) => ({ ...r, balance: balances.get(r.id) ?? null })),
         more: rows.length > PAGE,
         totalIn: formatSignedMoney(paise(totals[0]!.in as string)),
         totalOut: formatSignedMoney(paise(totals[0]!.out as string)),
+        sales,
+        expenses,
       };
     });
   });

@@ -425,3 +425,57 @@ describe('after the final review', () => {
     expect(refused(await k.owner.patch(`/bank-accounts/${id}`, { archived: true }), 'IN_USE').message).toContain('archived Second branch');
   });
 });
+
+describe('the balance of each line, and the figures of the page', () => {
+  it('gives every line the balance of its place, whatever the filter', async () => {
+    await bill(); // 500, before the first count
+    expect((await search()).lines.map((l: Body) => l.balance)).toEqual([null]);
+    await count('2000');
+    ok(await money('owner_out', '100'), 201);
+    await bill(21); // 10,500
+    ok(await money('owner_in', '30', { date: await day(1) }), 201); // dated yesterday, recorded last
+    const lines = (await search()).lines;
+    expect(lines[0].balance).toBe((await drawer()).balance);
+    expect(lines.slice(3).map((l: Body) => l.balance)).toEqual([null, null]); // the bill and the money before the start
+    for (const [i, line] of lines.entries()) {
+      const older = lines[i + 1];
+      if (older && older.balance !== null) expect(Number(line.balance)).toBeCloseTo(Number(older.balance) + Number(line.amount), 2);
+    }
+    expect((await search({ direction: 'out' })).lines.map((l: Body) => [l.kind, l.balance])).toEqual([['owner_out', lines[1].balance]]);
+    expect((await search({ before: lines[1].id })).lines.map((l: Body) => l.balance)).toEqual(lines.slice(2).map((l: Body) => l.balance));
+  });
+
+  it("gives an account's balance only with cashbook.bank", async () => {
+    ok(await k.owner.post(`/cashbook/banks/${bank}/checks`, { requestKey: randomUUID(), shown: '1200' }, k.at()), 201);
+    ok(await move(till(), toBank(), '300'), 201);
+    const se = await k.secondBranch();
+    ok(await k.owner.post('/cashbook/money', { requestKey: randomUUID(), kind: 'owner_in', amount: '7', accountId: bank, date: await day() }, k.at(se)), 201);
+    const seen = (await search({ place: bank })).lines;
+    expect(seen.map((l: Body) => [l.kind, l.balance])).toEqual([['owner_in', '1507.00'], ['move', '1500.00'], ['start', '1200.00']]);
+    expect(seen[0].balance).toBe(await balanceOf(bank));
+    const viewer = await k.staff('viewer', ['cashbook.view']);
+    const mine = (await search({}, viewer)).lines.filter((l: Body) => l.accountId === bank);
+    expect(mine.map((l: Body) => [l.kind, l.balance])).toEqual([['move', null]]);
+  });
+
+  it('sums sales and expenses of the dates, not of the other filters', async () => {
+    await bill(1, { cash: '300.00', upi: '200.00' });
+    const gone = await bill(1, { upi: '500.00' });
+    const seen = ok(await k.owner.get(`/bills/${gone.id}/cancel`, k.at()));
+    ok(await k.owner.post(`/bills/${gone.id}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'give_back', method: 'upi', seenGiveBack: seen.giveBack }, k.at()));
+    const category = (await q("select id from expense_category where name = 'Other'"))[0]!.id;
+    const d = await day();
+    ok(await k.owner.post('/expenses', { requestKey: randomUUID(), categoryId: category, costDate: d, amount: '75', gst: null, payee: 'Tea', pay: { date: d, parts: [{ way: 'cash', accountId: null, amount: '75' }] } }, k.at()), 201);
+    ok(await money('owner_in', '40'), 201);
+
+    expect([(await search()).sales, (await search()).expenses]).toEqual(['500.00', '75.00']);
+    expect((await search({ kinds: ['owner_in'], place: 'drawer', direction: 'in' })).sales).toBe('500.00');
+    expect([(await search({ to: await day(1) })).sales, (await search({ to: await day(1) })).expenses]).toEqual(['0.00', '0.00']);
+    expect((await search({ from: await day() })).sales).toBe('500.00');
+    expect((await search({}, k.owner, await k.secondBranch())).sales).toBe('0.00');
+    const viewer = await k.staff('viewer', ['cashbook.view']);
+    expect([(await search({}, viewer)).sales, (await search({}, viewer)).expenses]).toEqual(['500.00', '75.00']);
+    const banker = await k.staff('banker', ['cashbook.bank']);
+    expect([(await search({}, banker)).sales, (await search({}, banker)).expenses]).toEqual([null, null]);
+  });
+});

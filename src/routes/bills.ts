@@ -71,7 +71,7 @@ async function searchBills(tx: Tx, shopId: string, branches: string[], q: BillSe
       to_char(page.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as at, page.branch_id, br.name as branch_name,
       page.customer_name, page.customer_phone, page.total::text as total, coalesce(p.amount, 0)::text as udhaar,
       page.cancelled_at is not null as cancelled, page.actor_name,
-      array(select w.method::text from bill_payment w where w.shop_id = page.shop_id and w.bill_id = page.id and w.amount > 0
+      array(select w.method::text from bill_payment w where w.shop_id = page.shop_id and w.bill_id = page.id
         order by array_position(array['cash', 'upi', 'card', 'udhaar', 'credit', 'exchange'], w.method::text)) as paid_by
     from page
     join branch br on br.shop_id = page.shop_id and br.id = page.branch_id
@@ -110,39 +110,62 @@ async function staffOf(tx: Tx, shopId: string, branchId: string) {
 type Way = 'cash' | 'upi' | 'card';
 const WAYS: Way[] = ['cash', 'upi', 'card'];
 
-// The day's money in this branch, by the shop's date. A payment reversed counts against the branch that took it.
-// ponytail: reads the branch's bills and the shop's entries of one day without a date index; add one if it gets slow.
-async function daySummary(tx: Tx, shopId: string, branchId: string, date: string) {
-  const [s] = await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId));
-  const mine = sql`b.shop_id = ${shopId}::uuid and b.branch_id = ${branchId}::uuid`;
-  const cancelledThatDay = sql`(b.cancelled_at at time zone ${s!.timezone})::date = ${date}::date`;
-  const { rows: sums } = await tx.execute(sql`
+const mineIn = (shopId: string, branchId: string) => sql`b.shop_id = ${shopId}::uuid and b.branch_id = ${branchId}::uuid`;
+const cancelDayIn = (timezone: string) => sql`(b.cancelled_at at time zone ${timezone})::date`;
+
+// The money that moved in this branch from `from` to `to`, by the shop's date: the one rule of the day's totals and of
+// the seven days. A payment reversed counts against the branch that took it.
+// ponytail: reads the branch's bills and the shop's entries without a date index; add one if it gets slow.
+async function moneyOf(tx: Tx, shopId: string, branchId: string, timezone: string, from: string, to: string) {
+  const mine = mineIn(shopId, branchId);
+  const cancelDay = cancelDayIn(timezone);
+  const within = (day: SQL) => sql`${day} between ${from}::date and ${to}::date`;
+  const { rows } = await tx.execute(sql`
     -- Udhaar of an exchange's bill is only newly given above what its return took off the old one.
-    select 'bill' as what, p.method,
+    select 'bill' as what, p.method, b.bill_date::text as day,
         sum(case when p.method = 'udhaar' then greatest(p.amount - coalesce(t.lowered, 0), 0) else p.amount end)::text as amount
       from bill b join bill_payment p on p.shop_id = b.shop_id and p.bill_id = b.id
       left join bill_return t on t.shop_id = b.shop_id and t.id = b.exchange_return_id
-      where ${mine} and b.bill_date = ${date}::date group by p.method
+      where ${mine} and ${within(sql`b.bill_date`)} group by p.method, b.bill_date
     union all
-    select case when ${noCashBack(shopId, sql`b.id`)} then 'wrong' else 'returned' end, b.returned_method, sum(b.returned_amount)::text
-      from bill b where ${mine} and ${cancelledThatDay} and b.returned_method is not null group by 1, 2
+    select case when ${noCashBack(shopId, sql`b.id`)} then 'wrong' else 'returned' end, b.returned_method, ${cancelDay}::text, sum(b.returned_amount)::text
+      from bill b where ${mine} and ${within(cancelDay)} and b.returned_method is not null group by 1, 2, 3
     union all
     -- Money of returns and exchanges is on their slips; their account entries name a bill, so 'handed' leaves them out.
-    select 'slip', r.given_method, sum(r.given)::text from bill_return r
-      where r.shop_id = ${shopId}::uuid and r.branch_id = ${branchId}::uuid and r.return_date = ${date}::date and r.given_method is not null
-      group by r.given_method
+    select 'slip', r.given_method, r.return_date::text, sum(r.given)::text from bill_return r
+      where r.shop_id = ${shopId}::uuid and r.branch_id = ${branchId}::uuid and ${within(sql`r.return_date`)} and r.given_method is not null
+      group by r.given_method, r.return_date
     union all
-    select 'received', e.method, sum(-e.amount)::text from customer_entry e
-      where e.shop_id = ${shopId}::uuid and e.branch_id = ${branchId}::uuid and e.on_date = ${date}::date and e.type = 'payment' group by e.method
+    select 'received', e.method, e.on_date::text, sum(-e.amount)::text from customer_entry e
+      where e.shop_id = ${shopId}::uuid and e.branch_id = ${branchId}::uuid and ${within(sql`e.on_date`)} and e.type = 'payment' group by e.method, e.on_date
     union all
-    select 'reversed', x.method, sum(e.amount)::text
+    select 'reversed', x.method, e.on_date::text, sum(e.amount)::text
       from customer_entry e join customer_entry x on x.shop_id = e.shop_id and x.id = e.reverses and x.type = 'payment'
-      where e.shop_id = ${shopId}::uuid and x.branch_id = ${branchId}::uuid and e.on_date = ${date}::date and e.type = 'reversal' group by x.method
+      where e.shop_id = ${shopId}::uuid and x.branch_id = ${branchId}::uuid and ${within(sql`e.on_date`)} and e.type = 'reversal' group by x.method, e.on_date
     union all
     -- A refund with a bill is part of that bill's returned amount.
-    select 'handed', e.method, sum(e.amount)::text from customer_entry e
-      where e.shop_id = ${shopId}::uuid and e.branch_id = ${branchId}::uuid and e.on_date = ${date}::date and e.type = 'refund' and e.bill_id is null
-      group by e.method`);
+    select 'handed', e.method, e.on_date::text, sum(e.amount)::text from customer_entry e
+      where e.shop_id = ${shopId}::uuid and e.branch_id = ${branchId}::uuid and ${within(sql`e.on_date`)} and e.type = 'refund' and e.bill_id is null
+      group by e.method, e.on_date`);
+  // One day's amount of a kind of movement; `net` is what came in less what went out, one way.
+  return (day: string) => {
+    const of = (what: string, method: string) => parseMoney((rows.find((r) => r.day === day && r.what === what && r.method === method)?.amount as string | undefined) ?? '0');
+    const net = (w: Way) => of('bill', w) + of('received', w) - of('reversed', w) - of('returned', w) - of('wrong', w) - of('handed', w) - of('slip', w);
+    return { of, net, taken: formatSignedMoney(WAYS.reduce((sum, w) => sum + net(w), 0n)) };
+  };
+}
+
+async function timezoneOf(tx: Tx, shopId: string) {
+  const [s] = await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId));
+  return s!.timezone;
+}
+
+// The day's money and bills in this branch.
+async function daySummary(tx: Tx, shopId: string, branchId: string, date: string) {
+  const timezone = await timezoneOf(tx, shopId);
+  const { of, net, taken } = (await moneyOf(tx, shopId, branchId, timezone, date, date))(date);
+  const mine = mineIn(shopId, branchId);
+  const cancelledThatDay = sql`${cancelDayIn(timezone)} = ${date}::date`;
   const [counts] = (
     await tx.execute(sql`
       select count(*) filter (where b.bill_date = ${date}::date)::int as bills,
@@ -151,7 +174,6 @@ async function daySummary(tx: Tx, shopId: string, branchId: string, date: string
       from bill b where ${mine}`)
   ).rows;
 
-  const of = (what: string, method: string) => parseMoney((sums.find((r) => r.what === what && r.method === method)?.amount as string | undefined) ?? '0');
   const byWay = (value: (way: Way) => bigint) => Object.fromEntries(WAYS.map((w) => [w, formatSignedMoney(value(w))])) as Record<Way, string>;
   return {
     date,
@@ -165,13 +187,13 @@ async function daySummary(tx: Tx, shopId: string, branchId: string, date: string
     cancelWrong: formatMoney(of('wrong', 'cash')),
     creditHandedBack: byWay((w) => of('handed', w)),
     returnsGiven: byWay((w) => of('slip', w)),
-    net: byWay((w) => of('bill', w) + of('received', w) - of('reversed', w) - of('returned', w) - of('wrong', w) - of('handed', w) - of('slip', w)),
+    net: byWay(net),
+    taken,
   };
 }
 
 // The date `days` days from a YYYY-MM-DD date, in UTC: the date has no time of day to shift.
 const shiftDate = (date: string, days: number) => new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
-const signed = (text: string) => (text.startsWith('-') ? -parseMoney(text.slice(1)) : parseMoney(text));
 
 export function billRoutes(app: App): void {
   // The active branch; a customer's bills, those of every branch the person is assigned to.
@@ -205,7 +227,6 @@ export function billRoutes(app: App): void {
     },
   );
 
-  // ponytail: seven day summaries in a row; one grouped query if it gets slow.
   app.get(
     '/bills/week',
     { config: { access: 'shop', branch: true }, schema: { querystring: daySummaryQuery, response: { 200: weekSummaryResponse } } },
@@ -216,12 +237,9 @@ export function billRoutes(app: App): void {
       const end = req.query.date;
       return withShop(shopId, async (tx) => {
         await planWholeShop(tx);
-        const days: { date: string; taken: string }[] = [];
-        for (let back = 6; back >= 0; back--) {
-          const date = shiftDate(end, -back);
-          const { net } = await daySummary(tx, shopId, branchId, date);
-          days.push({ date, taken: formatSignedMoney(signed(net.cash) + signed(net.upi) + signed(net.card)) });
-        }
+        const dates = [6, 5, 4, 3, 2, 1, 0].map((back) => shiftDate(end, -back));
+        const money = await moneyOf(tx, shopId, branchId, await timezoneOf(tx, shopId), dates[0]!, end);
+        const days = dates.map((date) => ({ date, taken: money(date).taken }));
         return { days };
       });
     },

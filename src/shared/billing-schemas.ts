@@ -272,6 +272,7 @@ export const daySummaryResponse = z.object({
   returnsGiven: byWay, // handed back on the returns and exchanges of that day
   // billPayments + udhaarReceived - udhaarReversed - cancelReturns - cancelWrong - creditHandedBack - returnsGiven; may be below zero
   net: byWay,
+  taken: z.string(), // net cash, UPI and card together, signed: the figure of the day's bar
 });
 
 export const cancelPreview = z.object({

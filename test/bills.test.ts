@@ -221,6 +221,7 @@ describe("the day's totals", () => {
       creditHandedBack: { cash: '0.00', upi: '0.00', card: '30.00' },
       returnsGiven: { cash: '0.00', upi: '0.00', card: '0.00' },
       net: { cash: '98.00', upi: '-80.00', card: '70.00' },
+      taken: '88.00',
     });
     // Yesterday is as it was: the cancel and the reversal of today are not in it.
     expect(await summary(daysAgo(1))).toEqual({
@@ -236,6 +237,7 @@ describe("the day's totals", () => {
       creditHandedBack: none,
       returnsGiven: none,
       net: { cash: '1000.00', upi: '0.00', card: '0.00' },
+      taken: '1000.00',
     });
   });
 
@@ -326,6 +328,30 @@ describe('the seven days to a date', () => {
     for (const d of days) expect(d.taken).toBe(await takenOf(d.date));
     // The other branch's 900 sold today is its own: it is in its week and not in this one.
     expect((await week(today(), k.owner, se)).days[6].taken).toBe('900.00');
+  });
+
+  it("gives the day summary the same figure as the day's bar, whatever moved that day", async () => {
+    const rope = await k.item('Rope', { price: '100', stock: '500' });
+    // Yesterday: a cash bill of 200 and one of 400.
+    const old = await k.make([k.line(rope, { qty: '2' })]);
+    const returned = await k.make([k.line(rope, { qty: '4' })]);
+    await backdate(old.id, 1);
+    await backdate(returned.id, 1);
+    // Today: 500 sold, 300 on udhaar of which 50 is paid, 100 returned from the one and the other cancelled.
+    await k.make([k.line(rope, { qty: '5' })]);
+    const udhaar = await k.make([k.line(rope, { qty: '3' })], { customer: k.person(), pay: { udhaar: '300' } });
+    await k.pay(udhaar.customer.id, '50', 'cash');
+    const state = ok(await k.owner.get(`/bills/${returned.id}/return`, k.at()));
+    ok(await k.owner.post(`/bills/${returned.id}/returns`, {
+      requestKey: randomUUID(), lines: [{ lineNo: 1, qty: '1', sellable: true }], reason: '', give: 'money', method: 'cash', outsideRules: false,
+      seen: { value: '100.00', lowered: '0.00', give: '100.00', returns: state.returns.length },
+    }, k.at()), 201);
+    await cancel(old.id);
+
+    const summary = ok(await k.owner.get(`/bills/summary?date=${today()}`, k.at()));
+    expect(summary.taken).toBe('250.00');
+    const { days } = await week();
+    expect(days.slice(5).map((d: Body) => d.taken)).toEqual(['600.00', summary.taken]);
   });
 
   it('needs bill.history', async () => {
