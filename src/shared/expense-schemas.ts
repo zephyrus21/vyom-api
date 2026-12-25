@@ -1,6 +1,7 @@
 // Bodies and answers of expenses and their categories. Money is decimal text; the shop and branch never come from a body.
 import { z } from "zod";
 import { cashBack } from "./bill-schemas.ts";
+import { seenCount } from "./cashbook-schemas.ts";
 import { date, money, positiveMoney, requestId } from "./product-schemas.ts";
 
 export const EXPENSE_WAYS = ["cash", "upi", "card", "transfer", "cheque"] as const;
@@ -33,6 +34,7 @@ export const expensePayment = z.strictObject({
     .refine((parts) => parts.every((p) => p.way !== "cash" || p.accountId === null), "Cash comes from the drawer, not an account."),
   // When the cash moved, where there is a cash part: since the last count (the default) or before it.
   cash: z.enum(["now", "before"]).optional(),
+  lastCountAt: seenCount,
 });
 export type ExpensePaymentBody = z.infer<typeof expensePayment>;
 
@@ -122,6 +124,10 @@ export type ExpenseDetail = z.infer<typeof expenseDetail>;
 // After a save: another expense with the same bill number for the same person, as a warning. null: none.
 export const expenseSaved = expenseDetail.extend({ sameBill: z.object({ id: z.uuid(), number: z.string() }).nullable() });
 export type ExpenseSaved = z.infer<typeof expenseSaved>;
+
+// After recording and after approving: `belowZero` as in writtenResponse.
+export const expenseCreated = expenseSaved.extend({ belowZero: z.boolean() });
+export const expensePaid = expenseDetail.extend({ belowZero: z.boolean() });
 
 export const expenseSearchResponse = z.object({
   items: z.array(expenseRow),

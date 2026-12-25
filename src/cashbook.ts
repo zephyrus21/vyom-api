@@ -5,10 +5,12 @@
 import { randomUUID } from 'node:crypto';
 import { and, asc, eq, isNotNull, or, sql, type SQL } from 'drizzle-orm';
 import type { Tx } from './db/client.ts';
-import { bill, branch, cashLine, customerEntry } from './db/schema.ts';
-import type { LineKind } from './shared/cashbook.ts';
+import { bill, branch, cashLine, customerEntry, shop } from './db/schema.ts';
+import { balanceOfDrawer, DAYS_BACK, type LineKind } from './shared/cashbook.ts';
 import { formatSignedMoney } from './shared/decimal.ts';
 import { AppError } from './shared/errors.ts';
+import { hasPermission, type Access } from './shared/permissions.ts';
+import { todayIn } from './shared/stock-rules.ts';
 import { paise } from './customers.ts';
 
 export type Way = 'cash' | 'upi' | 'card' | 'transfer' | 'cheque';
@@ -25,7 +27,7 @@ export type NewLine = {
   source: Source;
   covered?: boolean; // cash that an earlier count already covered
 };
-export type Drawer = { counts: number; lastCountAt: string | null; archived: boolean };
+export type Drawer = { branchId: string; branchName: string; counts: number; lastCountAt: string | null; archived: boolean };
 
 // The drawers each transaction has locked, as they were once the lock was held.
 const locked = new WeakMap<Tx, Map<string, Drawer>>();
@@ -51,10 +53,10 @@ export async function lockDrawers(tx: Tx, shopId: string, branchIds: string[]): 
     }
     // A statement of its own: its snapshot is taken with the lock held, so it sees a count that was waited for.
     const { rows } = await tx.execute(sql`
-      select b.id, b.archived_at is not null as archived, count(c.no)::int as counts, ${utc(sql`max(c.created_at)`)} as last
+      select b.id, b.name, b.archived_at is not null as archived, count(c.no)::int as counts, ${utc(sql`max(c.created_at)`)} as last
       from branch b left join cash_count c on c.shop_id = b.shop_id and c.branch_id = b.id
       where b.shop_id = ${shopId}::uuid and b.id in (${list}) group by b.id`);
-    for (const r of rows) held.set(r.id as string, { counts: r.counts as number, lastCountAt: r.last as string | null, archived: r.archived as boolean });
+    for (const r of rows) held.set(r.id as string, { branchId: r.id as string, branchName: r.name as string, counts: r.counts as number, lastCountAt: r.last as string | null, archived: r.archived as boolean });
   }
   return new Map(branchIds.map((id) => [id, held.get(id)!]));
 }
@@ -66,8 +68,73 @@ export const isCovered = (drawer: Drawer, covered: boolean | undefined): boolean
 export const unchangedNote = (drawer: Drawer | null, covered: boolean | undefined): string =>
   drawer && isCovered(drawer, covered) ? ` ${drawer.archived ? 'The branch is archived' : 'Entered wrong'}: the drawer's balance is unchanged.` : '';
 
-/** Writes the lines, in their order. Nothing of 0; a covered cash line gets its opposite, "already counted". */
-export async function postLines(tx: Tx, a: { shopId: string; actor: { id: string; name: string } }, lines: NewLine[]): Promise<void> {
+// The answer to when the cash moved is about one drawer, which need not be the active branch's: it is named.
+const askCash = ({ lastCountAt, branchId, branchName }: Drawer) => new AppError('CASH_QUESTION', undefined, { lastCountAt, branchId, branchName });
+
+/** A bill cancelled as "entered wrong": its cash was never handed back, as the line covering the cancel's cash line says. */
+export const noCashBack = (shopId: string, billId: SQL): SQL<boolean> => sql<boolean>`exists (select 1 from cash_line c
+  join cash_line l on l.shop_id = c.shop_id and l.id = c.covers where c.shop_id = ${shopId}::uuid and l.bill_id = ${billId} and l.kind = 'cancel')`;
+
+/**
+ * A form says which count it saw (`seen`: null for never counted; left out, nothing is asked). Once the drawer has been
+ * counted again, when the cash moved has to be answered for that count. Throws CASH_QUESTION { lastCountAt, branchId, branchName }.
+ */
+export function checkSeenCount(drawer: Drawer, seen: string | null | undefined): void {
+  if (seen === undefined || drawer.archived || seen === drawer.lastCountAt) return;
+  throw askCash(drawer);
+}
+
+export async function shopToday(tx: Tx, shopId: string): Promise<string> {
+  const [s] = await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId));
+  return todayIn(s!.timezone);
+}
+
+/** The day money moved, for an entry made by hand: today or up to DAYS_BACK days back. */
+export function checkDay(today: string, day: string): void {
+  const back = (Date.parse(today) - Date.parse(day)) / 86_400_000;
+  if (back < 0 || back > DAYS_BACK) throw new AppError('VALIDATION', `For the day the money moved, choose today or a day in the last ${DAYS_BACK} days.`);
+}
+
+export async function accountBalance(tx: Tx, shopId: string, accountId: string): Promise<bigint> {
+  const [row] = await tx
+    .select({ sum: sql<string>`coalesce(sum(${cashLine.amount}), 0)::text` })
+    .from(cashLine)
+    .where(and(eq(cashLine.shopId, shopId), eq(cashLine.accountId, accountId)));
+  return paise(row!.sum);
+}
+
+// The drawer by the book: what the last count found and the open period. Null before the first count. One statement, so
+// that a count saved meanwhile cannot fall between its parts.
+export async function drawerNow(tx: Tx, shopId: string, branchId: string) {
+  const { rows } = await tx.execute(sql`
+    with last as (select no, counted, created_at from cash_count where shop_id = ${shopId}::uuid and branch_id = ${branchId}::uuid order by no desc limit 1)
+    select last.counted::text as start, ${utc(sql`last.created_at`)} as since, l.kind, sum(l.amount)::text as amount
+    from last left join cash_line l on l.shop_id = ${shopId}::uuid and l.branch_id = ${branchId}::uuid and l.account_id is null and l.period = last.no
+      -- A cancel entered wrong gave nothing back: it and its "already counted" line are not money moved.
+      and not exists (select 1 from cash_line c where c.shop_id = l.shop_id and ((l.kind = 'cancel' and c.covers = l.id) or (c.id = l.covers and c.kind = 'cancel')))
+    group by last.counted, last.created_at, l.kind, sign(l.amount)
+    order by l.kind, sign(l.amount) desc`);
+  if (rows.length === 0) return null;
+  const sums = (rows as Record<string, any>[]).filter((r) => r.kind !== null).map((r) => ({ kind: r.kind as LineKind, amount: r.amount as string }));
+  const start = rows[0]!.start as string;
+  const moved = sums.reduce((sum, s) => sum + paise(s.amount), 0n);
+  return { since: rows[0]!.since as string, start, sums, balance: formatSignedMoney(balanceOfDrawer(paise(start), moved)) };
+}
+
+/** Whether a drawer or account this person may see the balance of is now below zero. A drawer never counted has none. */
+export async function belowZero(tx: Tx, user: Access, shopId: string, places: { branchId: string; accountId: string | null }[]): Promise<boolean> {
+  for (const p of places) {
+    if (p.accountId === null) {
+      if (!hasPermission(user, 'cashbook.view')) continue;
+      const drawer = await drawerNow(tx, shopId, p.branchId);
+      if (drawer && paise(drawer.balance) < 0n) return true;
+    } else if (hasPermission(user, 'cashbook.bank') && (await accountBalance(tx, shopId, p.accountId)) < 0n) return true;
+  }
+  return false;
+}
+
+/** Writes the lines, in their order, and returns their ids. Nothing of 0; a covered cash line gets its opposite, "already counted". */
+export async function postLines(tx: Tx, a: { shopId: string; actor: { id: string; name: string } }, lines: NewLine[]): Promise<string[]> {
   const rows = lines
     .filter((l) => l.amount !== 0n)
     .flatMap((l) => {
@@ -96,6 +163,7 @@ export async function postLines(tx: Tx, a: { shopId: string; actor: { id: string
         : [row];
     });
   if (rows.length > 0) await tx.insert(cashLine).values(rows);
+  return rows.map((r) => r.id);
 }
 
 function of(s: Source): SQL {
@@ -142,7 +210,7 @@ async function madeAt(tx: Tx, s: Source): Promise<string | undefined> {
  * balance. Nothing is asked where the drawer was never counted or is archived (postLines covers every line there), where
  * the original's cash still moves the open period's balance, or where it has no cash and was recorded after the last
  * count. Otherwise a count covered it, or it was itself "already counted": the answer is needed.
- * Throws CASH_QUESTION { lastCountAt }.
+ * Throws CASH_QUESTION { lastCountAt, branchId, branchName }.
  */
 export async function coverOfUndo(tx: Tx, drawer: Drawer, original: Source | null, answer: 'now' | 'wrong' | undefined): Promise<boolean> {
   if (drawer.counts === 0 || drawer.archived) return false;
@@ -158,6 +226,6 @@ export async function coverOfUndo(tx: Tx, drawer: Drawer, original: Source | nul
       if (at !== undefined && at > drawer.lastCountAt!) return false;
     }
   }
-  if (answer === undefined) throw new AppError('CASH_QUESTION', undefined, { lastCountAt: drawer.lastCountAt });
+  if (answer === undefined) throw askCash(drawer);
   return answer === 'wrong';
 }

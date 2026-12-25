@@ -5,7 +5,7 @@ import { buildApp, type App } from '../src/app.ts';
 import { closeDb } from '../src/db/client.ts';
 import { billShop, ok, q, refused, type Body, type Kit } from './bill-kit.ts';
 import { allLines, countDrawer, inDrawer } from './cash-kit.ts';
-import type { Client } from './helpers.ts';
+import { holdTransaction, loginAs, seedShop, untilBlocked, type Client } from './helpers.ts';
 
 let app: App;
 beforeAll(async () => {
@@ -154,6 +154,18 @@ describe('recording and deciding', () => {
     expect(await q('select 1 from cash_line')).toEqual([]);
   });
 
+  it('keeps a closed branch for the Owner: no one else records, pays, refuses or cancels there', async () => {
+    const e = await record({}, cashier);
+    const done = await record({ pay: await paid('50') });
+    const boss = await k.staff('boss', ['expense.create', 'expense.pay', 'expense.cancel']);
+    await q('update branch set is_open = false');
+    refused(await boss.post('/expenses', await form(), k.at()), 'BRANCH_CLOSED');
+    refused(await send(e, 'pay', { pay: await paid('50') }, boss), 'BRANCH_CLOSED');
+    refused(await send(e, 'refuse', {}, boss), 'BRANCH_CLOSED');
+    refused(await send(done, 'cancel', {}, boss), 'BRANCH_CLOSED');
+    ok(await send(done, 'cancel'));
+  });
+
   it('answers a repeat once, and lets only one of two people pay', async () => {
     const body = await form('50', { pay: await paid('50') });
     const [a, b] = [ok(await k.owner.post('/expenses', body, k.at()), 201), ok(await k.owner.post('/expenses', body, k.at()), 201)];
@@ -262,5 +274,92 @@ describe('categories', () => {
     const list = ok(await cashier.get('/expense-categories')).items;
     expect(list.at(-1)).toEqual({ id, name: 'Blooms', archived: true });
     refused(await k.owner.post('/expenses', await form('5', { categoryId: id }), k.at()), 'VALIDATION');
+  });
+});
+
+describe('after the final review', () => {
+  it('warns when more goes out than the drawer has, only those who see it', async () => {
+    await counted(1000n);
+    const big = await record({ pay: await paid('50') });
+    expect(big.belowZero).toBe(true);
+    const taken = await record({ pay: await paid('50') }, cashier);
+    expect(taken.belowZero).toBe(false);
+    expect(ok(await send(taken, 'pay')).belowZero).toBe(false); // nothing goes out at approval
+    const waiting = await record({}, cashier);
+    expect(ok(await send(waiting, 'pay', { pay: await paid('50') })).belowZero).toBe(true);
+    const payer = await k.staff('payer', ['expense.create', 'expense.pay']);
+    expect((await record({ pay: await paid('1') }, payer, '1')).belowZero).toBe(false);
+  });
+
+  it('asks again when the drawer was counted after the form was opened', async () => {
+    await counted(100000n);
+    const stale = { lastCountAt: null };
+    const body = await form('50', { pay: await paid('50', stale) });
+    const asked = refused(await k.owner.post('/expenses', body, k.at()), 'CASH_QUESTION');
+    expect(await q('select 1 from expense')).toEqual([]);
+    const { lastCountAt } = asked.details;
+    ok(await k.owner.post('/expenses', { ...body, pay: await paid('50', { lastCountAt, cash: 'before' }) }, k.at()), 201);
+    const e = await record({}, cashier);
+    refused(await send(e, 'pay', { pay: await paid('50', stale) }), 'CASH_QUESTION');
+    ok(await send(e, 'pay', { pay: await paid('50', { lastCountAt }) }));
+  });
+
+  it('cancels a paid expense of an archived branch, keeping its drawer as it was, and takes no new one', async () => {
+    const se = await k.secondBranch();
+    const at = k.at(se);
+    await countDrawer(k.shop.shopId, k.shop.ownerId, se, 5000n);
+    const e = ok(await k.owner.post('/expenses', await form('80', { pay: { date: await day(), parts: [cash('50'), { way: 'upi', accountId: null, amount: '30' }] } }), at), 201);
+    ok(await k.owner.post(`/branches/${se}/archive`, { archived: true }));
+    ok(await k.owner.get(`/expenses/${e.id}`));
+    refused(await send(e, 'cancel', {}, clerk), 'FORBIDDEN');
+    expect(ok(await send(e, 'cancel')).state).toBe('cancelled');
+    expect((await linesOf(e)).slice(2)).toEqual([
+      ['expense_undone', '50.00', 'cash', 'drawer'],
+      ['already_counted', '-50.00', 'cash', 'drawer'],
+      ['expense_undone', '30.00', 'upi', 'bank'],
+    ]);
+    expect([await inDrawer(se), await q('select 1 from cash_line where expense_id = $1 and branch_id <> $2', [e.id, se])]).toEqual(['0.00', []]);
+    refused(await k.owner.post('/expenses', await form(), at), 'BRANCH_NOT_ALLOWED');
+  });
+
+  it('opens an archived branch\'s expense to nobody else, and leaves a live branch\'s to its own', async () => {
+    const se = await k.secondBranch();
+    const e = ok(await k.owner.post('/expenses', await form('80', { pay: await paid('80') }), k.at(se)), 201);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+    expect((await k.owner.put(`/expenses/${e.id}/photos/1`, png, { 'content-type': 'image/png', ...k.at(se) })).statusCode).toBe(204);
+    const elsewhere = await k.staff('elsewhere', ['expense.view', 'expense.cancel']);
+    const own = await k.staff('own', ['expense.create'], [main(), se]);
+    await seedShop('other');
+    const stranger = await loginAs(app, 'other', 'owner');
+    const unseen = async (who: Client) => {
+      refused(await who.get(`/expenses/${e.id}`), 'NOT_FOUND');
+      refused(await who.get(`/expenses/${e.id}/photos/1`), 'NOT_FOUND');
+    };
+    // While the branch is live: its own expense is not acted on from another.
+    refused(await send(e, 'cancel'), 'NOT_FOUND');
+    for (const who of [elsewhere, own, stranger]) await unseen(who);
+    ok(await k.owner.post(`/branches/${se}/archive`, { archived: true }));
+    for (const who of [elsewhere, own, stranger]) await unseen(who);
+    refused(await send(e, 'cancel', {}, elsewhere), 'NOT_FOUND');
+    refused(await send(e, 'cancel', {}, own), 'FORBIDDEN');
+    expect((await k.owner.get(`/expenses/${e.id}/photos/1`)).statusCode).toBe(200);
+  });
+
+  it('refuses an expense that waited while its branch was archived', async () => {
+    const se = await k.secondBranch();
+    const held = await holdTransaction([
+      ['select 1 from branch where id = $1 for update', [se]],
+      ['update branch set archived_at = now() where id = $1', [se]],
+    ]);
+    const sent = k.owner.post('/expenses', await form(), k.at(se));
+    await untilBlocked(1);
+    await held.commit();
+    refused(await sent, 'BRANCH_NOT_ALLOWED');
+    expect(await q('select 1 from expense')).toEqual([]);
+  });
+
+  it('logs no "before the last count" for a drawer never counted', async () => {
+    await record({ pay: await paid('50', { cash: 'before' }) });
+    expect(await q("select 1 from activity_log where type = 'expense'")).toEqual([]);
   });
 });

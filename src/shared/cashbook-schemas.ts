@@ -28,6 +28,8 @@ export const moneyKind = z.enum(["owner_in", "loan_in", "other_in", "owner_out",
 export const MONEY_IN_KINDS: readonly string[] = ["owner_in", "loan_in", "other_in"];
 // When cash moved, asked for a drawer counted before. Left out means "now".
 export const cashWhen = z.enum(["now", "before"]);
+// The `lastCountAt` the form saw (null: never counted). Sent, a drawer counted since answers CASH_QUESTION.
+export const seenCount = z.string().max(40).nullable().optional();
 
 // ─── Lines ──────────────────────────────────────────────────────────────────
 
@@ -150,6 +152,7 @@ export const moneyBody = z.strictObject({
   date,
   note: memo("note").default(""),
   cash: cashWhen.optional(),
+  lastCountAt: seenCount,
 });
 
 export const place = z.union([z.strictObject({ branchId: z.uuid() }), z.strictObject({ accountId: z.uuid() })]);
@@ -163,6 +166,7 @@ export const moveBody = z.strictObject({
   note: memo("note").default(""),
   cashFrom: cashWhen.optional(),
   cashTo: cashWhen.optional(),
+  lastCountAt: seenCount, // of this branch's drawer
 });
 
 export const undoBody = z.strictObject({

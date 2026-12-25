@@ -210,7 +210,7 @@ export const billDetail = z.object({
   // The customer's balance just after this bill; below zero the shop holds their money. null without an account.
   balanceAfter: z.string().nullable(),
   cancelled: z
-    .object({ at: z.string(), byName: z.string(), reason: z.string(), returnedMethod: moneyMethod.nullable(), returnedAmount: z.string() })
+    .object({ at: z.string(), byName: z.string(), reason: z.string(), returnedMethod: moneyMethod.nullable(), returnedAmount: z.string(), noCash: z.boolean() })
     .nullable(),
   returns: z.array(returnRef),
   // Set on the new bill of an exchange: the return it is the exchange for.
@@ -262,9 +262,10 @@ export const daySummaryResponse = z.object({
   udhaarReceived: byWay, // payments against udhaar
   udhaarReversed: byWay, // such payments taken back that day, whenever they were made
   cancelReturns: byWay, // handed back for the cancellations of that day
+  cancelWrong: z.string(), // cash of bills cancelled that day as entered wrong: none was handed back
   creditHandedBack: byWay, // held credit handed back without a cancellation
   returnsGiven: byWay, // handed back on the returns and exchanges of that day
-  // billPayments + udhaarReceived - udhaarReversed - cancelReturns - creditHandedBack - returnsGiven; may be below zero
+  // billPayments + udhaarReceived - udhaarReversed - cancelReturns - cancelWrong - creditHandedBack - returnsGiven; may be below zero
   net: byWay,
 });
 

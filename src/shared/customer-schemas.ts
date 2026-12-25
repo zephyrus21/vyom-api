@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { cashBack, moneyMethod } from "./bill-schemas.ts";
+import { seenCount } from "./cashbook-schemas.ts";
 import { date, money, positiveMoney, requestId } from "./product-schemas.ts";
 import { address, gstin, gstStateCode } from "./schemas.ts";
 import type { EntryType } from "./udhaar.ts";
@@ -64,7 +65,7 @@ export const customerPatchBody = z.strictObject({ version: z.int().min(0), ...z.
 export const creditLimitBody = z.strictObject({ limit: money.nullable() });
 export const refundBody = z.strictObject({ requestKey: requestId, amount: positiveMoney, method: moneyMethod });
 // `cash`: whether cash was taken now (the default) or before the drawer's last count.
-export const paymentBody = refundBody.extend({ cash: z.enum(["now", "before"]).optional() });
+export const paymentBody = refundBody.extend({ cash: z.enum(["now", "before"]).optional(), lastCountAt: seenCount });
 export const openingBody = z.strictObject({ requestKey: requestId, amount: positiveMoney, date });
 export const debtWriteOffBody = z.strictObject({ requestKey: requestId, amount: positiveMoney, reason });
 export const reverseBody = z.strictObject({ requestKey: requestId, reason, cashBack: cashBack.optional() });
@@ -132,6 +133,8 @@ export const entriesResponse = z.object({
       billId: z.uuid().nullable(),
       billNumber: z.string().nullable(),
       reverses: z.uuid().nullable(),
+      // Money handed back by a cancel that was entered wrong: no cash left the drawer.
+      noCash: z.boolean(),
       // How much can still be reversed; null when nothing can, or the person may not.
       reversible: z.string().nullable(),
     }),

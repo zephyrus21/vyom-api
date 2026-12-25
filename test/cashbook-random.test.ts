@@ -1,4 +1,4 @@
-// Bills, cancels, returns, exchanges, payments, reversals, refunds, expenses and counts in two branches, eight at a time. Afterwards,
+// Bills, cancels, returns, exchanges, payments, reversals, refunds, expenses, money by hand, moves, undos and counts in two branches, eight at a time. Afterwards,
 // from the tables: every source and its lines agree in amount, way and branch; the lines of each period add up to what its
 // count found; and the money by way is what the Bills page says for the day, "already counted" lines aside.
 // Other seeds: CASH_SEED=7 pnpm vitest run test/cashbook-random.test.ts
@@ -14,7 +14,9 @@ import { exchangeForm } from './exchange-kit.ts';
 import type { Reply } from './helpers.ts';
 
 const SEED = Number(process.env.CASH_SEED ?? 20261224);
-const ROUNDS = 40;
+const ROUNDS = 260; // eight operations a round: about two thousand
+// Lines of money by hand have no other source: they are checked apart.
+const NO_SOURCE = `('start', 'count', 'already_counted', 'move', 'owner_in', 'owner_out', 'undo')`;
 
 let app: App;
 beforeAll(async () => {
@@ -48,6 +50,7 @@ describe('random money in two branches, eight at a time', () => {
 
     const rng = mulberry32(SEED);
     const [{ id: category }] = (await q("select id from expense_category where name = 'Rent'")) as [Body];
+    const [{ id: bank }] = (await q('select upi_account_id as id from branch where id = $1', [branches[0]])) as [Body];
     // Records expenses already paid from the drawer, and sees only its own.
     const cashier = await k.staff('cashier', ['expense.create'], branches);
     const int = (lo: number, hi: number) => lo + Math.floor(rng() * (hi - lo + 1));
@@ -149,11 +152,31 @@ describe('random money in two branches, eight at a time', () => {
           if (owed < 0n) allow(await k.account(who[c]!, 'refunds', { amount: money(-owed), method: way }, branch), 'refund', ['VALIDATION']);
         };
       }
-      if (r < 0.95) return () => expenseStep(branch, c, way, split, qty, share, answer, before);
+      if (r < 0.91) return () => expenseStep(branch, c, way, split, qty, share, answer, before);
+      if (r < 0.95) return () => handStep(branch, split, qty, share, answer, before);
       return async () => {
         await countDrawer(k.shop.shopId, k.shop.ownerId, branch, BigInt(counted) * 100n);
         count('count');
       };
+    };
+
+    // Money by hand, moves between the two drawers and the bank, and undoing either.
+    const handStep = async (branch: string, split: number, qty: number, share: number, answer: 'now' | 'wrong' | undefined, before: boolean) => {
+      const date = (await q("select (now() at time zone 'Asia/Kolkata')::date::text as d"))[0]!.d as string;
+      const cash = before ? 'before' : 'now';
+      const amount = String(qty * 10);
+      const send = async (url: string, body: Body, what: string, at = branch) =>
+        void allow(await k.owner.post(url, { requestKey: randomUUID(), ...body }, k.at(at)), what, ['VALIDATION', 'CASH_QUESTION']);
+      if (split === 0) return send('/cashbook/money', { kind: share % 2 ? 'owner_in' : 'owner_out', amount, accountId: share % 3 ? null : bank, date, ...(share % 3 ? { cash } : {}) }, 'money');
+      if (split < 3) {
+        const ends: Body[] = [{ branchId: branch }, share % 2 ? { accountId: bank } : { branchId: branches.find((b) => b !== branch) }];
+        if (share % 4 < 2) ends.reverse();
+        return send('/cashbook/moves', { from: ends[0], to: ends[1], amount, date, ...(ends[0]!.branchId ? { cashFrom: cash } : {}), ...(ends[1]!.branchId ? { cashTo: cash } : {}) }, 'move');
+      }
+      const rows = await q("select id, branch_id from cash_line where kind in ('move', 'owner_in', 'owner_out') order by seq desc limit 5");
+      if (rows.length === 0) return;
+      const line = rows[share % rows.length]!;
+      await send(`/cashbook/lines/${line.id}/undo`, { reason: 'x', ...(answer ? { cashBack: answer } : {}) }, 'undo', (line.branch_id as string | null) ?? branch);
     };
 
     // Record (paid, taken or waiting), then approve, refuse or cancel some earlier one.
@@ -179,7 +202,7 @@ describe('random money in two branches, eight at a time', () => {
     for (let round = 0; round < ROUNDS; round++) await Promise.all(Array.from({ length: 8 }, operation).map((op) => op()));
 
     const what = `seed ${SEED} ${JSON.stringify(ran)}`;
-    for (const kind of ['bill', 'cancel', 'return', 'exchange', 'payment', 'reversal', 'count', 'asked', 'expense', 'expense pay', 'expense refuse', 'expense cancel']) expect(ran[kind] ?? 0, `${kind} never ran, ${what}`).toBeGreaterThan(0);
+    for (const kind of ['bill', 'cancel', 'return', 'exchange', 'payment', 'reversal', 'count', 'asked', 'expense', 'expense pay', 'expense refuse', 'expense cancel', 'money', 'move', 'undo']) expect(ran[kind] ?? 0, `${kind} never ran, ${what}`).toBeGreaterThan(0);
 
     // Every source and its lines, both ways round.
     const sources = `
@@ -191,9 +214,20 @@ describe('random money in two branches, eight at a time', () => {
       union all select id, 'refund', branch_id, method, -amount from customer_entry where type = 'refund' and bill_id is null
       union all select e.id, 'expense', e.branch_id, p.way, -p.amount from expense_payment p join expense e on e.id = p.expense_id
       union all select e.id, 'expense_undone', e.branch_id, p.way, p.amount from expense_payment p join expense e on e.id = p.expense_id where e.state in ('refused', 'cancelled')`;
-    const lines = `select coalesce(bill_id, return_id, entry_id, expense_id) as source, kind, branch_id, way, amount from cash_line where kind not in ('start', 'count', 'already_counted')`;
+    const lines = `select coalesce(bill_id, return_id, entry_id, expense_id) as source, kind, branch_id, way, amount from cash_line where kind not in ${NO_SOURCE}`;
     const grouped = (from: string) => `select source, kind, branch_id, way, sum(amount) as amount from (${from}) x group by 1, 2, 3, 4`;
     expect(await q(`(${grouped(sources)} except ${grouped(lines)}) union all (${grouped(lines)} except ${grouped(sources)})`), what).toEqual([]);
+    // A move comes to nothing, and an undo takes back exactly its line.
+    expect(await q("select move_id from cash_line where kind = 'move' group by move_id having sum(amount) <> 0 or count(*) <> 2"), what).toEqual([]);
+    expect(await q(`select u.id from cash_line u join cash_line l on l.id = u.undoes
+      where u.amount <> -l.amount or u.way is distinct from l.way or u.account_id is distinct from l.account_id`), what).toEqual([]);
+    // Every balance equals its lines.
+    for (const branch of branches) {
+      const [{ n }] = (await q('select coalesce(sum(amount), 0)::text as n from cash_line where branch_id = $1 and account_id is null', [branch])) as [Body];
+      expect(paise(ok(await k.owner.get('/cashbook/drawer', k.at(branch))).balance), what).toBe(paise(n));
+    }
+    const [{ n: banked }] = (await q('select coalesce(sum(amount), 0)::text as n from cash_line where account_id = $1', [bank])) as [Body];
+    expect(paise(ok(await k.owner.get('/cashbook/banks', k.at())).accounts.find((a: Body) => a.id === bank).balance), what).toBe(paise(banked));
     // An "already counted" line takes its line back out of the same drawer and period.
     expect(await q(`select c.id from cash_line c join cash_line l on l.id = c.covers
       where c.amount <> -l.amount or c.branch_id <> l.branch_id or c.period is distinct from l.period or c.account_id is not null`), what).toEqual([]);
@@ -213,9 +247,9 @@ describe('random money in two branches, eight at a time', () => {
       const summary = ok(await k.owner.get(`/bills/summary?date=${date}`, k.at(branch)));
       for (const way of WAYS) {
         const [{ n }] = (await q(`select coalesce(sum(amount), 0)::text as n from cash_line where branch_id = $1 and way = $2
-          and kind not in ('start', 'count', 'already_counted', 'expense', 'expense_undone')`, [branch, way])) as [Body];
+          and kind not in ${NO_SOURCE} and kind not in ('expense', 'expense_undone')`, [branch, way])) as [Body];
         expect(paise(n), `${way} of ${branch}, ${what}`).toBe(paise(summary.net[way]));
       }
     }
-  }, 180_000);
+  }, ROUNDS * 4_500);
 });

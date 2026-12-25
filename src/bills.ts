@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { nextNumber, numberBranch, type NumberBranch } from './bill-number.ts';
-import { lockDrawers, postLines } from './cashbook.ts';
+import { lockDrawers, noCashBack, postLines } from './cashbook.ts';
 import { addEntry, balanceOf, entriesOf, findOrCreateCustomer, paise } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { bill, billLine, billPayment, billReturn, billReturnLine, branch, customer, shop, shopSettings } from './db/schema.ts';
@@ -516,6 +516,7 @@ export async function billDetailOf(tx: Tx, shopId: string, billId: string): Prom
     .innerJoin(shopSettings, eq(shopSettings.shopId, shop.id))
     .where(eq(shop.id, shopId));
 
+  const noCash = b.cancelledAt !== null && (await tx.execute(sql`select ${noCashBack(shopId, sql`${billId}::uuid`)} as yes`)).rows[0]!.yes === true;
   const returns = await tx
     .select({ id: billReturn.id, number: billReturn.number, date: billReturn.returnDate, value: billReturn.value })
     .from(billReturn)
@@ -599,6 +600,7 @@ export async function billDetailOf(tx: Tx, shopId: string, billId: string): Prom
             reason: b.cancelledReason ?? '',
             returnedMethod: b.returnedMethod as 'cash' | 'upi' | 'card' | null,
             returnedAmount: money(b.returnedAmount),
+            noCash,
           },
     returns: returns.map((r) => ({ ...r, value: money(r.value) })),
     exchangeOf: exchanged ?? null,

@@ -6,7 +6,8 @@ import { requirePermission } from '../auth/guard.ts';
 import { adminWrite } from '../auth/shop-write.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
-import { branch, cashLine, moneyAccount, shopSettings } from '../db/schema.ts';
+import { accountBalance } from '../cashbook.ts';
+import { branch, moneyAccount, shopSettings } from '../db/schema.ts';
 import { accountBody, accountPatchBody, bankAccountsResponse } from '../shared/cashbook-schemas.ts';
 import { idResponse } from '../shared/schemas.ts';
 import { formatMoney, formatQty, parseMoney, parseQty } from '../shared/decimal.ts';
@@ -90,13 +91,18 @@ const nameTaken = (error: unknown): unknown => (uniqueViolation(error) === 'mone
 
 // Put away only once no branch uses it and nothing is left in it. The message names no amount: this needs no cashbook.bank.
 async function checkAccountDone(tx: Tx, shopId: string, id: string): Promise<void> {
-  const [used] = await tx.select({ id: branch.id }).from(branch).where(and(eq(branch.shopId, shopId), or(eq(branch.upiAccountId, id), eq(branch.cardAccountId, id)))).limit(1);
-  if (used) throw new AppError('IN_USE', 'A branch still uses this account. Choose another account for its UPI and card money first.');
-  const [left] = await tx
-    .select({ sum: sql<string>`coalesce(sum(${cashLine.amount}), 0)::text` })
-    .from(cashLine)
-    .where(and(eq(cashLine.shopId, shopId), eq(cashLine.accountId, id)));
-  if (Number(left!.sum) !== 0) throw new AppError('IN_USE', 'This account still has money in it. Move the money out first.');
+  // A live branch first: an archived one has to be restored before its accounts can change.
+  const [used] = await tx
+    .select({ name: branch.name, archivedAt: branch.archivedAt })
+    .from(branch)
+    .where(and(eq(branch.shopId, shopId), or(eq(branch.upiAccountId, id), eq(branch.cardAccountId, id))))
+    .orderBy(sql`${branch.archivedAt} is not null`, asc(branch.createdAt))
+    .limit(1);
+  if (used) {
+    const [which, next] = used.archivedAt === null ? ['', 'Choose'] : ['archived ', 'Restore it, then choose'];
+    throw new AppError('IN_USE', `The ${which}${used.name} branch still uses this account. ${next} another account for its UPI and card money first.`);
+  }
+  if ((await accountBalance(tx, shopId, id)) !== 0n) throw new AppError('IN_USE', 'This account still has money in it. Move the money out first.');
 }
 
 function bankAccountRoutes(app: App): void {

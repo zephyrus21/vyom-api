@@ -724,10 +724,52 @@ describe('a short day of selling in every kind of shop', () => {
       udhaarReceived: ways('120.00'),
       udhaarReversed: ways('0.00'),
       cancelReturns: ways('300.00'),
+      cancelWrong: '0.00',
       creditHandedBack: ways('0.00'),
       returnsGiven: ways('0.00'),
       net: ways(services ? '670.00' : '320.00', '440.00', '300.00'),
     });
+  }, 30_000);
+});
+
+// Where the money of a day is, the same in every kind of shop: the drawer's two counts, the lines in between, and the bank.
+describe('the cash book in every kind of shop', () => {
+  it.each(STARTER_KEYS)('starter "%s": sale, return, udhaar, expense, move, count, bank check and second count', async (key) => {
+    const s = await start('any-cash', key);
+    const pcs = await unitId(s, 'pcs');
+    const item = await detail(s, await newProduct(s, { name: 'Item', unitId: pcs, gstRate: '0', variants: [variant([], '200', { openingQty: '10' })] }));
+    const get = async (url: string): Promise<Json> => body(await s.c.get(url, at(s)), 200);
+    const post = async (url: string, payload: Json, status = 201): Promise<Json> => body(await s.c.post(url, { requestKey: randomUUID(), ...payload }, at(s)), status);
+    const count = async (counted: string) => post('/cashbook/counts', { counted, openedAt: (await get('/cashbook/here')).now });
+    const date = today();
+    const sell = (qty: string, total: string, payments: Json, customer: Json | null = null) =>
+      post('/bills', {
+        kind: 'normal', lines: [{ variantId: vid(item), inPieces: false, qty, discount: null, seen: { price: '200', gstRate: '0' } }],
+        discount: null, customer, payments, seenTotal: total, seen: { pricesIncludeGst: true, roundBills: true },
+      });
+
+    expect((await count('1000')).expected).toBeNull();
+    // Cash 400; then 600 as cash 100, UPI 200 and udhaar 300; 1 of the first comes back for 200; 100 of the udhaar is paid.
+    const first = await sell('2', '400', { cash: '400' });
+    const split = await sell('3', '600', { cash: '100', upi: '200', udhaar: '300' }, { phone: '9876543210', name: 'Asha', gstin: '', placeOfSupply: '', address: '' });
+    await post(`/bills/${first.id}/returns`, { lines: [{ lineNo: 1, qty: '1', sellable: true }], give: 'money', method: 'cash', outsideRules: false, seen: { value: '200', lowered: '0', give: '200', returns: 0 } });
+    await post(`/customers/${split.customer.id}/payments`, { amount: '100', method: 'cash' }, 200);
+    const category = (await get('/expense-categories')).items[0].id;
+    await post('/expenses', { categoryId: category, costDate: date, amount: '50', gst: null, pay: { date, parts: [{ way: 'cash', accountId: null, amount: '50' }] } });
+    const bank = (await get('/cashbook/here')).upiAccountId;
+    await post('/cashbook/moves', { from: { branchId: s.branch }, to: { accountId: bank }, amount: '500', date });
+
+    // 1000 + 400 + 100 - 200 + 100 - 50 - 500 = 850.
+    const counted = await count('800');
+    expect([counted.expected, counted.difference]).toEqual(['850.00', '-50.00']);
+    // The book has 200 by UPI and 500 moved in. The first check starts at what the bank shows; the second finds 10 gone.
+    expect((await post(`/cashbook/banks/${bank}/checks`, { shown: '690' })).balance).toBe('690.00');
+    const check = (await post(`/cashbook/banks/${bank}/checks`, { shown: '680' })).check;
+    expect([check.book, check.difference]).toEqual(['690.00', '-10.00']);
+    expect((await post(`/cashbook/checks/${check.id}/difference`, {})).balance).toBe('680.00');
+    const second = await count('800');
+    expect([second.expected, second.difference]).toEqual(['800.00', '0.00']);
+    expect((await get('/cashbook/drawer')).balance).toBe('800.00');
   }, 30_000);
 });
 
@@ -970,6 +1012,36 @@ const CALLED_ROUTES = [
   'POST /customers/:id/refunds',
   'POST /customers/:id/entries/:entryId/reverse',
   'GET /customers/:id/entries/:entryId/receipt',
+  'GET /cashbook/here',
+  'GET /cashbook/drawer',
+  'POST /cashbook/counts',
+  'GET /cashbook/counts',
+  'GET /cashbook/counts/:no',
+  'POST /cashbook/counts/:no/note',
+  'POST /cashbook/lines/search',
+  'POST /cashbook/money',
+  'POST /cashbook/moves',
+  'POST /cashbook/lines/:id/undo',
+  'GET /cashbook/banks',
+  'POST /cashbook/banks/:id/checks',
+  'POST /cashbook/checks/:id/difference',
+  'GET /bank-accounts',
+  'POST /bank-accounts',
+  'PATCH /bank-accounts/:id',
+  'POST /expenses',
+  'POST /expenses/search',
+  'GET /expenses/payees',
+  'GET /expenses/:id',
+  'PATCH /expenses/:id',
+  'POST /expenses/:id/pay',
+  'POST /expenses/:id/refuse',
+  'POST /expenses/:id/cancel',
+  'PUT /expenses/:id/photos/:no',
+  'GET /expenses/:id/photos/:no',
+  'DELETE /expenses/:id/photos/:no',
+  'GET /expense-categories',
+  'POST /expense-categories',
+  'PATCH /expense-categories/:id',
 ];
 // Routes with no product or stock behind them. Each is listed by its exact "METHOD /path", under the reason for its group.
 const EXEMPT_ROUTES: { why: string; routes: string[] }[] = [
@@ -992,24 +1064,6 @@ const EXEMPT_ROUTES: { why: string; routes: string[] }[] = [
     routes: ['GET /shop/settings', 'PATCH /shop', 'PATCH /shop/settings', 'PUT /shop/logo', 'DELETE /shop/logo'],
   },
 ];
-EXEMPT_ROUTES.push({
-  why: 'expenses: money the shop paid out, never the cost of a product',
-  routes: [
-    'POST /expenses', 'POST /expenses/search', 'GET /expenses/payees', 'GET /expenses/:id', 'PATCH /expenses/:id',
-    'POST /expenses/:id/pay', 'POST /expenses/:id/refuse', 'POST /expenses/:id/cancel',
-    'PUT /expenses/:id/photos/:no', 'GET /expenses/:id/photos/:no', 'DELETE /expenses/:id/photos/:no',
-    'GET /expense-categories', 'POST /expense-categories', 'PATCH /expense-categories/:id',
-  ],
-});
-EXEMPT_ROUTES.push({
-  why: 'the cash book and bank accounts: money in the drawer and the bank, never the cost of a product',
-  routes: [
-    'GET /cashbook/here', 'GET /cashbook/drawer', 'POST /cashbook/counts', 'GET /cashbook/counts', 'GET /cashbook/counts/:no',
-    'POST /cashbook/counts/:no/note', 'POST /cashbook/lines/search', 'POST /cashbook/money', 'POST /cashbook/moves',
-    'POST /cashbook/lines/:id/undo', 'GET /cashbook/banks', 'POST /cashbook/banks/:id/checks', 'POST /cashbook/checks/:id/difference',
-    'GET /bank-accounts', 'POST /bank-accounts', 'PATCH /bank-accounts/:id',
-  ],
-});
 const EXEMPT = new Set(EXEMPT_ROUTES.flatMap((group) => group.routes));
 
 describe('cost never reaches a person without items.cost', () => {
@@ -1220,6 +1274,51 @@ describe('cost never reaches a person without items.cost', () => {
     answer(await call(clerk, 'GET', '/customers/:id/points', `${account}/points`), 'GET /customers/:id/points', 200);
     const other = answer(await call(clerk, 'POST', '/customers', '/customers', { phone: '9000000001', name: 'Ravi' }), 'POST /customers', 201).id as string;
     answer(await call(clerk, 'DELETE', '/customers/:id', `/customers/${other}`), 'DELETE /customers/:id', 204);
+
+    // The cash book, the bank and expenses, after all of the above: money only, never what anything cost.
+    const money = async (method: Method, template: string, url: string, status: number, payload?: unknown): Promise<any> =>
+      answer(await call(clerk, method, template, url, payload), `${method} ${template}`, status);
+    const read = (template: string, url = template) => money('GET', template, url, 200);
+    const write = (template: string, url: string, status: number, payload: Json) => money('POST', template, url, status, { requestKey: randomUUID(), ...payload });
+    const here = await read('/cashbook/here');
+    const bankId = here.upiAccountId as string;
+    await write('/cashbook/counts', '/cashbook/counts', 201, { counted: '100', openedAt: here.now });
+    const short = await write('/cashbook/counts', '/cashbook/counts', 201, { counted: '90', openedAt: (await read('/cashbook/here')).now });
+    await read('/cashbook/counts');
+    await read('/cashbook/counts/:no', `/cashbook/counts/${short.no}`);
+    await money('POST', '/cashbook/counts/:no/note', `/cashbook/counts/${short.no}/note`, 200, { note: 'Change given wrong' });
+    const entry = await write('/cashbook/money', '/cashbook/money', 201, { kind: 'owner_in', amount: '500', accountId: null, date: today() });
+    await write('/cashbook/lines/:id/undo', `/cashbook/lines/${entry.lines[0].id}/undo`, 201, { reason: 'Twice' });
+    await write('/cashbook/moves', '/cashbook/moves', 201, { from: { branchId: clerk.branch }, to: { accountId: bankId }, amount: '10', date: today() });
+    await money('POST', '/cashbook/lines/search', '/cashbook/lines/search', 200, {});
+    await read('/cashbook/drawer');
+    await read('/cashbook/banks');
+    await write('/cashbook/banks/:id/checks', `/cashbook/banks/${bankId}/checks`, 201, { shown: '100' });
+    const off = (await write('/cashbook/banks/:id/checks', `/cashbook/banks/${bankId}/checks`, 201, { shown: '90' })).check;
+    await write('/cashbook/checks/:id/difference', `/cashbook/checks/${off.id}/difference`, 201, {});
+    await read('/bank-accounts');
+    const spare = await money('POST', '/bank-accounts', '/bank-accounts', 201, { name: 'Spare' });
+    await money('PATCH', '/bank-accounts/:id', `/bank-accounts/${spare.id}`, 200, { archived: true });
+
+    const categories = await read('/expense-categories');
+    const added = await money('POST', '/expense-categories', '/expense-categories', 201, { name: 'Flowers' });
+    await money('PATCH', '/expense-categories/:id', `/expense-categories/${added.id}`, 204, { name: 'Blooms' });
+    const spend = { categoryId: categories.items[0].id, costDate: today(), amount: '50', gst: null, payee: 'Ravi', pay: null };
+    const pay = { date: today(), parts: [{ way: 'cash', accountId: null, amount: '50' }] };
+    let expense = await write('/expenses', '/expenses', 201, spend);
+    const one = `/expenses/${expense.id}`;
+    await money('PUT', '/expenses/:id/photos/:no', `${one}/photos/1`, 400, Buffer.from('not a picture'));
+    expect((await call(clerk, 'PUT', '/expenses/:id/photos/:no', `${one}/photos/1`, PNG, { 'content-type': 'image/png' })).statusCode).toBe(204);
+    const version = (await read('/expenses/:id', one)).photos[0].version;
+    expect((await call(clerk, 'GET', '/expenses/:id/photos/:no', `${one}/photos/1?v=${version}`)).rawPayload.equals(PNG)).toBe(true);
+    await money('DELETE', '/expenses/:id/photos/:no', `${one}/photos/1`, 204);
+    expense = await money('PATCH', '/expenses/:id', one, 200, { version: (await read('/expenses/:id', one)).version, note: 'Tea for staff' });
+    expense = await write('/expenses/:id/pay', `${one}/pay`, 200, { version: expense.version, pay });
+    await write('/expenses/:id/cancel', `${one}/cancel`, 200, { version: expense.version, reason: 'Twice' });
+    const waiting = await write('/expenses', '/expenses', 201, spend);
+    await write('/expenses/:id/refuse', `/expenses/${waiting.id}/refuse`, 200, { version: waiting.version, reason: 'Not ours' });
+    await money('POST', '/expenses/search', '/expenses/search', 200, {});
+    await read('/expenses/payees');
 
     // Last: every route the test calls is in the table, and no table entry is left uncalled.
     expect(CALLED_ROUTES.filter((key) => !called.has(key)), 'table entries no case called').toEqual([]);

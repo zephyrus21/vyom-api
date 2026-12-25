@@ -34,6 +34,7 @@ const newLines = async (from: number) =>
 const count = async () => (await allLines()).length;
 const lastNote = async () => (await q('select notes from activity_log order by created_at desc, id limit 1'))[0]!.notes as string;
 const WRONG = "Entered wrong: the drawer's balance is unchanged.";
+const NO_CASH = 'Entered wrong: no cash was given back.';
 /** What one request adds to the book. */
 async function written(run: () => Promise<unknown>) {
   const from = await count();
@@ -191,7 +192,8 @@ describe('cash that a count already covered', () => {
       ['cancel', '-500.00', 'cash', 'drawer'],
       ['already_counted', '500.00', 'cash', 'drawer'],
     ]);
-    expect(await lastNote()).toContain(`in cash. ${WRONG}`);
+    expect(await lastNote()).toContain(NO_CASH);
+    expect(await lastNote()).not.toContain('Gave back');
     const [line, cover] = (await allLines()).slice(-2);
     expect([cover!.covers, cover!.period, cover!.bill_id]).toEqual([line!.id, 2, wrong.id]);
     await bill({ upi: '500.00' });
@@ -200,6 +202,28 @@ describe('cash that a count already covered', () => {
     expect(await written(async () => ok(await cancel(right.id, { cashBack: 'now' })))).toEqual([['cancel', '-500.00', 'cash', 'drawer']]);
     expect(await inDrawer(main())).toBe('0.00');
     expect(await lastNote()).not.toContain('unchanged');
+  });
+
+  it('tells a bill, the day, the drawer and the account that a cancel entered wrong gave no cash', async () => {
+    const paid = await bill();
+    const owed = await bill({ udhaar: '500.00' });
+    ok(await pay('500.00'));
+    const upi = await bill({ upi: '500.00' });
+    await counted(50000n);
+    await counted(50000n);
+    ok(await cancel(paid.id, { cashBack: 'wrong' }));
+    ok(await cancel(owed.id, { cashBack: 'wrong' }));
+    ok(await cancel(upi.id, { method: 'upi' }));
+
+    const cancelled = async (id: string) => ok(await k.owner.get(`/bills/${id}`, k.at())).cancelled;
+    expect(await cancelled(paid.id)).toMatchObject({ returnedAmount: '500.00', noCash: true });
+    expect(await cancelled(upi.id)).toMatchObject({ returnedAmount: '500.00', noCash: false });
+    const day = ok(await k.owner.get(`/bills/summary?date=${await today()}`, k.at()));
+    // 500 by the cash bill and 500 received on udhaar, both taken out again as entered wrong; the UPI is given back.
+    expect([day.cancelReturns.cash, day.cancelReturns.upi, day.cancelWrong, day.net.cash]).toEqual(['0.00', '500.00', '1000.00', '0.00']);
+    expect(ok(await k.owner.get('/cashbook/drawer', k.at())).sums).toEqual([]);
+    const items = ok(await k.owner.get(`/customers/${await customerId()}/entries`)).items as Body[];
+    expect(items.filter((e) => e.noCash).map((e) => [e.type, e.billId])).toEqual([['refund', owed.id]]);
   });
 
   it('records a payment taken before the count without moving the drawer, and asks when that one is put right', async () => {
@@ -240,7 +264,8 @@ describe('cash that a count already covered', () => {
     await counted(30000n, se);
     await counted(0n);
 
-    refused(await reverse(entry), 'CASH_QUESTION');
+    // The drawer the money left is named: it is not the one this person is at.
+    expect(refused(await reverse(entry), 'CASH_QUESTION').details).toMatchObject({ branchId: se, branchName: 'Second' });
     expect(await written(async () => ok(await reverse(entry, { cashBack: 'wrong' })))).toEqual([
       ['reversal', '-200.00', 'cash', 'drawer'],
       ['already_counted', '200.00', 'cash', 'drawer'],

@@ -5,6 +5,7 @@ import type { App } from '../app.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { branchWrite } from '../auth/shop-write.ts';
 import { billDetailOf } from '../bills.ts';
+import { noCashBack } from '../cashbook.ts';
 import { cancelBill, previewCancel } from '../cancel.ts';
 import { searchPatterns } from '../customers.ts';
 import { withShop, type Tx } from '../db/client.ts';
@@ -118,8 +119,8 @@ async function daySummary(tx: Tx, shopId: string, branchId: string, date: string
       left join bill_return t on t.shop_id = b.shop_id and t.id = b.exchange_return_id
       where ${mine} and b.bill_date = ${date}::date group by p.method
     union all
-    select 'returned', b.returned_method, sum(b.returned_amount)::text
-      from bill b where ${mine} and ${cancelledThatDay} and b.returned_method is not null group by b.returned_method
+    select case when ${noCashBack(shopId, sql`b.id`)} then 'wrong' else 'returned' end, b.returned_method, sum(b.returned_amount)::text
+      from bill b where ${mine} and ${cancelledThatDay} and b.returned_method is not null group by 1, 2
     union all
     -- Money of returns and exchanges is on their slips; their account entries name a bill, so 'handed' leaves them out.
     select 'slip', r.given_method, sum(r.given)::text from bill_return r
@@ -156,9 +157,10 @@ async function daySummary(tx: Tx, shopId: string, branchId: string, date: string
     udhaarReceived: byWay((w) => of('received', w)),
     udhaarReversed: byWay((w) => of('reversed', w)),
     cancelReturns: byWay((w) => of('returned', w)),
+    cancelWrong: formatMoney(of('wrong', 'cash')),
     creditHandedBack: byWay((w) => of('handed', w)),
     returnsGiven: byWay((w) => of('slip', w)),
-    net: byWay((w) => of('bill', w) + of('received', w) - of('reversed', w) - of('returned', w) - of('handed', w) - of('slip', w)),
+    net: byWay((w) => of('bill', w) + of('received', w) - of('reversed', w) - of('returned', w) - of('wrong', w) - of('handed', w) - of('slip', w)),
   };
 }
 

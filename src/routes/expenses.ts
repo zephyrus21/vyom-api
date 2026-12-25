@@ -15,6 +15,7 @@ import {
   expenseDetailOf,
   lockExpense,
   logExpense,
+  paidBelowZero,
   patchExpense,
   payeesOf,
   payExpense,
@@ -32,7 +33,9 @@ import {
   expenseCategoriesResponse,
   expenseCategoryBody,
   expenseCategoryPatchBody,
+  expenseCreated,
   expenseDetail,
+  expensePaid,
   expensePatchBody,
   expensePayBody,
   expensePayeesResponse,
@@ -85,7 +88,8 @@ async function checkVisible(tx: Tx, req: FastifyRequest, id: string): Promise<vo
   const r = reader(req);
   const { shopId, user } = req.shop;
   const [e] = await tx.select({ branchId: expense.branchId, actor: expense.actor }).from(expense).where(and(eq(expense.shopId, shopId), eq(expense.id, id)));
-  if (!e || !user.branchIds.includes(e.branchId) || (r.own && e.actor !== r.userId)) throw new AppError('NOT_FOUND');
+  const theirs = e && [...user.branchIds, ...user.archivedBranchIds].includes(e.branchId);
+  if (!theirs || (r.own && e.actor !== r.userId)) throw new AppError('NOT_FOUND');
 }
 
 function photoNo(raw: string): number {
@@ -101,9 +105,12 @@ const nameError = (error: unknown): unknown => (uniqueViolation(error) === undef
 export function expenseRoutes(app: App): void {
   app.post(
     '/expenses',
-    { config: { access: 'shop', branch: true }, schema: { body: expenseBody, response: { 201: expenseSaved } } },
+    { config: { access: 'shop', branch: true }, schema: { body: expenseBody, response: { 201: expenseCreated } } },
     async (req, reply) => {
-      const made = await keyed(req, 'expense.create', req.body.requestKey, (tx, who) => createExpense(tx, who, req.body), savedExpense);
+      const made = await keyed(req, 'expense.create', req.body.requestKey, (tx, who) => createExpense(tx, who, req.body), async (tx, who, id) => {
+        const saved = await savedExpense(tx, who, id);
+        return { ...saved, belowZero: await paidBelowZero(tx, who, saved) };
+      });
       return reply.code(201).send(made);
     },
   );
@@ -155,9 +162,13 @@ export function expenseRoutes(app: App): void {
   const answer = (tx: Tx, who: Who, id: string) => expenseDetailOf(tx, who.shopId, id, who.actor.id);
   const inOne = { access: 'shop', branch: true } as const;
 
-  app.post('/expenses/:id/pay', { config: inOne, schema: { params, body: expensePayBody, response: { 200: expenseDetail } } }, async (req) => {
+  app.post('/expenses/:id/pay', { config: inOne, schema: { params, body: expensePayBody, response: { 200: expensePaid } } }, async (req) => {
     const id = idParam(req.params.id);
-    return keyed(req, 'expense.pay', req.body.requestKey, async (tx, who) => (await payExpense(tx, who, id, req.body), id), answer);
+    return keyed(req, 'expense.pay', req.body.requestKey, async (tx, who) => (await payExpense(tx, who, id, req.body), id), async (tx, who) => {
+      const paid = await answer(tx, who, id);
+      // Cash taken before approval went out then, not now.
+      return { ...paid, belowZero: !paid.taken && (await paidBelowZero(tx, who, paid)) };
+    });
   });
 
   app.post('/expenses/:id/refuse', { config: inOne, schema: { params, body: expenseUndoBody, response: { 200: expenseDetail } } }, async (req) => {

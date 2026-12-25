@@ -6,7 +6,7 @@ import { logActivity } from '../audit.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { branchWrite, shopWrite } from '../auth/shop-write.ts';
 import { nextNumber, numberBranch, type NumberBranch } from '../bill-number.ts';
-import { accountFor, coverOfUndo, isCovered, lockDrawers, postLines, unchangedNote, type NewLine } from '../cashbook.ts';
+import { noCashBack, accountFor, checkSeenCount, coverOfUndo, isCovered, lockDrawers, postLines, shopToday, unchangedNote, type NewLine } from '../cashbook.ts';
 import { addEntry, balanceOf, entriesOf, entryAt, findOrCreateCustomer, lockCustomer, paise, searchPatterns, type Customer, type NewEntry } from '../customers.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
@@ -42,7 +42,6 @@ import { AppError } from '../shared/errors.ts';
 import { hasPermission, type PermissionKey } from '../shared/permissions.ts';
 import { gstStateMismatch, GST_STATE_MESSAGE, idResponse } from '../shared/schemas.ts';
 import { occasionDays, type Occasion } from '../shared/loyalty.ts';
-import { todayIn } from '../shared/stock-rules.ts';
 import { accountOf, billsForgivenBy, type Entry, type EntryType } from '../shared/udhaar.ts';
 import { productIdParam as idParam } from './products.ts';
 
@@ -55,11 +54,6 @@ const REVERSIBLE: Partial<Record<EntryType, string>> = { opening: 'an opening ba
 
 const phoneTakenOr = (error: unknown): unknown =>
   uniqueViolation(error) === PHONE_CONSTRAINT ? new AppError('CUSTOMER_PHONE_TAKEN') : error;
-
-const shopToday = async (tx: Tx, shopId: string): Promise<string> => {
-  const [s] = await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId));
-  return todayIn(s!.timezone);
-};
 
 const refuse = (message: string) => new AppError('VALIDATION', message);
 // What is left of an entry after its reversals, which carry the opposite sign. Signed like the entry.
@@ -181,7 +175,7 @@ function onAccount<T>(
             today,
             numbering,
             add: (e) => addEntry(tx, { shopId, customerId, branchId, actor: by, onDate: today, ...e }),
-            post: (line) => postLines(tx, { shopId, actor: by }, [line]),
+            post: async (line) => void (await postLines(tx, { shopId, actor: by }, [line])),
             log: (notes) => logActivity(tx, { shopId, branchId, actor: actor.id, type: 'udhaar', notes }),
           }),
         };
@@ -543,7 +537,8 @@ export function customerRoutes(app: App): void {
           select ${customerEntry.id}, ${customerEntry.type}, ${customerEntry.amount}::text as amount, a.balance::text as balance,
             a.unreversed::text as unreversed, ${customerEntry.onDate}::text as "on", ${entryAt} as at, ${branch.name} as branch_name,
             ${customerEntry.method}, ${customerEntry.note}, ${customerEntry.receiptNo}, ${customerEntry.actorName},
-            ${customerEntry.billId}, ${bill.number} as bill_number, ${bill.branchId} as bill_branch_id, ${customerEntry.reverses}
+            ${customerEntry.billId}, ${bill.number} as bill_number, ${bill.branchId} as bill_branch_id, ${customerEntry.reverses},
+            ${customerEntry.type} = 'refund' and ${customerEntry.method} = 'cash' and ${noCashBack(shopId, sql`a.bill_id`)} as no_cash
           from account a
           join ${customerEntry} on ${customerEntry.id} = a.id
           join ${branch} on ${branch.shopId} = a.shop_id and ${branch.id} = a.branch_id
@@ -570,6 +565,7 @@ export function customerRoutes(app: App): void {
               billId: r.bill_id !== null && opens(r.bill_branch_id!) ? r.bill_id! : null,
               billNumber: r.bill_number!,
               reverses: r.reverses!,
+              noCash: (r.no_cash as unknown as boolean | null) === true,
               reversible: manages && REVERSIBLE[r.type as EntryType] && left !== 0n ? formatMoney(left < 0n ? -left : left) : null,
             };
           }),
@@ -610,6 +606,7 @@ export function customerRoutes(app: App): void {
         if (a.balance <= 0n) throw refuse('Nothing is owed on this account.');
         if (amount > a.balance) throw refuse(`Only ${formatMoney(a.balance)} is owed. Enter that or less.`);
         const drawer = b.method === 'cash' ? (await lockDrawers(a.tx, a.shopId, [a.branchId])).get(a.branchId)! : null;
+        if (drawer) checkSeenCount(drawer, b.lastCountAt);
         if (drawer && b.cash === 'before' && isCovered(drawer, true)) {
           await a.log(`Recorded a payment of ${formatMoney(amount)} for customer ${a.customerId} as cash from before the last count: the drawer's balance is unchanged.`);
         }

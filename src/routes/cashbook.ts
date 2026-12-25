@@ -9,13 +9,16 @@ import { logActivity } from '../audit.ts';
 import { ROW_LOCK } from '../auth/credentials.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { branchWrite } from '../auth/shop-write.ts';
-import { coverOfUndo, drawerKey, isCovered, lockDrawers, postLines, utc, type Drawer, type NewLine } from '../cashbook.ts';
+import {
+  accountBalance, belowZero, checkDay, checkSeenCount, coverOfUndo, drawerKey, drawerNow, isCovered, lockDrawers, postLines, shopToday, utc,
+  type Drawer, type NewLine,
+} from '../cashbook.ts';
 import { paise } from '../customers.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
-import { bankCheck, branch, cashCount, cashLine, moneyAccount, shop } from '../db/schema.ts';
+import { bankCheck, branch, cashCount, cashLine, moneyAccount } from '../db/schema.ts';
 import { once } from '../request-key.ts';
-import { countResult, DAYS_BACK, type LineKind } from '../shared/cashbook.ts';
+import { countResult, type LineKind } from '../shared/cashbook.ts';
 import {
   banksResponse,
   cashHereResponse,
@@ -83,27 +86,19 @@ const idOr404 = (raw: string): string => {
   return raw.toLowerCase();
 };
 
-const shopToday = async (tx: Tx, shopId: string): Promise<string> => {
-  const [s] = await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId));
-  return todayIn(s!.timezone);
-};
-// The day of an entry made by hand: today or up to DAYS_BACK days back.
-async function checkDay(tx: Tx, shopId: string, day: string): Promise<string> {
-  const today = await shopToday(tx, shopId);
-  const first = new Date(Date.parse(today) - DAYS_BACK * 86_400_000).toISOString().slice(0, 10);
-  if (day > today || day < first) throw invalid(`Choose today or a day in the last ${DAYS_BACK} days.`);
-  return today;
-}
-
 // ─── Reading lines ──────────────────────────────────────────────────────────
 
 // `where` is a condition on the cash_line `l`. Newest day first.
 async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: number): Promise<CashLineRow[]> {
   const { rows } = await tx.execute(sql`
     select l.id, l.branch_id, br.name as branch_name, l.account_id, a.name as account_name, l.amount::text as amount, l.way, l.kind,
-      l.on_date::text as on_date, ${utc(sql`l.created_at`)} as at, l.actor_name, l.note, coalesce(b.number, r.number, e.receipt_no, x.number) as ref,
+      l.on_date::text as on_date, ${utc(sql`l.created_at`)} as at, l.actor_name,
+      -- An expense's lines carry no words of their own: the expense says what it was.
+      coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number) as ref,
       l.bill_id, l.return_id, l.entry_id, e.customer_id, l.expense_id, l.count_no, l.check_id, l.move_id, l.undoes, l.covers,
-      exists (select 1 from cash_line u where u.shop_id = l.shop_id and u.undoes = l.id) as undone
+      exists (select 1 from cash_line u where u.shop_id = l.shop_id and u.undoes = l.id) as undone,
+      -- The drawers a move touches: undoing it needs each of them.
+      array(select m.branch_id from cash_line m where m.shop_id = l.shop_id and m.move_id = l.move_id and m.kind = 'move' and m.account_id is null) as move_drawers
     from cash_line l
     join branch br on br.shop_id = l.shop_id and br.id = l.branch_id
     left join money_account a on a.shop_id = l.shop_id and a.id = l.account_id
@@ -114,6 +109,7 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     where l.shop_id = ${shopId}::uuid and ${where}
     order by l.on_date desc, l.seq desc limit ${limit}`);
   const mayUndo = hasPermission(user, 'cashbook.entry');
+  const theirs = new Set([...user.branchIds, ...user.archivedBranchIds]);
   return (rows as Record<string, any>[]).map((r) => ({
     id: r.id,
     branchId: r.branch_id,
@@ -139,34 +135,11 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     undoes: r.undoes,
     undone: r.undone,
     covers: r.covers,
-    canUndo: mayUndo && HAND.has(r.kind) && !r.undone,
+    canUndo: mayUndo && HAND.has(r.kind) && !r.undone && (r.move_drawers as string[]).every((id) => theirs.has(id)),
   }));
 }
 
 const sumOf = (lines: { amount: string }[]): bigint => lines.reduce((s, l) => s + paise(l.amount), 0n);
-
-async function accountBalance(tx: Tx, shopId: string, accountId: string): Promise<bigint> {
-  const [row] = await tx
-    .select({ sum: sql<string>`coalesce(sum(${cashLine.amount}), 0)::text` })
-    .from(cashLine)
-    .where(and(eq(cashLine.shopId, shopId), eq(cashLine.accountId, accountId)));
-  return paise(row!.sum);
-}
-
-// The drawer by the book: what the last count found and the open period. Null before the first count. One statement, so
-// that a count saved meanwhile cannot fall between its parts.
-async function drawerNow(tx: Tx, shopId: string, branchId: string) {
-  const { rows } = await tx.execute(sql`
-    with last as (select no, counted, created_at from cash_count where shop_id = ${shopId}::uuid and branch_id = ${branchId}::uuid order by no desc limit 1)
-    select last.counted::text as start, ${utc(sql`last.created_at`)} as since, l.kind, sum(l.amount)::text as amount
-    from last left join cash_line l on l.shop_id = ${shopId}::uuid and l.branch_id = ${branchId}::uuid and l.account_id is null and l.period = last.no
-    group by last.counted, last.created_at, l.kind, sign(l.amount)
-    order by l.kind, sign(l.amount) desc`);
-  if (rows.length === 0) return null;
-  const sums = (rows as Record<string, any>[]).filter((r) => r.kind !== null).map((r) => ({ kind: r.kind as LineKind, amount: r.amount as string }));
-  const start = rows[0]!.start as string;
-  return { since: rows[0]!.since as string, start, sums, balance: formatSignedMoney(paise(start) + sumOf(sums)) };
-}
 
 // ─── Counts ─────────────────────────────────────────────────────────────────
 
@@ -212,20 +185,11 @@ const drawerLines = (branchId: string, period: number): SQL => sql`l.branch_id =
 
 // ─── Writing by hand ────────────────────────────────────────────────────────
 
-// The lines this transaction has written, in their order. txid_current() is this transaction's row version.
-const written = async (tx: Tx, user: Actor, shopId: string): Promise<CashLineRow[]> =>
-  (await lineRows(tx, user, shopId, sql`l.xmin::text = (txid_current() % 4294967296)::text`, PERIOD_LINES)).reverse();
-
-// Whether a balance this person may see is now below zero. A drawer never counted has no balance.
-async function belowZero(tx: Tx, user: Actor, shopId: string, lines: CashLineRow[]): Promise<boolean> {
-  for (const l of lines) {
-    if (l.accountId === null) {
-      if (!hasPermission(user, 'cashbook.view')) continue;
-      const drawer = await drawerNow(tx, shopId, l.branchId);
-      if (drawer && paise(drawer.balance) < 0n) return true;
-    } else if (hasPermission(user, 'cashbook.bank') && (await accountBalance(tx, shopId, l.accountId)) < 0n) return true;
-  }
-  return false;
+// The lines just written, in their order, and whether they left a balance below zero.
+async function answerOf(tx: Tx, user: Actor, shopId: string, ids: string[]) {
+  const list = sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `);
+  const lines = (await lineRows(tx, user, shopId, sql`l.id in (${list})`, ids.length)).reverse();
+  return { lines, belowZero: await belowZero(tx, user, shopId, lines) };
 }
 
 // An account money is put into or taken from by hand. One that was put away takes only what brings it back towards zero.
@@ -301,7 +265,9 @@ export function cashbookRoutes(app: App): void {
       once(tx, shopId, b.requestKey, `POST /cashbook/counts ${user.id} ${branchId}`, async () => {
         // Alone on the drawer: waits for whoever is writing cash, and holds up later writers until this is saved.
         await tx.execute(sql`select pg_advisory_xact_lock(${drawerKey(branchId)})`);
-        const period = (await lockDrawers(tx, shopId, [branchId])).get(branchId)!.counts;
+        const { counts: period, archived } = (await lockDrawers(tx, shopId, [branchId])).get(branchId)!;
+        // Archived while this waited for the drawer.
+        if (archived) throw new AppError('BRANCH_NOT_ALLOWED');
         const { rows } = await tx.execute(sql`
           select (select counted from cash_count where shop_id = ${shopId}::uuid and branch_id = ${branchId}::uuid and no = ${period})::text as start,
             (select coalesce(sum(amount), 0) from cash_line where shop_id = ${shopId}::uuid and branch_id = ${branchId}::uuid and account_id is null and period = ${period})::text as moved`);
@@ -400,10 +366,11 @@ export function cashbookRoutes(app: App): void {
     const { shopId, user } = req.shop;
     const branchId = req.branchId;
     const b = req.body;
-    // One's own branch with cashbook.view; every bank line with cashbook.bank.
+    // One's own branch with cashbook.view; every bank line with cashbook.bank. A bank check's lines tell the account's
+    // balance, so they are only for the latter.
     const visible = sql.join(
       [
-        ...(hasPermission(user, 'cashbook.view') ? [sql`l.branch_id = ${branchId}::uuid`] : []),
+        ...(hasPermission(user, 'cashbook.view') ? [sql`(l.branch_id = ${branchId}::uuid and l.check_id is null)`] : []),
         ...(hasPermission(user, 'cashbook.bank') ? [sql`l.account_id is not null`] : []),
       ],
       sql` or `,
@@ -443,20 +410,21 @@ export function cashbookRoutes(app: App): void {
     const result = await branchWrite(req, 'cashbook.entry', (tx, actor, branchId) =>
       once(tx, shopId, b.requestKey, `POST /cashbook/money ${user.id} ${branchId}`, async () => {
         if (b.kind === 'other_in' && b.note === '') throw invalid('Say in the note what this money is.');
-        await checkDay(tx, shopId, b.date);
+        checkDay(await shopToday(tx, shopId), b.date);
         const amount = MONEY_IN_KINDS.includes(b.kind) ? parseMoney(b.amount) : -parseMoney(b.amount);
         let drawer: Drawer | null = null;
-        if (b.accountId === null) drawer = (await lockDrawers(tx, shopId, [branchId])).get(branchId)!;
-        else await useAccount(tx, shopId, b.accountId, amount);
+        if (b.accountId === null) {
+          drawer = (await lockDrawers(tx, shopId, [branchId])).get(branchId)!;
+          checkSeenCount(drawer, b.lastCountAt);
+        } else await useAccount(tx, shopId, b.accountId, amount);
         const covered = b.cash === 'before';
-        await postLines(tx, { shopId, actor: { id: actor.id, name: actor.name } }, [
+        const ids = await postLines(tx, { shopId, actor: { id: actor.id, name: actor.name } }, [
           { branchId, accountId: b.accountId, amount, way: drawer ? 'cash' : 'transfer', kind: b.kind, onDate: b.date, note: b.note, source: {}, covered },
         ]);
         if (drawer && isCovered(drawer, covered)) {
           await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'cashbook', notes: `Recorded ${b.amount} ${amount > 0n ? 'put in' : 'taken out'} ${coveredNote}.` });
         }
-        const lines = await written(tx, actor, shopId);
-        return { lines, belowZero: await belowZero(tx, actor, shopId, lines) };
+        return answerOf(tx, actor, shopId, ids);
       }),
     );
     return reply.code(201).send(result);
@@ -469,7 +437,7 @@ export function cashbookRoutes(app: App): void {
       once(tx, shopId, b.requestKey, `POST /cashbook/moves ${user.id} ${branchId}`, async () => {
         const key = (p: Place) => ('branchId' in p ? `b ${p.branchId}` : `a ${p.accountId}`).toLowerCase();
         if (key(b.from) === key(b.to)) throw invalid('Choose two different places to move the money between.');
-        await checkDay(tx, shopId, b.date);
+        checkDay(await shopToday(tx, shopId), b.date);
         const amount = parseMoney(b.amount);
         const ends = [
           { place: b.from, amount: -amount, covered: b.cashFrom === 'before' },
@@ -480,6 +448,9 @@ export function cashbookRoutes(app: App): void {
           else await useAccount(tx, shopId, end.place.accountId, end.amount);
         }
         const drawers = await lockDrawers(tx, shopId, ends.flatMap((e) => ('branchId' in e.place ? [e.place.branchId.toLowerCase()] : [])));
+        // The form saw this branch's count only.
+        const here = drawers.get(branchId);
+        if (here) checkSeenCount(here, b.lastCountAt);
         const moveId = randomUUID();
         const lines: NewLine[] = ends.map((e) => ({
           branchId: 'branchId' in e.place ? e.place.branchId.toLowerCase() : branchId,
@@ -492,12 +463,11 @@ export function cashbookRoutes(app: App): void {
           source: { moveId },
           covered: e.covered,
         }));
-        await postLines(tx, { shopId, actor: { id: actor.id, name: actor.name } }, lines);
+        const ids = await postLines(tx, { shopId, actor: { id: actor.id, name: actor.name } }, lines);
         if (lines.some((l) => l.accountId === null && isCovered(drawers.get(l.branchId)!, l.covered))) {
           await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'cashbook', notes: `Recorded a move of ${b.amount} ${coveredNote}.` });
         }
-        const made = await written(tx, actor, shopId);
-        return { lines: made, belowZero: await belowZero(tx, actor, shopId, made) };
+        return answerOf(tx, actor, shopId, ids);
       }),
     );
     return reply.code(201).send(result);
@@ -544,13 +514,12 @@ export function cashbookRoutes(app: App): void {
               covered,
             });
           }
-          await postLines(tx, { shopId, actor: { id: actor.id, name: actor.name } }, lines);
+          const ids = await postLines(tx, { shopId, actor: { id: actor.id, name: actor.name } }, lines);
           const amount = paise(line.amount);
           // The reason may name a person, so it stays on the line.
           const tail = unchanged ? " The drawer's balance is unchanged." : '';
           await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'cashbook', notes: `Undid a cash book entry of ${formatMoney(amount < 0n ? -amount : amount)}.${tail}` });
-          const made = await written(tx, actor, shopId);
-          return { lines: made, belowZero: await belowZero(tx, actor, shopId, made) };
+          return answerOf(tx, actor, shopId, ids);
         }),
       );
     try {
@@ -655,7 +624,7 @@ export function cashbookRoutes(app: App): void {
         await postLines(tx, { shopId, actor: { id: actor.id, name: actor.name } }, [
           { branchId, accountId: found.accountId, amount, way: null, kind: 'bank_difference', onDate: await shopToday(tx, shopId), note: b.note, source: { checkId: id } },
         ]);
-        await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'cashbook', notes: `Recorded a bank difference of ${check.difference}.` });
+        await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'cashbook', notes: 'Recorded a bank difference.' });
         return { check: { ...check, recorded: true }, balance: formatSignedMoney(await accountBalance(tx, shopId, found.accountId)) };
       }),
     );

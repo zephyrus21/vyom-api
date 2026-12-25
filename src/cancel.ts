@@ -2,7 +2,7 @@
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { logActivity } from './audit.ts';
 import type { BillContext } from './bills.ts';
-import { accountFor, coverOfUndo, lockDrawers, postLines, unchangedNote, type NewLine } from './cashbook.ts';
+import { accountFor, coverOfUndo, lockDrawers, postLines, type NewLine } from './cashbook.ts';
 import { addEntry, entriesOf, findOrCreateCustomer, paise, type Customer } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { bill, billLine, billPayment, billReturn, customer, product, shop, shopSettings, variant } from './db/schema.ts';
@@ -177,7 +177,6 @@ async function writeCancel(tx: Tx, a: BillContext, billId: string, body: BillCan
   }
   // What is handed back, out of the drawer or of the account it went into.
   let line: NewLine | null = null;
-  let unchanged = '';
   if (method !== null) {
     const drawer = method === 'cash' ? (await lockDrawers(tx, shopId, [branchId])).get(branchId)! : null;
     line = {
@@ -190,7 +189,6 @@ async function writeCancel(tx: Tx, a: BillContext, billId: string, body: BillCan
       source: { billId: b.id },
       covered: drawer !== null && (await coverOfUndo(tx, drawer, { billId: b.id }, body.cashBack)),
     };
-    unchanged = unchangedNote(drawer, line.covered);
   }
   let entries = account ? effect[keepAll && live ? 'keep' : 'give'] : [];
   if (live && !keepAll && keep > 0n) {
@@ -221,8 +219,10 @@ async function writeCancel(tx: Tx, a: BillContext, billId: string, body: BillCan
   if (line) await postLines(tx, { shopId, actor }, [line]);
   await writeMovements(tx, movements, b.number);
   // Ids and amounts only: the reason is on the bill, and may name the customer.
-  const gave = method === null ? '' : ` Gave back ${formatMoney(returned)} ${method === 'upi' ? 'by UPI' : method === 'card' ? 'by card' : 'in cash'}.`;
+  const gave = line?.covered
+    ? ' Entered wrong: no cash was given back.'
+    : method === null ? '' : ` Gave back ${formatMoney(returned)} ${method === 'upi' ? 'by UPI' : method === 'card' ? 'by card' : 'in cash'}.`;
   const held = keepAll || keep === 0n ? '' : ` Kept ${formatMoney(keep)} as credit.`;
-  await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'bill', notes: `Cancelled bill ${b.number} of ${formatMoney(paise(b.total))}.${gave}${unchanged}${held}` });
+  await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'bill', notes: `Cancelled bill ${b.number} of ${formatMoney(paise(b.total))}.${gave}${held}` });
   return { id: b.id, kept };
 }

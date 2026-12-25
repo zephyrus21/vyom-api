@@ -6,7 +6,7 @@ import { closeDb } from '../src/db/client.ts';
 import type { PermissionKey } from '../src/shared/permissions.ts';
 import { billShop, ok, q, refused, type Body, type Item, type Kit } from './bill-kit.ts';
 import { allLines, inDrawer } from './cash-kit.ts';
-import type { Client, Reply } from './helpers.ts';
+import { holdTransaction, untilBlocked, type Client, type Reply } from './helpers.ts';
 
 let app: App;
 beforeAll(async () => {
@@ -130,6 +130,23 @@ describe('counting the drawer', () => {
     expect((await drawer()).balance).toBe('1000.00');
     expect(await balanceOf(bank)).toBe('5000.00');
     expect((await logged()).filter((n) => n.includes('before the last count'))).toHaveLength(2);
+  });
+});
+
+describe('the "Already counted" table, with a real expense', () => {
+  it('rows 1 and 2: tea paid and not recorded, recorded two counts later, then cancelled as entered wrong', async () => {
+    await count('1000');
+    expect((await count('950')).difference).toBe('-50.00');
+    await count('950');
+    const category = (await q("select id from expense_category where name = 'Other'"))[0]!.id;
+    const d = await day();
+    const pay = { date: d, parts: [{ way: 'cash', accountId: null, amount: '50' }], cash: 'before' };
+    const tea = ok(await k.owner.post('/expenses', { requestKey: randomUUID(), categoryId: category, costDate: d, amount: '50', gst: null, payee: 'Tea', pay }, k.at()), 201);
+    expect((await drawer()).balance).toBe('950.00');
+    // "Recorded later" names the thing.
+    expect(ok(await k.owner.get('/cashbook/counts/3', k.at())).later.map((l: Body) => [l.note, l.amount])).toEqual([['Tea', '-50.00']]);
+    ok(await k.owner.post(`/expenses/${tea.id}/cancel`, { requestKey: randomUUID(), version: tea.version, reason: 'x', cashBack: 'wrong' }, k.at()));
+    expect((await drawer()).balance).toBe('950.00');
   });
 });
 
@@ -317,6 +334,8 @@ describe('rights', () => {
     expect(Object.keys(seen.accounts[0]).sort()).toEqual(['archived', 'id', 'name']);
     refused(await counter.get('/cashbook/drawer', k.at()), 'FORBIDDEN');
     refused(await counter.post('/cashbook/lines/search', {}, k.at()), 'FORBIDDEN');
+    refused(await counter.post('/expenses/search', {}, k.at()), 'FORBIDDEN');
+    refused(await counter.get('/expenses/payees', k.at()), 'FORBIDDEN');
     expect(ok(await counter.get('/cashbook/counts', k.at())).counts).toEqual([]);
     refused(await counter.get('/cashbook/counts/1', k.at()), 'NOT_FOUND');
     refused(await counter.post('/cashbook/counts/1/note', { note: 'x' }, k.at()), 'NOT_FOUND');
@@ -330,5 +349,79 @@ describe('rights', () => {
     expect(ok(await counter.get('/cashbook/counts', k.at())).counts.map((c: Body) => c.no)).toEqual([2]);
     expect(ok(await counter.get('/cashbook/counts/2', k.at())).lines).toBeUndefined();
     ok(await counter.post('/cashbook/counts/2/note', { note: 'x' }, k.at()));
+  });
+});
+
+describe('after the final review', () => {
+  it('keeps the lines of a bank check from whoever may not see the balance, in the list, totals and pages', async () => {
+    const check = async (shown: string) => ok(await k.owner.post(`/cashbook/banks/${bank}/checks`, { requestKey: randomUUID(), shown }, k.at()), 201);
+    await check('485000');
+    const second = await check('485010');
+    ok(await k.owner.post(`/cashbook/checks/${second.check.id}/difference`, { requestKey: randomUUID() }, k.at()), 201);
+    ok(await money('owner_out', '5', { accountId: bank }), 201);
+    const viewer = await k.staff('viewer', ['cashbook.view']);
+    for (const filter of [{}, { place: 'bank' }, { place: bank }]) {
+      const seen = await search(filter, viewer);
+      expect([seen.lines.map((l: Body) => l.kind), seen.totalIn, seen.totalOut]).toEqual([['owner_out'], '0.00', '-5.00']);
+    }
+    const all = await search();
+    expect(all.lines.map((l: Body) => l.kind).sort()).toEqual(['bank_difference', 'owner_out', 'start']);
+    const start = all.lines.find((l: Body) => l.kind === 'start');
+    refused(await viewer.post('/cashbook/lines/search', { before: start.id }, k.at()), 'VALIDATION');
+    expect((await logged()).join(' ')).not.toContain('10.00');
+  });
+
+  it('asks again when the drawer was counted after the form was opened', async () => {
+    const opened = async () => (await here()).lastCountAt as string | null;
+    const never = await opened();
+    await count('1000');
+    const asked = refused(await money('owner_out', '50', { lastCountAt: never }), 'CASH_QUESTION');
+    const first = await opened();
+    expect(asked.details.lastCountAt).toBe(first);
+    const body = { requestKey: randomUUID(), kind: 'owner_out', amount: '50', accountId: null, date: await day(), lastCountAt: first };
+    const saved = ok(await k.owner.post('/cashbook/money', body, k.at()), 201);
+    await count('950');
+    expect(ok(await k.owner.post('/cashbook/money', body, k.at()), 201)).toEqual(saved); // the same key, the first answer
+    // An answer given for the count before is asked again.
+    refused(await money('owner_out', '1', { lastCountAt: first, cash: 'before' }), 'CASH_QUESTION');
+    ok(await money('owner_out', '1', { lastCountAt: await opened(), cash: 'before' }), 201);
+    refused(await move(till(), toBank(), '1', { lastCountAt: first }), 'CASH_QUESTION');
+    ok(await move(toBank(), { accountId: ok(await k.owner.post('/bank-accounts', { name: 'B2' }), 201).id }, '1', { lastCountAt: first }), 201);
+    ok(await money('owner_out', '1', { accountId: bank, lastCountAt: first }), 201); // no cash, nothing to ask
+    const id = await k.customerRow();
+    ok(await k.account(id, 'opening', { amount: '10', date: await day() }));
+    refused(await k.account(id, 'payments', { amount: '1', method: 'cash', lastCountAt: first }), 'CASH_QUESTION');
+    ok(await k.account(id, 'payments', { amount: '1', method: 'upi', lastCountAt: first }));
+    ok(await k.account(id, 'payments', { amount: '1', method: 'cash', lastCountAt: await opened() }));
+  });
+
+  it('refuses a count that waited while its branch was archived', async () => {
+    const se = await k.secondBranch();
+    const held = await holdTransaction([
+      ['select 1 from branch where id = $1 for update', [se]],
+      ['update branch set archived_at = now() where id = $1', [se]],
+    ]);
+    const sent = countNow('0', {}, k.owner, se);
+    await untilBlocked(1);
+    await held.commit();
+    refused(await sent, 'BRANCH_NOT_ALLOWED');
+    expect(await q('select 1 from cash_count where branch_id = $1', [se])).toEqual([]);
+  });
+
+  it("offers no undo of a move whose other drawer isn't the person's", async () => {
+    const se = await k.secondBranch();
+    ok(await move(till(), { branchId: se }, '5'), 201);
+    const viewer = await k.staff('viewer', ['cashbook.view', 'cashbook.entry']);
+    expect((await search({}, viewer)).lines.map((l: Body) => l.canUndo)).toEqual([false]);
+    expect((await search()).lines.map((l: Body) => l.canUndo)).toEqual([true]);
+  });
+
+  it('names the branch that still uses an account', async () => {
+    expect(refused(await k.owner.patch(`/bank-accounts/${bank}`, { archived: true }), 'IN_USE').message).toContain('Main');
+    const se = await k.secondBranch();
+    const id = ok(await k.owner.post('/bank-accounts', { name: 'Paytm' }), 201).id;
+    ok(await k.owner.patch(`/branches/${se}`, { upiAccountId: id }));
+    ok(await k.owner.post(`/branches/${se}/archive`, { archived: true }));
+    expect(refused(await k.owner.patch(`/bank-accounts/${id}`, { archived: true }), 'IN_USE').message).toContain('archived Second branch');
   });
 });

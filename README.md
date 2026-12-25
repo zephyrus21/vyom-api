@@ -164,6 +164,26 @@ Then, the Owner:
 
 Not covered: returns of goods without a Vyom bill, returns at another branch than the one that sold them, loose pieces of a line sold as whole packs, undoing a return (make a new bill), paper vouchers, points that expire, customer levels, entering old points by hand, SMS, and returns to suppliers. Making a bill, a return or an exchange needs the connection.
 
+### Updating to part 3a: cash book and expenses
+
+Part 3a adds the cash book (a drawer for each branch, bank accounts for the shop, counting) and expenses. Its migrations are `0016` and `0017`, which follow `0015`. The same steps apply: stop the API and the UI, back up, run `pnpm db:migrate`, start the new API, then build and start the new UI. `0016` creates the tables and columns, and `0017` adds their grants and row-level security, gives every shop one bank account named "Bank" and a list of expense categories, and changes the old Cashier role (below). No cash book entry is made for anything saved before the update: the book starts from each drawer's first count and each account's first check.
+
+**Rights that take effect with the update.** Check every person's rights before they use the new screens, in Settings, Staff:
+
+- Cash book and expense rights that people already hold, for example through a ready-made role, start to count with the update.
+- The update takes **View cash book** from staff who hold exactly the rights of the old Cashier role, so that whoever counts the drawer does not see beforehand what should be in it. Anyone whose rights differ from that role keeps what they had.
+- **Bank accounts** (balances, bank lines and checking against the bank) is new, and only the Owner has it until it is ticked.
+
+Then, the Owner, or someone given these rights:
+
+- counts the drawer of each branch, in Cash book. The first count starts the drawer;
+- types each account's balance as the bank shows it (Check against the bank). The first check starts the account;
+- adds or renames accounts under Bank accounts in Settings, if the shop has more than one, and chooses in each branch's form where its UPI and card money goes. Until then every branch uses "Bank".
+
+An account can be put away only when no branch uses it and it holds no money.
+
+Not covered: suppliers and purchases, salaries, dashboards and exports, and reopening a count. Counting, expenses and cash book entries need the connection.
+
 ## Shop settings and limits
 
 `GET /shop/settings` reads a shop's settings, and `PATCH /shop/settings` changes them. It needs `loyalty.settings` for the loyalty settings and `store.settings` for all others. The start values below are those of "Any shop". Other starter lists differ in the three switches and in the warning days (`expiringSoonDays`).
@@ -298,7 +318,7 @@ Deploy the API before the UI. Keep each API release compatible with the UI relea
 ## Layout
 
 - `src/app.ts`: builds the Fastify app, with the security hooks, error mapping and route registration.
-- `src/routes/`: one module per area (`auth`, `me`, `shop`, `settings`, `lists`, `branches`, `staff`, `products`, `stock`, `import`, `platform`, `public`).
+- `src/routes/`: one module per area (`auth`, `me`, `shop`, `settings`, `lists`, `branches`, `staff`, `products`, `stock`, `import`, `billing`, `bills`, `returns`, `customers`, `cashbook`, `expenses`, `platform`, `public`).
 - `src/auth/`: the session guard, login and password handling, and the rate limits.
 - `src/db/`: the connection pools, `withShop`, `withPlatform`, `asAuth`, and the schema.
 - `src/shared/`: validation schemas, permissions and error codes. Code both the API and the UI need lives here.

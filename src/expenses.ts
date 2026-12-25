@@ -3,17 +3,15 @@
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { logActivity } from './audit.ts';
 import { nextNumber, numberBranch } from './bill-number.ts';
-import { coverOfUndo, lockDrawers, postLines, type NewLine } from './cashbook.ts';
+import { belowZero, checkDay, checkSeenCount, coverOfUndo, isCovered, lockDrawers, postLines, shopToday, type NewLine } from './cashbook.ts';
 import { paise, searchPatterns } from './customers.ts';
 import type { Tx } from './db/client.ts';
-import { branch, expense, expenseCategory, expensePayment, moneyAccount, shop } from './db/schema.ts';
-import { DAYS_BACK } from './shared/cashbook.ts';
+import { branch, expense, expenseCategory, expensePayment, moneyAccount } from './db/schema.ts';
 import { formatMoney, formatSignedMoney, parseMoney } from './shared/decimal.ts';
 import { AppError } from './shared/errors.ts';
 import type { ExpenseBody, ExpensePatchBody, ExpensePayBody, ExpensePaymentBody, ExpenseSearchBody, ExpenseState, ExpenseUndoBody, ExpenseWay } from './shared/expense-schemas.ts';
 import { hasPermission } from './shared/permissions.ts';
 import type { Actor } from './shared/staff-rules.ts';
-import { todayIn } from './shared/stock-rules.ts';
 
 export type Who = { shopId: string; branchId: string; actor: Actor };
 type Row = typeof expense.$inferSelect;
@@ -25,11 +23,6 @@ const money = (text: string) => formatMoney(parseMoney(text));
 
 export const logExpense = (tx: Tx, who: Who, notes: string) =>
   logActivity(tx, { shopId: who.shopId, branchId: who.branchId, actor: who.actor.id, type: 'expense', notes });
-
-async function shopToday(tx: Tx, shopId: string): Promise<string> {
-  const [s] = await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId));
-  return todayIn(s!.timezone);
-}
 
 function checkCostDate(date: string, today: string): void {
   if (date > today) throw refuse("The date of the cost can't be in the future.");
@@ -50,9 +43,7 @@ async function liveCategory(tx: Tx, shopId: string, id: string): Promise<string>
 
 /** The parts as they are stored: the day and the sum checked, and an account for everything that isn't cash. */
 async function partsOf(tx: Tx, who: Who, pay: ExpensePaymentBody, amount: string, today: string): Promise<Part[]> {
-  const back = (Date.parse(today) - Date.parse(pay.date)) / 86_400_000;
-  if (back < 0) throw refuse("The day it was paid can't be in the future.");
-  if (back > DAYS_BACK) throw refuse(`The day it was paid can be up to ${DAYS_BACK} days back.`);
+  checkDay(today, pay.date);
   if (pay.parts.reduce((sum, p) => sum + parseMoney(p.amount), 0n) !== parseMoney(amount)) {
     throw refuse(`The parts must add up to the amount, ${money(amount)}.`);
   }
@@ -79,7 +70,8 @@ async function partsOf(tx: Tx, who: Who, pay: ExpensePaymentBody, amount: string
 /** Stores the parts and writes their lines, on the day the money moved. */
 async function payOut(tx: Tx, who: Who, e: { id: string; number: string }, parts: Part[], pay: ExpensePaymentBody): Promise<void> {
   const hasCash = parts.some((p) => p.way === 'cash');
-  if (hasCash) await lockDrawers(tx, who.shopId, [who.branchId]);
+  const drawer = hasCash ? (await lockDrawers(tx, who.shopId, [who.branchId])).get(who.branchId)! : null;
+  if (drawer) checkSeenCount(drawer, pay.lastCountAt);
   await tx.insert(expensePayment).values(parts.map((p) => ({ shopId: who.shopId, expenseId: e.id, ...p })));
   const before = pay.cash === 'before';
   await postLines(
@@ -96,7 +88,7 @@ async function payOut(tx: Tx, who: Who, e: { id: string; number: string }, parts
       covered: p.way === 'cash' && before,
     })),
   );
-  if (hasCash && before) await logExpense(tx, who, `Recorded expense ${e.number} as paid in cash before the last count.`);
+  if (drawer && isCovered(drawer, before)) await logExpense(tx, who, `Recorded expense ${e.number} as paid in cash before the last count.`);
 }
 
 /** Records an expense: paid, waiting, or waiting with the cash already taken. Returns its id. */
@@ -110,6 +102,9 @@ export async function createExpense(tx: Tx, who: Who, b: ExpenseBody): Promise<s
   }
   // A key share on the branch, also for a waiting one, so that archiving the branch can't miss it.
   const numbering = await numberBranch(tx, who.shopId, who.branchId);
+  // Read after that lock: the branch may have been archived while this waited for it.
+  const [at] = await tx.select({ archivedAt: branch.archivedAt }).from(branch).where(and(eq(branch.shopId, who.shopId), eq(branch.id, who.branchId)));
+  if (at!.archivedAt !== null) throw new AppError('BRANCH_NOT_ALLOWED');
   const today = await shopToday(tx, who.shopId);
   checkCostDate(b.costDate, today);
   checkGst(b.gst, b.amount);
@@ -149,10 +144,11 @@ export async function createExpense(tx: Tx, who: Who, b: ExpenseBody): Promise<s
  * The expense, locked, in the branch acted in. Someone who may neither see the branch's expenses nor decide on them finds
  * only their own.
  */
-export async function lockExpense(tx: Tx, who: Who, id: string): Promise<Row> {
+export async function lockExpense(tx: Tx, who: Who, id: string, archivedToo = false): Promise<Row> {
   const [row] = await tx.select().from(expense).where(and(eq(expense.shopId, who.shopId), eq(expense.id, id))).for('update');
   const seesAll = (['expense.view', 'expense.pay', 'expense.cancel'] as const).some((key) => hasPermission(who.actor, key));
-  if (!row || row.branchId !== who.branchId || (!seesAll && row.actor !== who.actor.id)) throw new AppError('NOT_FOUND');
+  const here = row && (row.branchId === who.branchId || (archivedToo && who.actor.archivedBranchIds.includes(row.branchId)));
+  if (!row || !here || (!seesAll && row.actor !== who.actor.id)) throw new AppError('NOT_FOUND');
   return row;
 }
 
@@ -258,8 +254,10 @@ export async function refuseExpense(tx: Tx, who: Who, id: string, b: ExpenseUndo
   if (e.taken) await putBack(tx, who, e, b.cashBack);
 }
 
-export async function cancelExpense(tx: Tx, who: Who, id: string, b: ExpenseUndoBody): Promise<void> {
-  const e = await lockExpense(tx, who, id);
+/** One of an archived branch is cancelled from any other: that branch can't be acted in, and its drawer stays as it is. */
+export async function cancelExpense(tx: Tx, from: Who, id: string, b: ExpenseUndoBody): Promise<void> {
+  const e = await lockExpense(tx, from, id, true);
+  const who = { ...from, branchId: e.branchId };
   checkDecidable(e, b.version, 'paid', 'Only a paid expense can be cancelled.');
   await change(tx, who, e, { state: 'cancelled', reason: b.reason, ...decided(who) });
   await putBack(tx, who, e, b.cashBack);
@@ -322,6 +320,11 @@ export async function expenseDetailOf(tx: Tx, shopId: string, id: string, userId
     })),
     photos: photos.rows.map((p) => ({ no: p.no as number, version: String(p.version) })),
   };
+}
+
+/** Whether what was just paid out left a drawer or account below zero, for who may see it. */
+export async function paidBelowZero(tx: Tx, who: Who, paid: { branchId: string; parts: { accountId: string | null }[] }): Promise<boolean> {
+  return belowZero(tx, who.actor, who.shopId, paid.parts.map((p) => ({ branchId: paid.branchId, accountId: p.accountId })));
 }
 
 /** The detail after a save, with the warning: another expense with this bill number for this payee. */
