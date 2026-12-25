@@ -684,6 +684,7 @@ describe('the billing screen', () => {
     expect(r.items[0]).toEqual({
       id: b.product,
       name: 'Beta',
+      categoryId: null,
       photoVersion: null,
       optionNames: [],
       unitName: 'box',
@@ -787,5 +788,18 @@ describe('a product on more than one line, without selling short', () => {
     const error = refused(await send(body([line(none), line(none)])), 'NOT_ENOUGH_STOCK');
     expect(error.details.lines.map((l: Body) => l.message)).toEqual(['Fuse has no stock that can be sold.', 'Fuse has no stock that can be sold.']);
     expect(error.message).toBe('Fuse has no stock that can be sold. Lower the quantities or take those lines off the bill.');
+  });
+});
+
+describe('the category of a product on the billing screen', () => {
+  it('gives the id of its category to the list, a scan and held lines, or null without one', async () => {
+    const [{ id: category }] = await q("insert into category (shop_id, name, sort_order) values ($1, 'Tools', 1) returning id", [shop.shopId]);
+    const a = await item('Alpha', { barcode: '00123', categoryId: category });
+    const b = await item('Beta');
+    const list = ok(await owner.get('/billing/products?offset=0', at()));
+    expect(list.items.map((i: Body) => [i.name, i.categoryId])).toEqual([['Alpha', category], ['Beta', null]]);
+    expect(ok(await owner.get('/billing/scan?barcode=00123', at())).product.categoryId).toBe(category);
+    const held = ok(await owner.post('/billing/lines', { variantIds: [a.variant, b.variant] }, at()));
+    expect(held.items.map((i: Body) => i.categoryId)).toEqual([category, null]);
   });
 });

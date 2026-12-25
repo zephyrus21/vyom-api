@@ -753,6 +753,7 @@ const CASES: Case[] = [
   },
   { route: 'POST /returns/search', runs: BOTH, status: 200, send: (c) => c.post('/returns/search', { search: 'Victim' }, { 'x-branch-id': aBranchId }) },
   { route: 'GET /bills/summary', runs: BOTH, status: 200, send: (c) => c.get('/bills/summary?date=2026-01-05', { 'x-branch-id': aBranchId }) },
+  { route: 'GET /bills/week', runs: BOTH, status: 200, send: (c) => c.get('/bills/week?date=2026-01-05', { 'x-branch-id': aBranchId }) },
   {
     route: 'GET /customers/:id/entries/:entryId/receipt',
     label: "shop B's customer",
@@ -1170,6 +1171,7 @@ const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply
   'POST /bills': (client, id) => client.post('/bills', billFor(randomUUID()), { 'x-branch-id': id }),
   'POST /bills/search': (client, id) => client.post('/bills/search', {}, { 'x-branch-id': id }),
   'GET /bills/summary': (client, id) => client.get('/bills/summary?date=2026-01-05', { 'x-branch-id': id }),
+  'GET /bills/week': (client, id) => client.get('/bills/week?date=2026-01-05', { 'x-branch-id': id }),
   'GET /bills/:id': (client, id) => client.get(`/bills/${randomUUID()}`, { 'x-branch-id': id }),
   'GET /bills/:id/cancel': (client, id) => client.get(`/bills/${randomUUID()}/cancel`, { 'x-branch-id': id }),
   'POST /bills/:id/cancel': (client, id) =>

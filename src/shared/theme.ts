@@ -6,6 +6,8 @@ export interface Theme {
 export type TokenName =
   | "primary"
   | "on-primary"
+  | "primary-ink"
+  | "tint"
   | "surface"
   | "surface-dark"
   | "panel"
@@ -64,40 +66,42 @@ export function contrast(a: string, b: string): number {
   return (hi + 0.05) / (lo + 0.05);
 }
 
+// A shop may pick any colour; only its format can be wrong.
 export function themeProblem(t: Theme): string | null {
-  if (!HEX.test(t.primary) || !HEX.test(t.background)) {
-    return "Enter colours as # and six hex digits, such as #7c4a1e.";
-  }
-  if (luminance(t.background) < 0.7) return "Choose a lighter background.";
-  if (contrast(t.primary, t.background) < 3) return "Main colour is too close to the background.";
-  return null;
+  return HEX.test(t.primary) && HEX.test(t.background) ? null : "Enter colours as # and six hex digits, such as #7c4a1e.";
 }
 
-// Walks background -> primary -> black and takes the first step that meets the target
-// against the surface. Each step is rounded to #rrggbb before the check, so the target
-// holds for the colour shown. Black always meets the target, so the fallback is unreachable.
-function inkFor(primary: string, surface: string, target: number): string {
+// Walks white -> primary -> black and takes the first step that meets the target on
+// every ground. Each step is rounded to #rrggbb before the check, so the target holds
+// for the colour shown. Black always meets the target, so the fallback is unreachable.
+function inkFor(primary: string, grounds: string[], target: number): string {
   for (let i = 0; i <= 100; i++) {
-    const shade = i <= 50 ? mix(surface, primary, i / 50) : mix(primary, BLACK, (i - 50) / 50);
-    if (contrast(shade, surface) >= target) return shade;
+    const shade = i <= 50 ? mix(WHITE, primary, i / 50) : mix(primary, BLACK, (i - 50) / 50);
+    if (grounds.every((ground) => contrast(shade, ground) >= target)) return shade;
   }
   return BLACK;
 }
 
+// The shop gives one colour. The greys are the same for every shop; the stored background is not used.
 export function themeTokens(t: Theme): Record<TokenName, string> {
   const primary = t.primary.toLowerCase();
-  const surface = t.background.toLowerCase();
   const onPrimary = contrast(WHITE, primary) >= contrast(BLACK, primary) ? WHITE : BLACK;
+  const surface = "#f4f5f5";
+  // The chosen row.
+  const tint = mix(WHITE, primary, 0.1);
   return {
     primary,
     "on-primary": onPrimary,
+    // The shop's colour as text, icon, link and focus ring: links stand on all three grounds.
+    "primary-ink": inkFor(primary, [WHITE, surface, tint], 4.5),
+    tint,
     surface,
-    "surface-dark": mix(surface, primary, 0.15),
-    panel: mix(surface, WHITE, 0.5),
-    ink: inkFor(primary, surface, 10),
-    "ink-muted": inkFor(primary, surface, 5.5),
-    "ink-light": inkFor(primary, surface, 4.5),
-    line: mix(surface, primary, 0.2),
-    "line-soft": mix(surface, primary, 0.1),
+    "surface-dark": "#e8eaeb",
+    panel: WHITE,
+    ink: "#17191c",
+    "ink-muted": "#5a6167",
+    "ink-light": "#61686f",
+    line: "#d9dddf",
+    "line-soft": "#eceeef",
   };
 }

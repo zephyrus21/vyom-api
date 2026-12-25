@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp, type App } from '../src/app.ts';
 import { closeDb } from '../src/db/client.ts';
+import { formatSignedMoney } from '../src/shared/decimal.ts';
 import { todayIn } from '../src/shared/stock-rules.ts';
 import { billShop, ok, q, refused, type Body, type Kit } from './bill-kit.ts';
 
@@ -45,7 +46,7 @@ describe('the list', () => {
     expect(all.next).toBeNull();
     expect(all.items[1]).toEqual({
       id: asha.id, number: asha.number, kind: 'normal', date: today(), at: asha.at, branchId: k.shop.branchId, branchName: 'Main',
-      customerName: 'Asha', customerPhone: '9876543210', total: '100.00', udhaar: '100.00', cancelled: false, staffName: 'Owner',
+      customerName: 'Asha', customerPhone: '9876543210', total: '100.00', udhaar: '100.00', cancelled: false, staffName: 'Owner', paidBy: ['udhaar'],
     });
     expect(all.items[0]).toMatchObject({ cancelled: true, staffName: 'clerk', udhaar: '0.00' });
     expect(all.staff.map((s: Body) => s.name)).toEqual(['clerk', 'Owner']);
@@ -69,6 +70,16 @@ describe('the list', () => {
     const clerkId = all.staff.find((s: Body) => s.name === 'clerk').id;
     expect(await numbers({ staffId: clerkId })).toEqual([ravi.number]);
     expect(await numbers({ staffId: clerkId, cancelled: false })).toEqual([]);
+  });
+
+  it('names the ways each bill was paid, in one fixed order', async () => {
+    const rope = await k.item('Rope', { stock: '50' });
+    const asha = await k.customerRow();
+    await q("insert into customer_entry (shop_id, customer_id, branch_id, type, amount, on_date, actor_name) values ($1, $2, $3, 'credit_kept', -50, current_date, 'Owner')", [k.shop.shopId, asha, k.shop.branchId]);
+    await k.make([k.line(rope)], { customer: k.person(), pay: { credit: '50', udhaar: '20', card: '10', upi: '10', cash: '10' } });
+    await k.make([k.line(rope)], { pay: { upi: '40', cash: '60' } });
+    await k.make([k.line(rope)], { customer: k.person(), pay: { udhaar: '100' } });
+    expect((await search()).items.map((i: Body) => i.paidBy)).toEqual([['udhaar'], ['cash', 'upi'], ['cash', 'upi', 'card', 'udhaar', 'credit']]);
   });
 
   it("shows the active branch, and on a customer's page every branch of the person", async () => {
@@ -273,5 +284,53 @@ describe('a payment receipt again', () => {
     const paid = await k.pay(b.customer.id, '100');
     ok(await k.owner.del(`/customers/${b.customer.id}`), 204);
     refused(await k.owner.get(`/customers/${b.customer.id}/entries/${paid.id}/receipt`), 'NOT_FOUND');
+  });
+});
+
+describe('the seven days to a date', () => {
+  const week = async (date = today(), c = k.owner, branch = k.shop.branchId) => ok(await c.get(`/bills/week?date=${date}`, k.at(branch)));
+  const takenOf = async (date: string, branch = k.shop.branchId) => {
+    const net = ok(await k.owner.get(`/bills/summary?date=${date}`, k.at(branch))).net;
+    return formatSignedMoney(BigInt(Math.round((Number(net.cash) + Number(net.upi) + Number(net.card)) * 100)));
+  };
+
+  it('gives each day what the day summary takes, oldest first, zero for a day without money', async () => {
+    const rope = await k.item('Rope', { price: '100', stock: '500' });
+    const se = await k.secondBranch();
+    const ravi = k.person('9000000001', 'Ravi');
+    // Yesterday: a cash sale of 500. Another branch sells too, which must not count.
+    const sale = await k.make([k.line(rope, { qty: '5' })]);
+    await backdate(sale.id, 1);
+    await k.make([k.line(rope, { qty: '9' })], {}, k.owner, se);
+    // Two days back: Ravi takes 300 on udhaar; three days back he pays 100 in cash.
+    const udhaar = await k.make([k.line(rope, { qty: '3' })], { customer: ravi, pay: { udhaar: '300' } });
+    await backdate(udhaar.id, 2);
+    const paid = await k.pay(udhaar.customer.id, '100', 'cash');
+    await q('update customer_entry set on_date = $2 where id = $1', [paid.id, daysAgo(3)]);
+    // Four days back: a cash sale of 400, of which one is returned for 100 in cash on that day.
+    const returned = await k.make([k.line(rope, { qty: '4' })]);
+    await backdate(returned.id, 4);
+    const state = ok(await k.owner.get(`/bills/${returned.id}/return`, k.at()));
+    ok(await k.owner.post(`/bills/${returned.id}/returns`, {
+      requestKey: randomUUID(), lines: [{ lineNo: 1, qty: '1', sellable: true }], reason: '', give: 'money', method: 'cash', outsideRules: false,
+      seen: { value: '100.00', lowered: '0.00', give: '100.00', returns: state.returns.length },
+    }, k.at()), 201);
+    await q('update bill_return set return_date = $2 where bill_id = $1', [returned.id, daysAgo(4)]);
+    // Today: a cash bill of 200, cancelled and given back in cash: the sale and its cancellation cancel out.
+    const cancelled = await k.make([k.line(rope, { qty: '2' })]);
+    await cancel(cancelled.id);
+
+    const { days } = await week();
+    expect(days.map((d: Body) => d.date)).toEqual([6, 5, 4, 3, 2, 1, 0].map(daysAgo));
+    expect(days.map((d: Body) => d.taken)).toEqual(['0.00', '0.00', '300.00', '100.00', '0.00', '500.00', '0.00']);
+    for (const d of days) expect(d.taken).toBe(await takenOf(d.date));
+    // The other branch's 900 sold today is its own: it is in its week and not in this one.
+    expect((await week(today(), k.owner, se)).days[6].taken).toBe('900.00');
+  });
+
+  it('needs bill.history', async () => {
+    const clerk = await k.staff('clerk', ['bill.create', 'bill.cancel']);
+    refused(await clerk.get(`/bills/week?date=${today()}`, k.at()), 'FORBIDDEN');
+    refused(await k.owner.get('/bills/week?date=today', k.at()), 'VALIDATION');
   });
 });

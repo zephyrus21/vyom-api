@@ -983,6 +983,7 @@ const CALLED_ROUTES = [
   'PATCH /products/:id/hsn',
   'POST /bills/search',
   'GET /bills/summary',
+  'GET /bills/week',
   'GET /bills/:id',
   'GET /bills/:id/cancel',
   'POST /bills/:id/cancel',
@@ -1205,6 +1206,7 @@ describe('cost never reaches a person without items.cost', () => {
     // The Bills page and cancelling, with that bill.
     answer(await call(clerk, 'POST', '/bills/search', '/bills/search', {}), 'POST /bills/search', 200);
     answer(await call(clerk, 'GET', '/bills/summary', `/bills/summary?date=${made.date}`), 'GET /bills/summary', 200);
+    answer(await call(clerk, 'GET', '/bills/week', `/bills/week?date=${made.date}`), 'GET /bills/week', 200);
     answer(await call(clerk, 'GET', '/bills/:id', `/bills/${made.id}`), 'GET /bills/:id', 200);
     const shown = answer(await call(clerk, 'GET', '/bills/:id/cancel', `/bills/${made.id}/cancel`), 'GET /bills/:id/cancel', 200);
     const undo = { requestKey: randomUUID(), reason: 'Wrong item', money: 'give_back', method: 'cash', seenGiveBack: shown.giveBack };

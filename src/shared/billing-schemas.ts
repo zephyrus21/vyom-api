@@ -86,6 +86,8 @@ export const billSearchBody = z.strictObject({
 });
 export type BillSearchBody = z.infer<typeof billSearchBody>;
 export const daySummaryQuery = z.strictObject({ date });
+// The seven days to that date, oldest first. `taken` is the day's net cash, UPI and card, signed.
+export const weekSummaryResponse = z.object({ days: z.array(z.object({ date: z.string(), taken: z.string() })) });
 
 export const billCancelBody = z.strictObject({
   requestKey: requestId,
@@ -109,6 +111,7 @@ export type BillCancelBody = z.infer<typeof billCancelBody>;
 export const billingProduct = z.object({
   id: z.uuid(),
   name: z.string(),
+  categoryId: z.uuid().nullable(),
   photoVersion: z.string().nullable(),
   optionNames: z.array(z.string()),
   unitName: z.string(),
@@ -245,6 +248,8 @@ export const billSearchResponse = z.object({
       udhaar: z.string(),
       cancelled: z.boolean(),
       staffName: z.string(),
+      // The ways it was paid: cash, upi, card, udhaar, credit, exchange, in that order.
+      paidBy: z.array(billMethod),
     }),
   ),
   next: z.uuid().nullable(),

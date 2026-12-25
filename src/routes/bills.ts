@@ -5,6 +5,7 @@ import type { App } from '../app.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { branchWrite } from '../auth/shop-write.ts';
 import { billDetailOf } from '../bills.ts';
+import type { billMethod } from '../shared/bill-schemas.ts';
 import { noCashBack } from '../cashbook.ts';
 import { cancelBill, previewCancel } from '../cancel.ts';
 import { searchPatterns } from '../customers.ts';
@@ -19,6 +20,7 @@ import {
   cancelPreview,
   daySummaryQuery,
   daySummaryResponse,
+  weekSummaryResponse,
   type BillSearchBody,
 } from '../shared/billing-schemas.ts';
 import { formatMoney, formatSignedMoney, parseMoney } from '../shared/decimal.ts';
@@ -68,7 +70,9 @@ async function searchBills(tx: Tx, shopId: string, branches: string[], q: BillSe
     select page.id, page.number, page.invoice_type as kind, page.bill_date::text as date,
       to_char(page.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as at, page.branch_id, br.name as branch_name,
       page.customer_name, page.customer_phone, page.total::text as total, coalesce(p.amount, 0)::text as udhaar,
-      page.cancelled_at is not null as cancelled, page.actor_name
+      page.cancelled_at is not null as cancelled, page.actor_name,
+      array(select w.method::text from bill_payment w where w.shop_id = page.shop_id and w.bill_id = page.id and w.amount > 0
+        order by array_position(array['cash', 'upi', 'card', 'udhaar', 'credit', 'exchange'], w.method::text)) as paid_by
     from page
     join branch br on br.shop_id = page.shop_id and br.id = page.branch_id
     left join bill_payment p on p.shop_id = page.shop_id and p.bill_id = page.id and p.method = 'udhaar'
@@ -87,6 +91,7 @@ async function searchBills(tx: Tx, shopId: string, branches: string[], q: BillSe
     udhaar: formatMoney(parseMoney(r.udhaar as string)),
     cancelled: r.cancelled as boolean,
     staffName: r.actor_name as string,
+    paidBy: r.paid_by as z.infer<typeof billMethod>[],
   }));
   return { items, next: rows.length > PAGE ? items[PAGE - 1]!.id : null };
 }
@@ -164,6 +169,10 @@ async function daySummary(tx: Tx, shopId: string, branchId: string, date: string
   };
 }
 
+// The date `days` days from a YYYY-MM-DD date, in UTC: the date has no time of day to shift.
+const shiftDate = (date: string, days: number) => new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+const signed = (text: string) => (text.startsWith('-') ? -parseMoney(text.slice(1)) : parseMoney(text));
+
 export function billRoutes(app: App): void {
   // The active branch; a customer's bills, those of every branch the person is assigned to.
   app.post(
@@ -192,6 +201,28 @@ export function billRoutes(app: App): void {
       return withShop(shopId, async (tx) => {
         await planWholeShop(tx);
         return daySummary(tx, shopId, branchId, req.query.date);
+      });
+    },
+  );
+
+  // ponytail: seven day summaries in a row; one grouped query if it gets slow.
+  app.get(
+    '/bills/week',
+    { config: { access: 'shop', branch: true }, schema: { querystring: daySummaryQuery, response: { 200: weekSummaryResponse } } },
+    async (req) => {
+      requirePermission(req, 'bill.history');
+      const { shopId } = req.shop;
+      const branchId = req.branchId;
+      const end = req.query.date;
+      return withShop(shopId, async (tx) => {
+        await planWholeShop(tx);
+        const days: { date: string; taken: string }[] = [];
+        for (let back = 6; back >= 0; back--) {
+          const date = shiftDate(end, -back);
+          const { net } = await daySummary(tx, shopId, branchId, date);
+          days.push({ date, taken: formatSignedMoney(signed(net.cash) + signed(net.upi) + signed(net.card)) });
+        }
+        return { days };
       });
     },
   );

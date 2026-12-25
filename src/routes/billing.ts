@@ -35,6 +35,7 @@ type Row = {
   asks_price: boolean;
   gst_rate: string;
   has_hsn: boolean;
+  category_id: string | null;
   variants: {
     id: string;
     optionValues: string[];
@@ -56,7 +57,7 @@ async function billingRows(tx: Tx, shopId: string, branchId: string, productIds:
   const { rows } = await tx.execute(sql`
     select p.id, p.name, ${photoVersionOfListRow} as photo_version, p.option_names, u.name as unit_name, pu.name as piece_unit_name,
       trim_scale(p.pack_size)::text as pack_size, p.counts_stock, p.asks_price, p.gst_rate::text as gst_rate,
-      coalesce(p.hsn, '') <> '' as has_hsn,
+      coalesce(p.hsn, '') <> '' as has_hsn, p.category_id,
       (select json_agg(json_build_object(
           'id', v.id, 'optionValues', v.option_values, 'price', v.price::text, 'piecePrice', v.piece_price::text, 'barcode', v.barcode,
           'packs', trim_scale(s.packs)::text, 'loose', trim_scale(s.loose)::text, 'onHand', s.on_hand
@@ -91,6 +92,7 @@ async function billingRows(tx: Tx, shopId: string, branchId: string, productIds:
         asksPrice: r.asks_price,
         gstRate: formatMoney(parseMoney(r.gst_rate)),
         hasHsn: r.has_hsn,
+        categoryId: r.category_id,
         variants: r.variants.map((v) => {
           const price = parseMoney(v.price);
           const own = v.piecePrice === null ? null : parseMoney(v.piecePrice);

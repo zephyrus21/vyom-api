@@ -140,18 +140,16 @@ describe('PATCH /shop', () => {
     expect(allowed.json().name).toBe('Bakers Theory');
   });
 
-  it('refuses an unreadable theme with THEME_UNREADABLE and the explanation', async () => {
+  it('accepts any well-formed main colour', async () => {
     const app = await buildTestApp();
-    const { shopId } = await seedShop('bakers');
+    await seedShop('bakers');
     const owner = await loginAs(app, 'bakers', 'owner');
 
-    const tooClose = await owner.patch('/shop', { theme: { primary: '#ffffff', background: '#fdf6ee' } });
-    const tooDark = await owner.patch('/shop', { theme: { primary: '#7c4a1e', background: '#202020' } });
-
-    expect(tooClose.statusCode).toBe(400);
-    expect(tooClose.json().error).toEqual({ code: 'THEME_UNREADABLE', message: 'Main colour is too close to the background.' });
-    expect(tooDark.json().error).toEqual({ code: 'THEME_UNREADABLE', message: 'Choose a lighter background.' });
-    expect(await activity(shopId)).toEqual([]);
+    for (const primary of ['#ffffff', '#000000', '#ffe680', '#fdf6ee']) {
+      const res = await owner.patch('/shop', { theme: { primary, background: '#fdf6ee' } });
+      expect(res.statusCode, primary).toBe(200);
+      expect(res.json().theme).toEqual({ primary, background: '#fdf6ee' });
+    }
   });
 
   it('succeeds with no log entry when the change alters nothing', async () => {

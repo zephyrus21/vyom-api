@@ -9,7 +9,6 @@ import { imageType } from '../image-type.ts';
 import { shop } from '../db/schema.ts';
 import { AppError } from '../shared/errors.ts';
 import { shopPatchBody, shopResponse, type Theme } from '../shared/schemas.ts';
-import { themeProblem } from '../shared/theme.ts';
 import { shopView } from './me.ts';
 
 const LOGO_MAX_BYTES = 204_800;
@@ -26,10 +25,6 @@ export function shopRoutes(app: App): void {
       requirePermission(req, 'store.settings');
       const { shopId, user } = req.shop;
       const { name, tagline, theme } = req.body;
-      if (theme) {
-        const problem = themeProblem(theme);
-        if (problem) throw new AppError('THEME_UNREADABLE', problem);
-      }
       return adminWrite(req, 'store.settings', async (tx) => {
         const [current] = await tx
           .select({ name: shop.name, tagline: shop.tagline, theme: shop.theme })
