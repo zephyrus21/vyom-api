@@ -30,7 +30,7 @@ export const expensePayment = z.strictObject({
   parts: z
     .array(part)
     .min(1, "Say how it was paid.")
-    .max(MAX_EXPENSE_PARTS, `An expense can be paid in up to ${MAX_EXPENSE_PARTS} parts.`)
+    .max(MAX_EXPENSE_PARTS, `Pay in up to ${MAX_EXPENSE_PARTS} parts.`)
     .refine((parts) => parts.every((p) => p.way !== "cash" || p.accountId === null), "Cash comes from the drawer, not an account."),
   // When the cash moved, where there is a cash part: since the last count (the default) or before it.
   cash: z.enum(["now", "before"]).optional(),

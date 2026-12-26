@@ -331,15 +331,18 @@ async function seedProducts(shopId: string, branchId: string, name = 'Tea', cate
       insert into product_photo (shop_id, product_id, bytes, type, version)
       values (${shopId}, ${product.id}, ${Buffer.from('png')}, 'image/png', 1)`);
     await tx.execute(sql`insert into stock (shop_id, branch_id, variant_id) values (${shopId}, ${branchId}, ${variant.id})`);
+    const delivery = await one(sql`
+      insert into delivery (shop_id, branch_id, variant_id, kind, size, unit_name, came_on)
+      values (${shopId}, ${branchId}, ${variant.id}, 'opening', 2, 'pcs', '2026-12-24') returning id`);
     await tx.execute(sql`
-      insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty)
-      values (${shopId}, ${branchId}, ${variant.id}, 2, 0)`);
+      insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, loose_qty)
+      values (${shopId}, ${branchId}, ${variant.id}, ${delivery.id}, 2, 0)`);
     const movement = await one(sql`
       insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name)
       values (${shopId}, ${branchId}, ${variant.id}, 'opening', 2, 'Owner') returning id`);
     await tx.execute(sql`insert into category (shop_id, name, sort_order) values (${shopId}, ${categoryName}, 1)`);
     await tx.execute(sql`insert into request_key (shop_id, key, scope, response) values (${shopId}, gen_random_uuid(), 'stock.in', '{}')`);
-    return { productId: product.id, variantId: variant.id, movementId: movement.id };
+    return { productId: product.id, variantId: variant.id, movementId: movement.id, deliveryId: delivery.id };
   });
 }
 
@@ -374,8 +377,8 @@ describe('starter lists, products and stock with row-level security', () => {
     const batch = await rejectionText(
       withShop(a.shopId, (tx) =>
         tx.execute(sql`
-          insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty)
-          values (${a.shopId}, ${a.branchId}, ${bProduct.variantId}, 1, 0)`),
+          insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, expiry_date, qty, loose_qty)
+          values (${a.shopId}, ${a.branchId}, ${bProduct.variantId}, ${aProduct.deliveryId}, '2027-01-01', 1, 0)`),
       ),
     );
     expect(batch).toMatch(/foreign key/);
@@ -426,12 +429,12 @@ describe('starter lists, products and stock with row-level security', () => {
   // Each case is built when it runs: the product ids exist only after beforeEach.
   const badRows: [string, () => ReturnType<typeof sql>][] = [
     ['a product with no unit unless it is archived', () => sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'No unit', null, 5, false)`],
-    ['a stock batch with a negative quantity', () => sql`insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, -1, 0)`],
+    ['a stock batch with a negative quantity', () => sql`insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, loose_qty) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, ${aProduct.deliveryId}, -1, 0)`],
     ['a stock-in movement of zero', () => sql`insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, 'in', 0, 'Owner')`],
     ['a movement type the design does not list', () => sql`insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, 'transfer', 1, 'Owner')`],
     ['a GST rate above 40', () => sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Too taxed', (select id from unit where shop_id = ${a.shopId} and name = 'pcs'), 41, false)`],
     ['a photo that is not PNG, JPEG or WebP', () => sql`insert into product_photo (shop_id, product_id, bytes, type, version) values (${a.shopId}, ${aProduct.productId}, ${Buffer.from('gif')}, 'image/gif', 1)`],
-    ['a stock batch with a NaN quantity', () => sql`insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, 'NaN', 0)`],
+    ['a stock batch with a NaN quantity', () => sql`insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, loose_qty) values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, ${aProduct.deliveryId}, 'NaN', 0)`],
     ['a variant with a NaN price', () => sql`insert into variant (shop_id, product_id, price, sort_order) values (${a.shopId}, ${aProduct.productId}, 'NaN', 2)`],
   ];
   it.each(badRows)('refuses %s', async (_, build) => {
@@ -452,7 +455,7 @@ describe('starter lists, products and stock with row-level security', () => {
     const cases: [string, ReturnType<typeof sql>][] = [
       ["a stock row with another shop's variant", sql`insert into stock (shop_id, branch_id, variant_id) values (${a.shopId}, ${a.branchId}, ${bProduct.variantId})`],
       ["a stock row with another shop's branch", sql`insert into stock (shop_id, branch_id, variant_id) values (${a.shopId}, ${b.branchId}, ${aProduct.variantId})`],
-      ["a batch with another shop's branch", sql`insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values (${a.shopId}, ${b.branchId}, ${aProduct.variantId}, 1, 0)`],
+      ["a batch with another shop's branch", sql`insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, expiry_date, qty, loose_qty) values (${a.shopId}, ${b.branchId}, ${aProduct.variantId}, ${aProduct.deliveryId}, '2027-01-01', 1, 0)`],
       ["a product with another shop's category", sql`insert into product (shop_id, name, category_id, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Other category', ${bCategory}, (select id from unit where shop_id = ${a.shopId} and name = 'pcs'), 5, false)`],
       ["a product with another shop's unit", sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Other unit', ${bUnit}, 5, false)`],
       ["a product with another shop's piece unit", sql`insert into product (shop_id, name, unit_id, pack_size, piece_unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'Other piece', (select id from unit where shop_id = ${a.shopId} and name = 'box'), 10, ${bUnit}, 5, false)`],
@@ -960,5 +963,147 @@ describe('the cash book tables', () => {
       values (${a.shopId}, ${a.branchId}, ${period}, ${amount}, 'owner_in', '2026-12-24', 'x')`;
     expect(await refused(line(null, 1))).toMatch(/cash_line_period_check/);
     expect(await refused(line(0, 0))).toMatch(/cash_line_amount_check/);
+  });
+});
+
+// ─── Deliveries, suppliers and purchases ────────────────────────────────────
+const PURCHASE_TABLES = [
+  'delivery', 'delivery_use', 'supplier', 'purchase', 'purchase_line', 'purchase_photo', 'purchase_change', 'supplier_entry',
+  'supplier_payment', 'supplier_payment_part', 'supplier_payment_pick', 'supplier_return', 'supplier_return_line',
+];
+
+// A purchase of the seeded product with its delivery, a use of it, a payment and a return. Returns the ids.
+async function seedPurchases(shopId: string, branchId: string) {
+  const product = await seedProducts(shopId, branchId);
+  return withShop(shopId, async (tx) => {
+    const one = async (text: ReturnType<typeof sql>) => (await tx.execute(text)).rows[0] as Record<string, string>;
+    const supplier = await one(sql`insert into supplier (shop_id, name) values (${shopId}, 'Sharma') returning id`);
+    const purchase = await one(sql`
+      insert into purchase (shop_id, branch_id, number, kind, supplier_id, bill_state, bill_date, prices_with_gst, cost_with_gst, actor_name)
+      values (${shopId}, ${branchId}, 'MN/P2627/0001', 'purchase', ${supplier.id}, 'none', '2026-12-24', true, true, 'Owner') returning id`);
+    await tx.execute(sql`insert into purchase_line (shop_id, purchase_id, line_no, variant_id, qty, gst_rate) values (${shopId}, ${purchase.id}, 1, ${product.variantId}, 2, 5)`);
+    const delivery = await one(sql`
+      insert into delivery (shop_id, branch_id, variant_id, kind, size, unit_name, purchase_id, line_no, came_on)
+      values (${shopId}, ${branchId}, ${product.variantId}, 'purchase', 2, 'pcs', ${purchase.id}, 1, '2026-12-24') returning id`);
+    await tx.execute(sql`update variant set cost_from = ${delivery.id} where id = ${product.variantId}`);
+    await tx.execute(sql`insert into delivery_use (shop_id, branch_id, variant_id, place, delivery_id, qty, movement_id)
+      values (${shopId}, ${branchId}, ${product.variantId}, 'delivery', ${delivery.id}, 1, ${product.movementId})`);
+    await tx.execute(sql`insert into purchase_photo (shop_id, purchase_id, no, bytes, type, version) values (${shopId}, ${purchase.id}, 1, ${Buffer.from('png')}, 'image/png', 1)`);
+    await tx.execute(sql`insert into purchase_change (shop_id, purchase_id, actor_name, what) values (${shopId}, ${purchase.id}, 'Owner', '[]')`);
+    const payment = await one(sql`
+      insert into supplier_payment (shop_id, branch_id, supplier_id, number, paid_on, amount, actor_name)
+      values (${shopId}, ${branchId}, ${supplier.id}, 'MN/PP2627/0001', '2026-12-24', 10, 'Owner') returning id`);
+    await tx.execute(sql`insert into supplier_payment_part (shop_id, payment_id, way, amount) values (${shopId}, ${payment.id}, 'cash', 10)`);
+    await tx.execute(sql`insert into supplier_payment_pick (shop_id, payment_id, purchase_id) values (${shopId}, ${payment.id}, ${purchase.id})`);
+    const back = await one(sql`
+      insert into supplier_return (shop_id, branch_id, purchase_id, number, on_date, settle, actor_name)
+      values (${shopId}, ${branchId}, ${purchase.id}, 'MN/PR2627/0001', '2026-12-24', 'less', 'Owner') returning id`);
+    await tx.execute(sql`insert into supplier_return_line (shop_id, return_id, line_no, delivery_id, qty) values (${shopId}, ${back.id}, 1, ${delivery.id}, 1)`);
+    await tx.execute(sql`insert into supplier_entry (shop_id, supplier_id, branch_id, kind, amount, on_date, purchase_id, actor, actor_name)
+      values (${shopId}, ${supplier.id}, ${branchId}, 'purchase', 10, '2026-12-24', ${purchase.id},
+        (select id from app_user where role = 'Owner'), 'Owner')`);
+    for (const [kind, column, ref] of [['supplier', 'supplier_payment_id', payment.id], ['supplier_back', 'supplier_return_id', back.id]] as const) {
+      await tx.execute(sql`insert into cash_line (shop_id, branch_id, period, amount, kind, on_date, actor_name, ${sql.raw(column)})
+        values (${shopId}, ${branchId}, 0, 1, ${kind}, '2026-12-24', 'Owner', ${ref})`);
+    }
+    for (const series of ['purchase', 'supplier_payment', 'supplier_return']) {
+      await tx.execute(sql`insert into bill_counter (shop_id, branch_id, series, year, next_no) values (${shopId}, ${branchId}, ${series}, 2026, 2)`);
+    }
+    return { ...product, supplierId: supplier.id, purchaseId: purchase.id, deliveryId: delivery.id, paymentId: payment.id, returnId: back.id };
+  });
+}
+
+describe('deliveries, suppliers and purchases with row-level security', () => {
+  let mine: Awaited<ReturnType<typeof seedPurchases>>;
+  let theirs: Awaited<ReturnType<typeof seedPurchases>>;
+  const run = (text: ReturnType<typeof sql>) => withShop(a.shopId, async (tx) => (await tx.execute(text)).rows);
+  const refused = (text: ReturnType<typeof sql>) => rejectionText(run(text));
+
+  beforeEach(async () => {
+    mine = await seedPurchases(a.shopId, a.branchId);
+    theirs = await seedPurchases(b.shopId, b.branchId);
+  });
+
+  it('shows only the current shop, and nothing with no shop set', async () => {
+    for (const table of PURCHASE_TABLES) {
+      expect((await run(sql.raw(`select distinct shop_id from ${table}`))).map((r) => r.shop_id), table).toEqual([a.shopId]);
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+  });
+
+  it('gives the shop role no more than later work needs', async () => {
+    const denied = [
+      ...['delivery_use', 'supplier_entry', 'purchase_change', 'supplier_payment_part', 'supplier_payment_pick'].flatMap((t) => [`update ${t} set shop_id = shop_id`, `delete from ${t}`]),
+      ...['delivery', 'purchase', 'purchase_line', 'supplier_payment', 'supplier_return', 'supplier_return_line'].map((t) => `delete from ${t}`),
+      'update delivery set variant_id = variant_id', 'update delivery set kind = kind', 'update supplier_payment set amount = 1',
+      'update supplier_return set settle = settle', 'update supplier_return_line set qty = 1',
+    ];
+    for (const text of denied) expect(await refused(sql.raw(text)), text).toMatch(/permission denied/);
+    for (const text of [
+      'update delivery set size = 3, value = 30', 'update supplier set name = name', 'update purchase set version = 2', 'update purchase_line set removed = true',
+      'update supplier_payment set undone_at = now(), undone_reason = \'x\'', 'update supplier_return set undone_at = now(), undone_reason = \'x\', value_off = 1',
+      'update supplier_return_line set arrived = 1, given_up = 0', 'update purchase_photo set version = 2', 'delete from purchase_photo',
+    ]) {
+      await run(sql.raw(text));
+    }
+    await run(sql`insert into supplier (shop_id, name) values (${a.shopId}, 'Never used')`);
+    expect(await run(sql`delete from supplier where name = 'Never used' returning id`)).toHaveLength(1);
+  });
+
+  it("points at no row of another shop", async () => {
+    const use = (column: string, value: string) => sql`insert into delivery_use (shop_id, branch_id, variant_id, place, qty, ${sql.raw(column)})
+      values (${a.shopId}, ${a.branchId}, ${mine.variantId}, 'waiting', 1, ${value})`;
+    const cases: [string, ReturnType<typeof sql>][] = [
+      ['movement', use('movement_id', theirs.movementId!)],
+      ['batch', sql`update stock_batch set delivery_id = ${theirs.deliveryId}`],
+      ['cost_from', sql`update variant set cost_from = ${theirs.deliveryId}`],
+      ['purchase', sql`insert into purchase_change (shop_id, purchase_id, actor_name, what) values (${a.shopId}, ${theirs.purchaseId}, 'x', '[]')`],
+      ['supplier', sql`insert into supplier_entry (shop_id, supplier_id, branch_id, kind, amount, on_date, actor_name)
+        values (${a.shopId}, ${theirs.supplierId}, ${a.branchId}, 'opening', 1, '2026-12-24', 'x')`],
+    ];
+    for (const [what, text] of cases) expect(await refused(text), what).toMatch(/foreign key/);
+  });
+
+  const use = (place: string, delivery: boolean, qty: number, more = sql``, value = sql``) => () =>
+    sql`insert into delivery_use (shop_id, branch_id, variant_id, place, delivery_id, qty${more})
+      values (${a.shopId}, ${a.branchId}, ${mine.variantId}, ${place}, ${delivery ? mine.deliveryId : null}, ${qty}${value})`;
+  const badRows: [string, () => ReturnType<typeof sql>][] = [
+    ['a use in a delivery that names none', use('delivery', false, 1)],
+    ['a waiting use that names a delivery', use('waiting', true, 1)],
+    ['a use of nothing', use('closed', false, 0)],
+    ['a line number without a bill or return', use('waiting', false, 1, sql`, line_no`, sql`, 1`)],
+    ['a delivery of less than nothing', () => sql`update delivery set size = -1`],
+    ['a value below zero', () => sql`update delivery set value = -1`],
+    ["a purchase without a supplier", () => sql`update purchase set supplier_id = null`],
+    ['"Made here" with a supplier', () => sql`update purchase set kind = 'made'`],
+    ['an entry of nothing', () => sql`insert into supplier_entry (shop_id, supplier_id, branch_id, kind, amount, on_date, actor_name)
+      values (${a.shopId}, ${mine.supplierId}, ${a.branchId}, 'opening', 0, '2026-12-24', 'x')`],
+    ['an opening below zero', () => sql`update supplier set opening = -1`],
+    ['an arrival below zero', () => sql`update supplier_return_line set arrived = -1`],
+  ];
+  it.each(badRows)('refuses %s', async (_, build) => {
+    expect(await refused(build())).toMatch(/check constraint/);
+  });
+
+  it('keeps one pile per delivery and date, also without a date', async () => {
+    expect(await refused(sql`insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty)
+      select shop_id, branch_id, variant_id, delivery_id, 1 from stock_batch limit 1`)).toMatch(/duplicate key/);
+  });
+
+  it('keeps a supplier entry and clears only its actor when that person is deleted', async () => {
+    await run(sql`delete from app_user where id = ${a.ownerId}`);
+    expect(await run(sql`select actor, actor_name from supplier_entry`)).toEqual([{ actor: null, actor_name: 'Owner' }]);
+  });
+
+  it('lets a product that was never sold be deleted, with its deliveries and their uses', async () => {
+    const product = await seedProducts(a.shopId, a.branchId, 'Gone', 'Other');
+    await run(sql`insert into delivery_use (shop_id, branch_id, variant_id, place, delivery_id, qty)
+      values (${a.shopId}, ${a.branchId}, ${product.variantId}, 'delivery', ${product.deliveryId}, 1)`);
+    // Only its opening movement stands for history here; the route archives a product that has any.
+    await asSuperuser('delete from stock_movement where variant_id = $1', [product.variantId]);
+    await run(sql`update variant set cost_from = ${product.deliveryId} where id = ${product.variantId}`);
+    await run(sql`delete from stock_batch where variant_id = ${product.variantId}`);
+    await run(sql`delete from product where id = ${product.productId}`);
+    expect(await asSuperuser('select 1 from delivery where id = $1 union all select 1 from delivery_use where variant_id = $2', [product.deliveryId, product.variantId])).toEqual([]);
   });
 });

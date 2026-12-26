@@ -1,7 +1,7 @@
 // The cash book's arithmetic and its fixed lists. Money is in paise.
 
 export const LINE_KINDS = [
-  "bill", "cancel", "return", "payment", "reversal", "refund", "expense", "expense_undone",
+  "bill", "cancel", "return", "payment", "reversal", "refund", "expense", "expense_undone", "supplier", "supplier_undone", "supplier_back", "supplier_back_undone",
   "owner_in", "loan_in", "other_in", "owner_out", "loan_out",
   "move", "undo", "start", "count", "bank_difference", "already_counted",
 ] as const;

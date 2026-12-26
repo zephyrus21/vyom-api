@@ -5,9 +5,9 @@ import { AppError } from './shared/errors.ts';
 import { financialYear, financialYearStart } from './shared/stock-rules.ts';
 
 export type NumberBranch = { shopId: string; branchId: string; code: string };
-export type Series = 'gst' | 'normal' | 'receipt' | 'return_gst' | 'return' | 'expense';
+export type Series = 'gst' | 'normal' | 'receipt' | 'return_gst' | 'return' | 'expense' | 'purchase' | 'supplier_payment' | 'supplier_return';
 
-const PREFIX: Record<Series, string> = { gst: '', normal: 'N', receipt: 'R', return_gst: 'C', return: 'NC', expense: 'E' };
+const PREFIX: Record<Series, string> = { gst: '', normal: 'N', receipt: 'R', return_gst: 'C', return: 'NC', expense: 'E', purchase: 'P', supplier_payment: 'PP', supplier_return: 'PR' };
 
 // The branch as nextNumber needs it. The key share is held until commit, so the code cannot change under a number:
 // a change of code takes the row FOR UPDATE. Call it before any variant or customer is locked.

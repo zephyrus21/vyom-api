@@ -21,7 +21,7 @@ import {
 
 // Shop A's people act on the routes. Shop B is the victim: every id and every value below is its own.
 type Run = 'owner' | 'manager';
-type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return' | 'expense' | 'expenseCategory' | 'account' | 'cashLine' | 'bankCheck';
+type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return' | 'expense' | 'expenseCategory' | 'account' | 'cashLine' | 'bankCheck' | 'supplier' | 'purchase' | 'supplierPayment' | 'supplierReturn';
 
 type Case = {
   route: string;
@@ -70,6 +70,14 @@ const MANAGER_PERMISSIONS: PermissionKey[] = [
   'expense.pay',
   'expense.cancel',
   'store.lists',
+  'suppliers.view',
+  'suppliers.create',
+  'suppliers.edit',
+  'suppliers.status',
+  'suppliers.financial',
+  'purchases.create',
+  'purchases.pay',
+  'items.cost',
 ];
 const LOGO = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -161,7 +169,24 @@ const expenseUndo = () => ({ requestKey: randomUUID(), version: 1, reason: 'x' }
 // Shop A's own bank account.
 let aAccountId = '';
 const inA = () => ({ 'x-branch-id': aBranchId });
+// A product of shop A's own, so that a purchase with shop B's supplier gets as far as the supplier.
+let aVariantId = '';
+const purchaseFor = (variantId: string, supplierId?: string) => ({
+  requestKey: randomUUID(),
+  ...(supplierId === undefined ? { kind: 'made' } : { kind: 'purchase', supplierId, billState: 'later' }),
+  billDate: '2026-01-05',
+  lines: [{ variantId, qty: '1' }],
+});
+const changeFor = () => ({ ...purchaseFor(randomUUID()), version: 1 });
+const cancelFor = () => ({ requestKey: randomUUID(), version: 1, reason: 'x' });
+const goodsBackFor = () => ({ requestKey: randomUUID(), lines: [{ lineNo: 1, qty: '1' }], reason: 'x', settle: 'less' });
+const onReturnFor = {
+  arrived: () => ({ requestKey: randomUUID(), lines: [{ lineNo: 1, qty: '1' }] }),
+  'given-up': () => ({ requestKey: randomUUID(), settle: 'less' }),
+  undo: () => ({ requestKey: randomUUID(), reason: 'x' }),
+};
 const aDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+const paymentFor = () => ({ requestKey: randomUUID(), amount: '1', date: aDay(), parts: [{ way: 'cash', accountId: null, amount: '1' }] });
 const moneyFor = (accountId: string | null) => ({ requestKey: randomUUID(), kind: 'owner_in', amount: '1', accountId, date: aDay() });
 const moveFor = (to: Record<string, string>) => ({ requestKey: randomUUID(), from: { branchId: aBranchId }, to, amount: '1', date: aDay() });
 const countFor = () => ({ requestKey: randomUUID(), counted: '1', openedAt: new Date().toISOString() });
@@ -824,8 +849,49 @@ const CASES: Case[] = [
   { route: 'GET /bank-accounts', runs: BOTH, status: 200, send: (c) => c.get('/bank-accounts') },
   { route: 'POST /bank-accounts', runs: BOTH, status: 201, send: (c, run) => c.post('/bank-accounts', { name: `Account of ${run}` }) },
   { route: 'PATCH /bank-accounts/:id', runs: BOTH, victim: 'account', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.patch(`/bank-accounts/${id}`, { name: 'Hijacked' }) },
+  { route: 'GET /suppliers', runs: BOTH, status: 200, send: (c) => c.get('/suppliers?search=Victim') },
+  { route: 'POST /suppliers', runs: OWNER_ONLY, status: 201, send: (c) => c.post('/suppliers', { requestKey: randomUUID(), name: 'Victim Traders', phone: VICTIM_PHONE }, inA()) },
+  ...(
+    [
+      ['GET /suppliers/:id', (c, id) => c.get(`/suppliers/${id}`)],
+      ['PATCH /suppliers/:id', (c, id) => c.patch(`/suppliers/${id}`, { version: 1, name: 'Hijacked' })],
+      ['DELETE /suppliers/:id', (c, id) => c.del(`/suppliers/${id}`)],
+      ['POST /suppliers/:id/archive', (c, id) => c.post(`/suppliers/${id}/archive`, { archived: true })],
+      ['POST /suppliers/:id/opening', (c, id) => c.post(`/suppliers/${id}/opening`, { amount: '1', date: '2026-01-05' }, inA())],
+      ['GET /suppliers/:id/entries', (c, id) => c.get(`/suppliers/${id}/entries`)],
+    ] as [string, (c: Client, id: string) => Promise<Reply>][]
+  ).map(([route, send]): Case => ({ route, runs: BOTH, victim: 'supplier', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => send(c, id) })),
+  { route: 'POST /suppliers/:id/payments', runs: BOTH, victim: 'supplier', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/suppliers/${id}/payments`, paymentFor(), inA()) },
+  { route: 'GET /supplier-payments/:id', runs: BOTH, victim: 'supplierPayment', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/supplier-payments/${id}`) },
+  { route: 'POST /supplier-payments/:id/undo', runs: BOTH, victim: 'supplierPayment', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/supplier-payments/${id}/undo`, { requestKey: randomUUID(), reason: 'x' }, inA()) },
+  { route: 'POST /purchases', runs: BOTH, victim: 'supplier', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post('/purchases', purchaseFor(aVariantId, id), inA()) },
+  { route: 'POST /purchases', label: 'B variant', runs: BOTH, victim: 'variant', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post('/purchases', purchaseFor(id), inA()) },
+  { route: 'POST /purchases/:id/returns', runs: OWNER_ONLY, victim: 'purchase', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/purchases/${id}/returns`, goodsBackFor(), inA()) },
+  { route: 'GET /supplier-returns/:id', runs: BOTH, victim: 'supplierReturn', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/supplier-returns/${id}`) },
+  ...(['arrived', 'given-up', 'undo'] as const).map((what): Case => ({
+    route: `POST /supplier-returns/:id/${what}`, runs: OWNER_ONLY, victim: 'supplierReturn', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/supplier-returns/${id}/${what}`, onReturnFor[what](), inA()),
+  })),
+  { route: 'POST /purchases/search', runs: BOTH, status: 200, send: (c) => c.post('/purchases/search', { search: 'Victim' }, inA()) },
+  { route: 'GET /purchases/unpriced', runs: BOTH, status: 200, send: (c) => c.get('/purchases/unpriced', inA()) },
+  { route: 'GET /purchases/form', runs: BOTH, victim: 'supplier', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/purchases/form?supplierId=${id}`) },
+  { route: 'GET /products/:id/deliveries', runs: BOTH, victim: 'product', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/products/${id}/deliveries`, inA()) },
+  ...(
+    [
+      ['GET /purchases/:id', (c, id) => c.get(`/purchases/${id}`)],
+      ['PUT /purchases/:id', (c, id) => c.put(`/purchases/${id}`, changeFor(), inA())],
+      ['POST /purchases/:id/cancel', (c, id) => c.post(`/purchases/${id}/cancel`, cancelFor(), inA())],
+      ['PUT /purchases/:id/photos/:no', (c, id) => c.put(`/purchases/${id}/photos/1`, LOGO, { 'content-type': 'image/png', 'x-branch-id': aBranchId })],
+      ['GET /purchases/:id/photos/:no', (c, id) => c.get(`/purchases/${id}/photos/1`)],
+      ['DELETE /purchases/:id/photos/:no', (c, id) => c.del(`/purchases/${id}/photos/1`, inA())],
+    ] as [string, (c: Client, id: string) => Promise<Reply>][]
+  ).map(([route, send]): Case => ({ route, runs: BOTH, victim: 'purchase', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => send(c, id) })),
   { route: 'PATCH /branches/:id', label: 'B account', runs: BOTH, victim: 'account', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.patch(`/branches/${aBranchId}`, { upiAccountId: id }) },
 ];
+
+// A stock batch with the delivery it must belong to, as SQL: $1 shop, $2 branch, $3 variant, $4 expiry date.
+const batchSql = (qty: number) =>
+  `with d as (insert into delivery (shop_id, branch_id, variant_id, kind, size, unit_name, came_on) values ($1, $2, $3, 'opening', ${qty}, 'pcs', '2026-01-05') returning id)
+   insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, expiry_date) select $1, $2, $3, id, ${qty}, $4::date from d returning id`;
 
 type Route = { method: string; url: string; branch?: boolean };
 
@@ -913,6 +979,14 @@ async function snapshotVictim(shopId: string) {
     expense: await q('select * from expense where shop_id = $1'),
     expense_category: await q('select * from expense_category where shop_id = $1 order by id'),
     expense_photo: await q('select * from expense_photo where shop_id = $1'),
+    supplier: await q('select * from supplier where shop_id = $1'),
+    supplier_entry: await q('select * from supplier_entry where shop_id = $1'),
+    supplier_payment: await q('select * from supplier_payment where shop_id = $1'),
+    supplier_return: await q('select * from supplier_return where shop_id = $1'),
+    purchase: await q('select * from purchase where shop_id = $1'),
+    purchase_line: await q('select * from purchase_line where shop_id = $1'),
+    purchase_photo: await q('select * from purchase_photo where shop_id = $1'),
+    delivery: await q('select * from delivery where shop_id = $1 order by id'),
   };
 }
 
@@ -1036,8 +1110,8 @@ beforeAll(async () => {
     JSON.stringify({ id: A_REPLY }),
   ]);
   const [{ id: victimBatch }] = await asSuperuser(
-    'insert into stock_batch (shop_id, branch_id, variant_id, qty) values ($1, $2, $3, 4) returning id',
-    [b.shopId, b.branchId, victimVariant],
+    batchSql(4),
+    [b.shopId, b.branchId, victimVariant, null],
   );
   victimIds.product = victimProduct as string;
   victimIds.variant = victimVariant as string;
@@ -1095,6 +1169,40 @@ beforeAll(async () => {
   victimIds.account = victimAccount as string;
   victimIds.cashLine = victimLine as string;
   victimIds.bankCheck = victimCheck as string;
+  // Shop B's supplier, owed an opening amount.
+  const [{ id: victimSupplier }] = await asSuperuser(
+    "insert into supplier (shop_id, name, phone, opening, opening_date) values ($1, 'Victim Traders', $2, 4321.09, '2026-01-05') returning id",
+    [b.shopId, VICTIM_PHONE],
+  );
+  victimIds.supplier = victimSupplier as string;
+  await asSuperuser(
+    "insert into supplier_entry (shop_id, supplier_id, branch_id, kind, amount, on_date, actor_name) values ($1, $2, $3, 'opening', 4321.09, '2026-01-05', 'x')",
+    [b.shopId, victimSupplier, b.branchId],
+  );
+  // Shop B's purchase from that supplier, with a photo, and shop A's own product.
+  const [{ id: victimPurchase }] = await asSuperuser(
+    `insert into purchase (shop_id, branch_id, number, kind, supplier_id, bill_no, bill_state, bill_date, prices_with_gst, cost_with_gst, actor_name)
+     values ($1, $2, 'QZX/P2627/0001', 'purchase', $3, 'Victim bill', 'has', '2026-01-05', false, true, 'x') returning id`,
+    [b.shopId, b.branchId, victimSupplier],
+  );
+  victimIds.purchase = victimPurchase as string;
+  const [{ id: victimPayment }] = await asSuperuser(
+    "insert into supplier_payment (shop_id, branch_id, supplier_id, number, paid_on, amount, actor_name) values ($1, $2, $3, 'QZX/PP2627/0001', '2026-01-05', 765.43, 'x') returning id",
+    [b.shopId, b.branchId, victimSupplier],
+  );
+  victimIds.supplierPayment = victimPayment as string;
+  const [{ id: victimSupplierReturn }] = await asSuperuser(
+    "insert into supplier_return (shop_id, branch_id, purchase_id, number, on_date, settle, actor_name) values ($1, $2, $3, 'QZX/PR2627/0001', '2026-01-05', 'less', 'x') returning id",
+    [b.shopId, b.branchId, victimPurchase],
+  );
+  victimIds.supplierReturn = victimSupplierReturn as string;
+  await asSuperuser("insert into purchase_photo (shop_id, purchase_id, no, bytes, type, version) values ($1, $2, 1, $3, 'image/png', 7)", [b.shopId, victimPurchase, VICTIM_PHOTO]);
+  const [{ id: aProduct }] = await asSuperuser(
+    "insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values ($1, 'Own goods', $2, 0, false) returning id",
+    [a.shopId, aPcsUnit],
+  );
+  const [{ id: aVariant }] = await asSuperuser('insert into variant (shop_id, product_id, price, sort_order) values ($1, $2, 1, 1) returning id', [a.shopId, aProduct]);
+  aVariantId = aVariant as string;
   before = await snapshotVictim(b.shopId);
   victimTokens = [
     ['bank account id', victimAccount as string],
@@ -1105,6 +1213,11 @@ beforeAll(async () => {
     ['expense payee', 'Victim Vendor'],
     ['expense category', 'Victim outlay'],
     ['shop id', b.shopId],
+    ['victim supplier id', victimIds.supplier],
+    ['purchase id', victimPurchase as string],
+    ['purchase bill', 'Victim bill'],
+    ['supplier payment id', victimPayment as string],
+    ['supplier return id', victimSupplierReturn as string],
     ['shop slug', SHOP_B.slug],
     ['shop name', SHOP_B.name],
     ['tagline', SHOP_B.tagline],
@@ -1205,6 +1318,22 @@ const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply
   'POST /customers/:id/entries/:entryId/reverse': (client, id) =>
     client.post(`/customers/${randomUUID()}/entries/${randomUUID()}/reverse`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': id }),
   'POST /stock/batches/:id/write-off': (client, id) => client.post(`/stock/batches/${randomUUID()}/write-off`, { version: 0 }, { 'x-branch-id': id }),
+  'POST /suppliers/:id/payments': (client, id) => client.post(`/suppliers/${randomUUID()}/payments`, paymentFor(), { 'x-branch-id': id }),
+  'POST /supplier-payments/:id/undo': (client, id) => client.post(`/supplier-payments/${randomUUID()}/undo`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': id }),
+  'POST /purchases': (client, id) => client.post('/purchases', purchaseFor(randomUUID()), { 'x-branch-id': id }),
+  'POST /purchases/search': (client, id) => client.post('/purchases/search', {}, { 'x-branch-id': id }),
+  'GET /purchases/unpriced': (client, id) => client.get('/purchases/unpriced', { 'x-branch-id': id }),
+  'GET /products/:id/deliveries': (client, id) => client.get(`/products/${randomUUID()}/deliveries`, { 'x-branch-id': id }),
+  'PUT /purchases/:id': (client, id) => client.put(`/purchases/${randomUUID()}`, changeFor(), { 'x-branch-id': id }),
+  'POST /purchases/:id/cancel': (client, id) => client.post(`/purchases/${randomUUID()}/cancel`, cancelFor(), { 'x-branch-id': id }),
+  'POST /purchases/:id/returns': (client, id) => client.post(`/purchases/${randomUUID()}/returns`, goodsBackFor(), { 'x-branch-id': id }),
+  'POST /supplier-returns/:id/arrived': (client, id) => client.post(`/supplier-returns/${randomUUID()}/arrived`, onReturnFor.arrived(), { 'x-branch-id': id }),
+  'POST /supplier-returns/:id/given-up': (client, id) => client.post(`/supplier-returns/${randomUUID()}/given-up`, onReturnFor['given-up'](), { 'x-branch-id': id }),
+  'POST /supplier-returns/:id/undo': (client, id) => client.post(`/supplier-returns/${randomUUID()}/undo`, onReturnFor.undo(), { 'x-branch-id': id }),
+  'PUT /purchases/:id/photos/:no': (client, id) => client.put(`/purchases/${randomUUID()}/photos/1`, LOGO, { 'content-type': 'image/png', 'x-branch-id': id }),
+  'DELETE /purchases/:id/photos/:no': (client, id) => client.del(`/purchases/${randomUUID()}/photos/1`, { 'x-branch-id': id }),
+  'POST /suppliers': (client, id) => client.post('/suppliers', { requestKey: randomUUID(), name: 'x' }, { 'x-branch-id': id }),
+  'POST /suppliers/:id/opening': (client, id) => client.post(`/suppliers/${randomUUID()}/opening`, { amount: '1', date: '2026-01-05' }, { 'x-branch-id': id }),
   'POST /expenses': (client, id) => client.post('/expenses', expenseFor(randomUUID()), { 'x-branch-id': id }),
   'POST /expenses/search': (client, id) => client.post('/expenses/search', {}, { 'x-branch-id': id }),
   'GET /expenses/payees': (client, id) => client.get('/expenses/payees', { 'x-branch-id': id }),
@@ -1327,11 +1456,11 @@ describe("stock routes act in the header's branch", () => {
     );
     const [{ id: reason }] = await asSuperuser('select id from stock_reason where shop_id = $1 and not is_loss limit 1', [aShopId]);
     const [{ id: mainBatch }] = await asSuperuser(
-      'insert into stock_batch (shop_id, branch_id, variant_id, qty, expiry_date) values ($1, $2, $3, 5, $4) returning id',
+      batchSql(5),
       [aShopId, aBranchId, variant, '2027-05-01'],
     );
     const [{ id: otherBatch }] = await asSuperuser(
-      'insert into stock_batch (shop_id, branch_id, variant_id, qty, expiry_date) values ($1, $2, $3, 7, $4) returning id',
+      batchSql(7),
       [aShopId, otherBranchId, variant, '2027-06-01'],
     );
     const owner = clients.owner;
@@ -1390,7 +1519,7 @@ describe("product list routes act in the header's branch", () => {
     const beforeMain = await summary(main);
     const beforeOther = await summary(other);
 
-    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, qty) values ($1, $2, $3, 8)', [aShopId, otherBranchId, variant]);
+    await asSuperuser(batchSql(8), [aShopId, otherBranchId, variant, null]);
 
     const listed = async (header: Record<string, string>) => {
       const r = await owner.get('/products?search=Branch%20list%20tea&sort=name&offset=0', header);

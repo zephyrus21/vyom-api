@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp, type App } from '../src/app.ts';
 import { closeDb } from '../src/db/client.ts';
 import { HEADINGS } from '../src/import.ts';
-import { ALL_PERMISSIONS } from '../src/shared/permissions.ts';
+import { ALL_PERMISSIONS, ROLE_PRESETS } from '../src/shared/permissions.ts';
 import { STARTER_KEYS, STARTER_LISTS, STARTER_REASONS, type StarterKey } from '../src/shared/starter-lists.ts';
 import { asSuperuser, loginAs, loginPlatformAs, OWNER_PASSWORD, resetDb, seedPlatformAdmin, type Client, type Reply } from './helpers.ts';
 
@@ -289,7 +289,7 @@ describe('any shop: six kinds of shop, set up from "Any shop" through public rou
       ['opening', '3', false],
     ]);
 
-    // Stock in: two boxes, then 30 loose pieces by the piece, then one more box. All join the one batch with no date.
+    // Stock in: two boxes, then 30 loose pieces by the piece, then one more box. Each delivery keeps its own batch.
     // 2 boxes: status low. Value 2 x 180 = 360, then + 30 x 1.80 = 54: 414. Then + 1 box: 3 boxes and 30 pieces, 540 + 54 = 594.
     expect(body(await stockIn(s, screw, '2'), 200).status).toBe('low');
     expect(body(await stockIn(s, screw, '30', { inPieces: true }), 200)).toEqual({
@@ -299,7 +299,7 @@ describe('any shop: six kinds of shop, set up from "Any shop" through public rou
     });
     expect(await summary(s)).toEqual({ products: 1, stockValue: '414.00', lowOrOut: 1, expiring: 0, short: 0 });
     body(await stockIn(s, screw, '1'), 200);
-    expect(await batches(s, id)).toMatchObject([{ packs: '3', loose: '30' }]);
+    expect(await batches(s, id)).toMatchObject([{ packs: '2', loose: '0' }, { packs: '0', loose: '30' }, { packs: '1', loose: '0' }]);
     expect(await summary(s)).toEqual({ products: 1, stockValue: '594.00', lowOrOut: 1, expiring: 0, short: 0 });
     // The three receipts, newest first: a box, 30 pieces by the piece, and 2 boxes.
     expect((await history(s, id)).slice(0, 3).map((m: Json) => [m.type, m.qty, m.inPieces])).toEqual([
@@ -483,10 +483,10 @@ describe('any shop: six kinds of shop, set up from "Any shop" through public rou
       { label: 'Publisher', value: 'Penguin' },
     ]);
 
-    // Three more copies of the second title come in. They join its batch, which has no date: 12 + 3 = 15 copies.
+    // Three more copies of the second title come in, as a delivery of their own: 12 + 3 = 15 copies.
     // Value 4 x 350 + 15 x 420 = 1400 + 6300 = 7700.
     expect(body(await stockIn(s, vid(await detail(s, second)), '3'), 200).status).toBe('ok');
-    expect(await batches(s, second)).toMatchObject([{ packs: '15', loose: '0' }]);
+    expect(await batches(s, second)).toMatchObject([{ packs: '12', loose: '0' }, { packs: '3', loose: '0' }]);
     expect(await summary(s)).toEqual({ products: 2, stockValue: '7700.00', lowOrOut: 1, expiring: 0, short: 0 });
     expect((await history(s, second))[0]).toMatchObject({ type: 'in', qty: '3' });
   });
@@ -914,6 +914,133 @@ describe('returns, exchanges and points in every kind of shop', () => {
   }, 30_000);
 });
 
+// Buying, in every kind of shop. A delivery a Storekeeper records without prices settles a sale made before it; the Owner
+// enters the prices, sells, corrects one, takes a return, returns goods both ways and pays. "Packed" is bought by the box or
+// pack of 10 where the list has packs, else by the pair or piece. "Loose" is in the list's decimal unit where it has one.
+// Both are dated where the list has dates. The costs are 70 a packed one and 40, later 50, for one loose.
+describe('buying, selling, correcting and returning in every kind of shop', () => {
+  it.each(STARTER_KEYS)('starter "%s": stock, the supplier balance and the drawer are as worked out by hand', async (key) => {
+    const s = await start('any-buy', key);
+    const list = STARTER_LISTS[key];
+    const unitNamed = (...names: string[]) => list.units.find((u) => names.includes(u.name));
+    const packUnit = list.usesPacks ? unitNamed('box', 'pack')! : (unitNamed('pair') ?? unitNamed('pcs'))!;
+    const decimalUnit = list.units.find((u) => u.allowsDecimals);
+    const dated = list.usesExpiry;
+    const date = today();
+    const get = async (url: string): Promise<Json> => body(await s.c.get(url, at(s)), 200);
+    const post = async (url: string, payload: Json, status = 201, who = s): Promise<Json> =>
+      body(await who.c.post(url, { requestKey: randomUUID(), ...payload }, at(who)), status);
+
+    const item = async (name: string, price: string, unit: string, over: Json = {}) =>
+      detail(s, await newProduct(s, { name, unitId: await unitId(s, unit), gstRate: '0', tracksExpiry: dated, variants: [variant([], price)], ...over }));
+    const packed = await item('Packed item', '100', packUnit.name, list.usesPacks ? { pieceUnitId: await unitId(s, 'pcs'), packSize: '10' } : {});
+    const loose = await item('Loose item', '60', (decimalUnit ?? unitNamed('pcs'))!.name);
+    const [p, l] = [vid(packed), vid(loose)];
+    const stock = async () => [(await detail(s, packed.id)).variants[0].stock, (await detail(s, loose.id)).variants[0].stock];
+    const holds = (packs: string, loosePieces: string, looseQty: string) => [{ packs, loose: loosePieces }, { packs: looseQty, loose: '0' }];
+
+    expect((await s.c.post('/cashbook/counts', { requestKey: randomUUID(), openedAt: (await get('/cashbook/here')).now, counted: '1000' }, at(s))).statusCode).toBe(201);
+    const supplierId = (await post('/suppliers', { name: 'Sharma Traders' })).id as string;
+
+    const sell = (lines: [variantId: string, price: string, qty: string, inPieces?: boolean][], total: string) =>
+      post('/bills', {
+        kind: 'normal',
+        lines: lines.map(([variantId, price, qty, inPieces = false]) => ({ variantId, inPieces, qty, discount: null, seen: { price, gstRate: '0' } })),
+        discount: null, customer: null, payments: { cash: total }, seenTotal: total, seen: { pricesIncludeGst: true, roundBills: true },
+      });
+
+    // 1. Sold before any stock: 1.5 at 60 = 90, or 2 = 120.
+    const early = decimalUnit ? '1.5' : '2';
+    await sell([[l, '60', early]], decimalUnit ? '90' : '120');
+    expect((await detail(s, loose.id)).variants[0].short).toEqual({ packs: early, loose: '0' });
+
+    // 2. A Storekeeper takes the delivery in: 6 packed and 10 loose, no prices. The waiting sale is settled.
+    body(await s.c.post('/staff', { userId: 'keeper', name: 'Keeper', password: OWNER_PASSWORD, permissions: ROLE_PRESETS.Storekeeper, branchIds: [s.branch] }), 201);
+    const first = await loginAs(app, 'any-buy', 'keeper');
+    body(await first.post('/me/password', { current: OWNER_PASSWORD, next: OWNER_NEW_PASSWORD }), 204);
+    const keeper: Shop = { c: await loginAs(app, 'any-buy', 'keeper', OWNER_NEW_PASSWORD), branch: s.branch };
+    const goods = (variantId: string, qty: string, expiry: number, more: Json = {}): Json => ({
+      variantId, qty, ...(dated && { expiryDate: daysFromToday(expiry) }), ...more,
+    });
+    const bought = await post('/purchases', { kind: 'purchase', supplierId, billState: 'later', billDate: date, lines: [goods(p, '6', 60), goods(l, '10', 30)] }, 201, keeper);
+    expect(bought).toMatchObject({ pricesMissing: true, billMissing: true, lines: [{ onHand: list.usesPacks ? '60' : '6' }, { onHand: decimalUnit ? '8.5' : '8', settled: early }] });
+    expect(JSON.stringify(bought)).not.toMatch(/"(price|value|total|owed|amounts|money)"/);
+    expect((await detail(s, loose.id)).variants[0].short).toEqual({ packs: '0', loose: '0' });
+    expect(await stock()).toEqual(holds('6', '0', decimalUnit ? '8.5' : '8'));
+    const supplier = async () => (await get(`/suppliers/${supplierId}`)).money;
+    expect(await supplier()).toMatchObject({ balance: '0.00', final: false });
+
+    // 3. The Owner enters the prices: 6 x 70 + 10 x 40 = 420 + 400 = 820.
+    const change = async (loosePrice: string): Promise<Json> => {
+      const now = await get(`/purchases/${bought.id}`);
+      const lines = [goods(p, '6', 60, { lineNo: 1, price: '70' }), goods(l, '10', 30, { lineNo: 2, price: loosePrice })];
+      const form = { requestKey: randomUUID(), version: now.version, kind: 'purchase', supplierId, billState: 'has', billNo: 'B-1', billDate: date, lines };
+      return body(await s.c.put(`/purchases/${bought.id}`, form, at(s)), 200);
+    };
+    expect((await change('40')).purchase).toMatchObject({ pricesMissing: false, amounts: { total: '820.00', final: true } });
+    expect(await supplier()).toMatchObject({ balance: '820.00', final: true });
+
+    // 4. A sale: one pack at 100 and 5 pieces at 10, or 2 at 100, and 2 loose at 60: 270 or 320.
+    const sale = await sell(
+      list.usesPacks ? [[p, '100', '1'], [p, '10', '5', true], [l, '60', '2']] : [[p, '100', '2'], [l, '60', '2']],
+      list.usesPacks ? '270' : '320',
+    );
+    expect(await stock()).toEqual(holds('4', list.usesPacks ? '5' : '0', decimalUnit ? '6.5' : '6'));
+
+    // 5. The loose price was 50, not 40: 420 + 500 = 920. The goods sold before are costed again, stock is as it was.
+    const corrected = await change('50');
+    expect(corrected.updatedSales.lines).toMatchObject([{ lineNo: 2 }]);
+    expect(corrected.purchase.amounts.total).toBe('920.00');
+    expect((await get(`/products/${loose.id}/deliveries`)).items).toMatchObject([{ cost: '50.00' }]);
+    expect((await supplier()).balance).toBe('920.00');
+    expect(await stock()).toEqual(holds('4', list.usesPacks ? '5' : '0', decimalUnit ? '6.5' : '6'));
+
+    // 6. One loose comes back from the customer for 60 in cash.
+    await post(`/bills/${sale.id}/returns`, {
+      lines: [{ lineNo: list.usesPacks ? 3 : 2, qty: '1', sellable: true }], give: 'money', method: 'cash', outsideRules: false,
+      seen: { value: '60', lowered: '0', give: '60', returns: 0 },
+    });
+
+    // 7. One pack goes back to the supplier for less to pay: 920 - 70 = 850.
+    await post(`/purchases/${bought.id}/returns`, { lines: [{ lineNo: 1, qty: '1' }], reason: 'Damaged', settle: 'less' });
+    expect((await supplier()).balance).toBe('850.00');
+
+    // 8. Four loose go back to be replaced, and come as 1 and then 3. Nothing changes in what is owed.
+    const swap = await post(`/purchases/${bought.id}/returns`, { lines: [{ lineNo: 2, qty: '4' }], reason: 'Wrong kind', settle: 'replacement' });
+    expect(await stock()).toEqual(holds('3', list.usesPacks ? '5' : '0', decimalUnit ? '3.5' : '3'));
+    const arrive = (qty: string, expiry: number) =>
+      post(`/supplier-returns/${swap.return.id}/arrived`, { lines: [{ lineNo: 2, qty, ...(dated && { expiryDate: daysFromToday(expiry) }) }] }, 200);
+    expect((await arrive('1', 40)).return.lines).toMatchObject([{ arrived: '1', toCome: '3' }]);
+    const all = await arrive('3', 50);
+    expect(all.return.lines).toMatchObject([{ arrived: '4', toCome: '0' }]);
+    expect(all.purchase).toMatchObject({ stillToCome: false, lines: [{}, { onHand: decimalUnit ? '3.5' : '3', replacementOnHand: '4' }] });
+    expect((await supplier()).balance).toBe('850.00');
+
+    // 9. A second purchase, 5 loose at 50 = 250: 1100 is owed. 250 is paid for this bill, then 300 for none, which goes
+    // to the oldest. 1100 - 250 - 300 = 550, all of it on the first bill.
+    const second = await post('/purchases', { kind: 'purchase', supplierId, billState: 'has', billNo: 'B-2', billDate: date, lines: [goods(l, '5', 45, { price: '50' })] });
+    expect((await supplier()).balance).toBe('1100.00');
+    const pay = (amount: string, picks: string[]) =>
+      post(`/suppliers/${supplierId}/payments`, { amount, date, parts: [{ way: 'cash', accountId: null, amount }], picks });
+    const picked = await pay('250', [second.id]);
+    await pay('300', []);
+    const bills = async () => (await supplier()).bills.map((b: Json) => [b.billNo, b.left, b.state]).sort();
+    expect(await bills()).toEqual([['B-1', '550.00', 'unpaid'], ['B-2', '0.00', 'paid']]);
+    expect((await supplier()).balance).toBe('550.00');
+
+    // 10. The picked payment is undone: its 250 is owed again on the second bill.
+    await post(`/supplier-payments/${picked.id}/undo`, { reason: 'Never paid', cashBack: 'now' }, 200);
+    expect(await bills()).toEqual([['B-1', '550.00', 'unpaid'], ['B-2', '250.00', 'unpaid']]);
+    expect((await supplier()).balance).toBe('800.00');
+
+    // Stock: 3 packed (and 5 pieces), loose 3.5 + 4 + 5 = 12.5, or 3 + 4 + 5 = 12.
+    expect(await stock()).toEqual(holds('3', list.usesPacks ? '5' : '0', decimalUnit ? '12.5' : '12'));
+    // The drawer: counted 1000, the two sales, 60 given back, 250 paid and undone, 300 paid.
+    const cash = 1000 + (decimalUnit ? 90 : 120) + (list.usesPacks ? 270 : 320) - 60 - 250 - 300 + 250;
+    expect((await get('/cashbook/drawer')).balance).toBe(`${cash}.00`);
+  }, 30_000);
+});
+
 // Cost is the one thing a person without items.cost must never get back. Every product here has a cost, so a leak on any
 // route shows one of the amounts below. The totals are worked out by hand: cost times quantity.
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
@@ -925,7 +1052,8 @@ const COST_AMOUNTS = [
   '987.65', // Rice cost
   '345.10', // Curd cost
   '2962.95', // Rice loss: 3 x 987.65
-  '6172.80', // Tea write-off: 5 x 1234.56
+  '3703.68', // Tea write-off of the older delivery: 3 x 1234.56
+  '2469.12', // and of the newer: 2 x 1234.56
   '4938.24', // Tea on hand: 4 x 1234.56
   '6913.55', // Rice on hand: 7 x 987.65
   '1380.40', // Curd on hand: 4 x 345.10
@@ -1030,6 +1158,33 @@ const CALLED_ROUTES = [
   'GET /bank-accounts',
   'POST /bank-accounts',
   'PATCH /bank-accounts/:id',
+  'GET /suppliers',
+  'POST /suppliers',
+  'GET /suppliers/:id',
+  'PATCH /suppliers/:id',
+  'DELETE /suppliers/:id',
+  'POST /suppliers/:id/archive',
+  'POST /suppliers/:id/opening',
+  'GET /suppliers/:id/entries',
+  'POST /suppliers/:id/payments',
+  'GET /supplier-payments/:id',
+  'POST /supplier-payments/:id/undo',
+  'POST /purchases',
+  'POST /purchases/search',
+  'GET /purchases/unpriced',
+  'GET /purchases/form',
+  'GET /purchases/:id',
+  'PUT /purchases/:id',
+  'POST /purchases/:id/cancel',
+  'POST /purchases/:id/returns',
+  'GET /supplier-returns/:id',
+  'POST /supplier-returns/:id/arrived',
+  'POST /supplier-returns/:id/given-up',
+  'POST /supplier-returns/:id/undo',
+  'PUT /purchases/:id/photos/:no',
+  'GET /purchases/:id/photos/:no',
+  'DELETE /purchases/:id/photos/:no',
+  'GET /products/:id/deliveries',
   'POST /expenses',
   'POST /expenses/search',
   'GET /expenses/payees',
@@ -1148,11 +1303,13 @@ describe('cost never reaches a person without items.cost', () => {
     answer(await call(clerk, 'PATCH', '/stock/batches/:id', `/stock/batches/${curdBatch.id}`, { version: curdBatch.version + 9, expiryDate: daysFromToday(10) }), 'PATCH /stock/batches/:id (old version)', 409);
     answer(await call(clerk, 'PATCH', '/stock/batches/:id', `/stock/batches/${curdBatch.id}`, { version: curdBatch.version, expiryDate: daysFromToday(10) }), 'PATCH /stock/batches/:id', 204);
 
-    // Tea still holds 5, so a delete is refused. Then the write-off of Tea's one batch of 5: loss at cost 5 x 1234.56 = 6172.80.
+    // Tea still holds 5, so a delete is refused. Then the write-off of Tea's two batches, 3 and 2: losses at cost 3703.68 and 2469.12.
     expect(answer(await call(clerk, 'DELETE', '/products/:id', teaUrl), 'DELETE /products/:id (stock)', 409).error.code).toBe('HAS_STOCK');
     const left = answer(await call(clerk, 'GET', '/products/:id/batches', `${teaUrl}/batches`), 'GET /products/:id/batches (Tea)', 200).items[0];
     answer(await call(clerk, 'POST', '/stock/batches/:id/write-off', `/stock/batches/${left.id}/write-off`, { version: left.version + 9 }), 'POST /stock/batches/:id/write-off (old version)', 409);
     answer(await call(clerk, 'POST', '/stock/batches/:id/write-off', `/stock/batches/${left.id}/write-off`, { version: left.version }), 'POST /stock/batches/:id/write-off', 204);
+    const newer = answer(await call(clerk, 'GET', '/products/:id/batches', `${teaUrl}/batches`), 'GET /products/:id/batches (Tea, newer)', 200).items[0];
+    answer(await call(clerk, 'POST', '/stock/batches/:id/write-off', `/stock/batches/${newer.id}/write-off`, { version: newer.version }), 'POST /stock/batches/:id/write-off', 204);
 
     // Import: a cost cell is refused in the preview and in the import; a file with no cost is accepted.
     const jug = { Name: 'Jug', Unit: 'pcs', 'Sell price': '150', 'GST rate': '5', 'Tracks expiry': 'No' };
@@ -1172,13 +1329,13 @@ describe('cost never reaches a person without items.cost', () => {
     expect((await s.c.get(`/products/${lamp}`, at(s))).statusCode).toBe(404);
     answer(await call(clerk, 'DELETE', '/products/:id/photo', `${teaUrl}/photo`), 'DELETE /products/:id/photo', 204);
 
-    // The owner's totals at cost: Tea's loss, Rice's loss, and the write-off of 5 Tea. None is visible to the person.
+    // The owner's totals at cost: Tea's loss, Rice's loss, and the write-offs of 5 Tea. None is visible to the person.
     const teaLog = await history(s, tea);
-    expect(JSON.stringify(teaLog)).toContain('6172.80');
+    for (const loss of ['3703.68', '2469.12']) expect(JSON.stringify(teaLog)).toContain(loss);
     expect(JSON.stringify(await history(s, rice))).toContain('2962.95');
     // The person's own Tea log: no loss value on any line, in the order it happened, newest first.
     const clerkLog = answer(await call(clerk, 'GET', '/products/:id/history', `${teaUrl}/history`), 'GET /products/:id/history (Tea, last)', 200).items;
-    expect(clerkLog.map((m: Json) => m.type)).toEqual(['write_off', 'out', 'in', 'out', 'opening']);
+    expect(clerkLog.map((m: Json) => m.type)).toEqual(['write_off', 'write_off', 'out', 'in', 'out', 'opening']);
     for (const movement of clerkLog) expect(movement).not.toHaveProperty('lossValue');
     answer(await call(clerk, 'DELETE', '/products/:id', teaUrl), 'DELETE /products/:id (archive)', 204);
 
@@ -1322,6 +1479,70 @@ describe('cost never reaches a person without items.cost', () => {
     await write('/expenses/:id/refuse', `/expenses/${waiting.id}/refuse`, 200, { version: waiting.version, reason: 'Not ours' });
     await money('POST', '/expenses/search', '/expenses/search', 200, {});
     await read('/expenses/payees');
+
+    const supplier = await write('/suppliers', '/suppliers', 201, { name: 'Wholesale' });
+    const theirs = `/suppliers/${supplier.id}`;
+    await money('POST', '/suppliers/:id/opening', `${theirs}/opening`, 204, { amount: '50', date: today() });
+    await read('/suppliers');
+    await read('/suppliers/:id', theirs);
+    await read('/suppliers/:id/entries', `${theirs}/entries`);
+    await money('PATCH', '/suppliers/:id', theirs, 204, { version: 1, note: 'Mondays' });
+    await money('POST', '/suppliers/:id/archive', `${theirs}/archive`, 409, { archived: true });
+    await money('DELETE', '/suppliers/:id', theirs, 409);
+
+    // The owner buys cocoa at Tea's cost, with charges so that what is owed is another figure: the clerk reads every answer.
+    const cocoa = await newProduct(s, { name: 'Cocoa', unitId: pcs, variants: [variant([], '2000')] });
+    const cocoaV = vid(await detail(s, cocoa));
+    const bought = body(
+      await s.c.post(
+        '/purchases',
+        { requestKey: randomUUID(), kind: 'purchase', supplierId: supplier.id, billState: 'later', billDate: today(), charges: '10', lines: [{ variantId: cocoaV, qty: '1', price: '1234.56' }] },
+        at(s),
+      ),
+      201,
+    );
+    expect(JSON.stringify(bought)).toContain('1234.56');
+    const goods = { kind: 'purchase', supplierId: supplier.id, billState: 'later', billDate: today() };
+    await write('/purchases', '/purchases', 201, { ...goods, lines: [{ variantId: cocoaV, qty: '1' }] });
+    await write('/purchases', '/purchases', 403, { ...goods, lines: [{ variantId: cocoaV, qty: '1', price: '5' }] });
+    await read('/purchases/form', `/purchases/form?supplierId=${supplier.id}`);
+    await money('POST', '/purchases/search', '/purchases/search', 200, {});
+    await money('GET', '/purchases/unpriced', '/purchases/unpriced', 403);
+    const purchased = `/purchases/${bought.id}`;
+    await read('/purchases/:id', purchased);
+    await read('/suppliers/:id', theirs);
+    expect((await call(clerk, 'PUT', '/purchases/:id/photos/:no', `${purchased}/photos/1`, PNG, { 'content-type': 'image/png' })).statusCode).toBe(204);
+    await money('GET', '/purchases/:id/photos/:no', `${purchased}/photos/1`, 403);
+    // The photo stays: without the price right only an empty place is filled.
+    await money('DELETE', '/purchases/:id/photos/:no', `${purchased}/photos/1`, 403);
+    // Payments, also at the door: what is owed, which holds the cost and the charges, is asked about and answered.
+    const paying = { amount: '1', date: today(), parts: [{ way: 'cash', accountId: null, amount: '1' }] };
+    const payment = await write('/suppliers/:id/payments', `${theirs}/payments`, 201, { ...paying, picks: [bought.id] });
+    await read('/supplier-payments/:id', `/supplier-payments/${payment.id}`);
+    await write('/suppliers/:id/payments', `${theirs}/payments`, 409, { ...paying, amount: '99999', parts: [{ way: 'cash', accountId: null, amount: '99999' }] });
+    await write('/purchases', '/purchases', 201, { ...goods, lines: [{ variantId: cocoaV, qty: '1' }], pay: paying });
+    await write('/supplier-payments/:id/undo', `/supplier-payments/${payment.id}/undo`, 200, { reason: 'Twice' });
+    await money('POST', '/cashbook/lines/search', '/cashbook/lines/search', 200, { kinds: ['supplier', 'supplier_undone'] });
+    await read('/suppliers/:id', theirs);
+    await read('/products/:id/deliveries', `/products/${cocoa}/deliveries`);
+    // Goods back to the supplier: the owner returns them, the clerk reads every answer about it and may do nothing.
+    const sent = body(await s.c.post(`/purchases/${bought.id}/returns`, { requestKey: randomUUID(), lines: [{ lineNo: 1, qty: '1' }], reason: 'Damaged', settle: 'replacement' }, at(s)), 201);
+    expect(JSON.stringify(sent)).toContain('1234.56');
+    const goingBack = `/supplier-returns/${sent.return.id}`;
+    await read('/supplier-returns/:id', goingBack);
+    await read('/purchases/:id', purchased);
+    await read('/suppliers/:id', theirs);
+    await write('/purchases/:id/returns', `${purchased}/returns`, 403, { lines: [{ lineNo: 1, qty: '1' }], reason: 'x', settle: 'less' });
+    await write('/supplier-returns/:id/arrived', `${goingBack}/arrived`, 403, { lines: [{ lineNo: 1, qty: '1' }] });
+    await write('/supplier-returns/:id/given-up', `${goingBack}/given-up`, 403, { settle: 'less' });
+    await write('/supplier-returns/:id/undo', `${goingBack}/undo`, 403, { reason: 'x' });
+    body(await s.c.post(`${goingBack}/undo`, { requestKey: randomUUID(), reason: 'Kept' }, at(s)), 200);
+    // Putting one right and cancelling one, without the price right: only while no price is there.
+    const open = await write('/purchases', '/purchases', 201, { ...goods, lines: [{ variantId: cocoaV, qty: '1' }] });
+    const changed = await money('PUT', '/purchases/:id', `/purchases/${open.id}`, 200, { ...goods, requestKey: randomUUID(), version: 1, lines: [{ lineNo: 1, variantId: cocoaV, qty: '2' }] });
+    await money('PUT', '/purchases/:id', purchased, 403, { ...goods, requestKey: randomUUID(), version: 1, lines: [{ lineNo: 1, variantId: cocoaV, qty: '2' }] });
+    await write('/purchases/:id/cancel', `/purchases/${open.id}/cancel`, 200, { version: changed.purchase.version, reason: 'Twice' });
+    await write('/purchases/:id/cancel', `${purchased}/cancel`, 200, { version: 1, reason: 'Twice' });
 
     // Last: every route the test calls is in the table, and no table entry is left uncalled.
     expect(CALLED_ROUTES.filter((key) => !called.has(key)), 'table entries no case called').toEqual([]);

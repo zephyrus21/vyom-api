@@ -68,6 +68,10 @@ const PUT_RIGHT: Partial<Record<LineKind, string>> = {
   refund: 'This was written by handing credit back, and stays with it.',
   expense: 'This was written by an expense. Cancel the expense to put it right.',
   expense_undone: 'This was written by cancelling an expense. Record the expense again.',
+  supplier: 'This was written by a payment to a supplier. Undo the payment to put it right.',
+  supplier_undone: 'This was written by undoing a payment to a supplier. Record the payment again.',
+  supplier_back: 'This was written by money a supplier gave back for returned goods. Undo it on the purchase to put it right.',
+  supplier_back_undone: 'This was written by an undo on a return to a supplier. Record the money again on the purchase.',
   start: "A count can't be undone. Count the drawer again.",
   count: "A count can't be undone. Count the drawer again.",
   bank_difference: 'This came from a bank check. Check the account again to put it right.',
@@ -94,8 +98,8 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     select l.id, l.branch_id, br.name as branch_name, l.account_id, a.name as account_name, l.amount::text as amount, l.way, l.kind,
       l.on_date::text as on_date, ${utc(sql`l.created_at`)} as at, l.actor_name,
       -- An expense's lines carry no words of their own: the expense says what it was.
-      coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number) as ref,
-      l.bill_id, l.return_id, l.entry_id, e.customer_id, l.expense_id, l.count_no, l.check_id, l.move_id, l.undoes, l.covers,
+      coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, s.name, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number, sp.number, sr.number) as ref,
+      l.bill_id, l.return_id, l.entry_id, e.customer_id, l.expense_id, l.supplier_payment_id, l.count_no, l.check_id, l.move_id, l.undoes, l.covers,
       exists (select 1 from cash_line u where u.shop_id = l.shop_id and u.undoes = l.id) as undone,
       -- The drawers a move touches: undoing it needs each of them.
       array(select m.branch_id from cash_line m where m.shop_id = l.shop_id and m.move_id = l.move_id and m.kind = 'move' and m.account_id is null) as move_drawers
@@ -106,6 +110,10 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     left join bill_return r on r.shop_id = l.shop_id and r.id = l.return_id
     left join customer_entry e on e.shop_id = l.shop_id and e.id = l.entry_id
     left join expense x on x.shop_id = l.shop_id and x.id = l.expense_id
+    left join supplier_payment sp on sp.shop_id = l.shop_id and sp.id = l.supplier_payment_id
+    left join supplier_return sr on sr.shop_id = l.shop_id and sr.id = l.supplier_return_id
+    left join purchase pu on pu.shop_id = sr.shop_id and pu.id = sr.purchase_id
+    left join supplier s on s.shop_id = l.shop_id and s.id = coalesce(sp.supplier_id, pu.supplier_id)
     where l.shop_id = ${shopId}::uuid and ${where}
     order by l.on_date desc, l.seq desc limit ${limit}`);
   const mayUndo = hasPermission(user, 'cashbook.entry');
@@ -129,6 +137,7 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     entryId: r.entry_id,
     customerId: r.customer_id,
     expenseId: r.expense_id,
+    supplierPaymentId: r.supplier_payment_id,
     countNo: r.count_no,
     checkId: r.check_id,
     moveId: r.move_id,

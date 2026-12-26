@@ -190,14 +190,14 @@ export const PERMISSION_CATALOG: PermissionGroup[] = [
   {
     title: "Suppliers & Purchasing",
     perms: [
-      { key: "suppliers.view", label: "View suppliers", hint: "Browse supplier records and the products they supply" },
-      { key: "suppliers.create", label: "Add suppliers", hint: "Create a new external or in-house supplier" },
-      { key: "suppliers.edit", label: "Edit suppliers", hint: "Change contact, address, GSTIN or payment terms" },
-      { key: "suppliers.status", label: "Activate & deactivate suppliers", hint: "Retire a supplier without losing their history" },
-      { key: "purchases.create", label: "Record purchases", hint: "Enter and post a purchase invoice or in-house receipt" },
-      { key: "purchases.pay", label: "Record supplier payments", hint: "Log money paid to a supplier, with date and mode" },
-      { key: "purchases.return", label: "Raise purchase returns", hint: "Issue a credit note against a posted invoice" },
-      { key: "suppliers.financial", label: "View supplier money", hint: "Amounts, balances and the account summary" },
+      { key: "suppliers.view", label: "View suppliers", hint: "See suppliers, what was bought from them, and the branch's purchases" },
+      { key: "suppliers.create", label: "Add suppliers", hint: "Add a new supplier" },
+      { key: "suppliers.edit", label: "Edit suppliers", hint: "Change name, contact, address, GSTIN or days to pay" },
+      { key: "suppliers.status", label: "Activate & deactivate suppliers", hint: "Put a supplier away without losing their history" },
+      { key: "purchases.create", label: "Record purchases", hint: "Record, change and cancel purchases and goods made here" },
+      { key: "purchases.pay", label: "Record supplier payments", hint: "Pay a supplier, and undo a payment" },
+      { key: "purchases.return", label: "Raise purchase returns", hint: "Return goods to a supplier; also needs View & set purchase price" },
+      { key: "suppliers.financial", label: "View supplier money", hint: "What is owed, due and unpaid bills, and payments" },
       { key: "suppliers.reports", label: "Supplier reports", hint: "The six purchase reports and their exports" },
     ],
   },
@@ -311,6 +311,14 @@ export const AVAILABLE_PERMISSIONS: PermissionKey[] = [
   "expense.create",
   "expense.pay",
   "expense.cancel",
+  "suppliers.view",
+  "suppliers.create",
+  "suppliers.edit",
+  "suppliers.status",
+  "purchases.create",
+  "purchases.pay",
+  "purchases.return",
+  "suppliers.financial",
 ];
 
 export type PresetRole = "Admin" | "Manager" | "Cashier" | "Storekeeper";
@@ -324,8 +332,8 @@ export type PresetRole = "Admin" | "Manager" | "Cashier" | "Storekeeper";
  *
  * The two staff roles are disjoint by design: Cashier owns the counter, Manager
  * owns the stockroom, customers, reports and store operations but never the
- * till or the dashboard. Storekeeper is Manager narrowed to stock,
- * without what the shop paid (`items.cost`): with the price it shows the margin.
+ * till or the dashboard. Storekeeper is Manager narrowed to stock and to receiving
+ * goods, without what the shop paid (`items.cost`): with the price it shows the margin.
  *
  * The activity log and attendance are supervisory, so only Admin and Manager
  * get them. No preset below Admin gets `*.delete`: cancelling and writing off
@@ -424,6 +432,9 @@ export const ROLE_PRESETS: Record<PresetRole, PermissionKey[]> = {
     "stock.expiry",
     "items.create",
     "items.edit",
+    // Records what came in: quantities only, without `items.cost`.
+    "suppliers.view",
+    "purchases.create",
     // Sees the register and moves consumable stock, but never issues an asset.
     "assets.view",
     "consumables.view",

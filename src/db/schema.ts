@@ -343,8 +343,11 @@ export const variant = pgTable(
     sortOrder: integer('sort_order').notNull(),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: now(),
+    // The delivery that set costPrice; null: it was typed.
+    costFrom: uuid('cost_from'),
   },
-  (t) => [
+  (t): PgTableExtraConfigValue[] => [
+    foreignKey({ columns: [t.shopId, t.costFrom], foreignColumns: [delivery.shopId, delivery.id] }),
     unique('variant_shop_id_id_key').on(t.shopId, t.id),
     foreignKey({ columns: [t.shopId, t.productId], foreignColumns: [product.shopId, product.id] }).onDelete('cascade'),
     uniqueIndex('variant_shop_barcode_key')
@@ -404,6 +407,7 @@ export const stockBatch = pgTable(
     shopId: uuid('shop_id').notNull().references(() => shop.id),
     branchId: uuid('branch_id').notNull(),
     variantId: uuid('variant_id').notNull(),
+    deliveryId: uuid('delivery_id').notNull(),
     expiryDate: date('expiry_date', { mode: 'string' }),
     qty: qty('qty').notNull(),
     looseQty: qty('loose_qty').notNull().default('0'),
@@ -413,6 +417,8 @@ export const stockBatch = pgTable(
   (t) => [
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
     foreignKey({ columns: [t.shopId, t.variantId], foreignColumns: [variant.shopId, variant.id] }),
+    foreignKey({ columns: [t.shopId, t.deliveryId], foreignColumns: [delivery.shopId, delivery.id] }),
+    unique('stock_batch_shop_delivery_expiry_key').on(t.shopId, t.deliveryId, t.expiryDate).nullsNotDistinct(),
     index('stock_batch_shop_branch_variant_idx').on(t.shopId, t.branchId, t.variantId),
     check(
       'stock_batch_qty_check',
@@ -438,6 +444,9 @@ export const stockMovement = pgTable(
     reason: text('reason'),
     isLoss: boolean('is_loss').notNull().default(false),
     lossValue: numeric('loss_value', { precision: 20, scale: 2 }),
+    // Of one pack or unit, used while the delivery's cost is unknown. lossSaved: from before, lossValue is final.
+    lossEach: money('loss_each'),
+    lossSaved: boolean('loss_saved').notNull().default(false),
     source: text('source').notNull().default(''),
     notes: text('notes').notNull().default(''),
     // The bill's number on a sale or its cancellation, copied.
@@ -449,6 +458,8 @@ export const stockMovement = pgTable(
   (t) => [
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
     foreignKey({ columns: [t.shopId, t.variantId], foreignColumns: [variant.shopId, variant.id] }),
+    unique('stock_movement_shop_id_id_key').on(t.shopId, t.id),
+    check('stock_movement_loss_each_check', sql`${t.lossEach} >= 0 and ${t.lossEach} <> 'NaN'::numeric`),
     index('stock_movement_shop_variant_created_at_idx').on(t.shopId, t.variantId, t.createdAt),
     check(
       'stock_movement_type_check',
@@ -625,6 +636,8 @@ export const billLine = pgTable(
     qty: qty('qty').notNull(),
     price: money('price').notNull(),
     cost: money('cost'),
+    // True: from before deliveries, `cost` is final.
+    costSaved: boolean('cost_saved').notNull().default(false),
     hsn: text('hsn').notNull().default(''),
     gstRate: numeric('gst_rate', { precision: 4, scale: 2 }).notNull(),
     discountKind: text('discount_kind'),
@@ -754,7 +767,7 @@ export const billCounter = pgTable(
   (t) => [
     primaryKey({ columns: [t.shopId, t.branchId, t.series, t.year] }),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
-    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt', 'return_gst', 'return', 'expense')`),
+    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt', 'return_gst', 'return', 'expense', 'purchase', 'supplier_payment', 'supplier_return')`),
     check('bill_counter_next_no_check', sql`${t.nextNo} >= 1`),
   ],
 );
@@ -992,6 +1005,8 @@ export const cashLine = pgTable(
     moveId: uuid('move_id'), // shared by the two lines of a move
     undoes: uuid('undoes'),
     covers: uuid('covers'), // of an "already counted" line: the line it takes back out of the balance
+    supplierPaymentId: uuid('supplier_payment_id'),
+    supplierReturnId: uuid('supplier_return_id'),
   },
   (t): PgTableExtraConfigValue[] => [
     unique('cash_line_shop_id_id_key').on(t.shopId, t.id),
@@ -1005,6 +1020,10 @@ export const cashLine = pgTable(
     foreignKey({ columns: [t.shopId, t.checkId], foreignColumns: [bankCheck.shopId, bankCheck.id] }),
     foreignKey({ columns: [t.shopId, t.undoes], foreignColumns: [t.shopId, t.id] }),
     foreignKey({ columns: [t.shopId, t.covers], foreignColumns: [t.shopId, t.id] }),
+    foreignKey({ columns: [t.shopId, t.supplierPaymentId], foreignColumns: [supplierPayment.shopId, supplierPayment.id] }),
+    foreignKey({ columns: [t.shopId, t.supplierReturnId], foreignColumns: [supplierReturn.shopId, supplierReturn.id] }),
+    index('cash_line_shop_supplier_payment_idx').on(t.shopId, t.supplierPaymentId).where(sql`${t.supplierPaymentId} is not null`),
+    index('cash_line_shop_supplier_return_idx').on(t.shopId, t.supplierReturnId).where(sql`${t.supplierReturnId} is not null`),
     index('cash_line_shop_drawer_period_idx').on(t.shopId, t.branchId, t.period).where(sql`${t.accountId} is null`),
     index('cash_line_shop_branch_date_idx').on(t.shopId, t.branchId, t.onDate, t.seq),
     index('cash_line_shop_account_date_idx').on(t.shopId, t.accountId, t.onDate, t.seq).where(sql`${t.accountId} is not null`),
@@ -1021,7 +1040,7 @@ export const cashLine = pgTable(
     check('cash_line_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque')`),
     check(
       'cash_line_kind_check',
-      sql`${t.kind} in ('bill', 'cancel', 'return', 'payment', 'reversal', 'refund', 'expense', 'expense_undone', 'owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move', 'undo', 'start', 'count', 'bank_difference', 'already_counted')`,
+      sql`${t.kind} in ('bill', 'cancel', 'return', 'payment', 'reversal', 'refund', 'expense', 'expense_undone', 'owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move', 'undo', 'start', 'count', 'bank_difference', 'already_counted', 'supplier', 'supplier_undone', 'supplier_back', 'supplier_back_undone')`,
     ),
   ],
 );
@@ -1113,5 +1132,377 @@ export const expensePhoto = pgTable(
     foreignKey({ columns: [t.shopId, t.expenseId], foreignColumns: [expense.shopId, expense.id] }),
     check('expense_photo_no_check', sql`${t.no} between 1 and 3`),
     check('expense_photo_type_check', sql`${t.type} in ('image/png', 'image/jpeg', 'image/webp')`),
+  ],
+);
+
+// ─── Deliveries, suppliers and purchases ───────────────────────────────────
+// Uses, supplier entries and the purchase history are append-only for the shop role (drizzle/0019). The actor foreign keys
+// are `on delete set null (actor)`, so they are there as well. A "base" quantity counts pieces for a product with packs,
+// else its unit, and has more digits than a count of packs.
+const baseQty = (name: string) => numeric(name, { precision: 18, scale: 3 });
+const seqId = () => bigint('seq', { mode: 'bigint' }).generatedAlwaysAsIdentity();
+
+export const supplier = pgTable(
+  'supplier',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    name: text('name').notNull(),
+    contact: text('contact').notNull().default(''),
+    phone: text('phone').notNull().default(''),
+    email: text('email').notNull().default(''),
+    address: text('address').notNull().default(''),
+    stateCode: text('state_code').notNull().default(''),
+    gstin: text('gstin').notNull().default(''),
+    daysToPay: integer('days_to_pay'),
+    note: text('note').notNull().default(''),
+    opening: money('opening').notNull().default('0'), // owed before Vyom
+    openingDate: date('opening_date', { mode: 'string' }),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
+    version: integer('version').notNull().default(1),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('supplier_shop_id_id_key').on(t.shopId, t.id),
+    check('supplier_days_to_pay_check', sql`${t.daysToPay} >= 0`),
+    check('supplier_opening_check', sql`${t.opening} >= 0 and ${t.opening} <> 'NaN'::numeric`),
+  ],
+);
+
+export const purchase = pgTable(
+  'purchase',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    number: text('number').notNull(),
+    kind: text('kind').notNull(),
+    supplierId: uuid('supplier_id'), // null exactly for "Made here"
+    billNo: text('bill_no').notNull().default(''),
+    billState: text('bill_state').notNull(),
+    billDate: date('bill_date', { mode: 'string' }).notNull(),
+    dueDate: date('due_date', { mode: 'string' }),
+    pricesWithGst: boolean('prices_with_gst').notNull(),
+    costWithGst: boolean('cost_with_gst').notNull(),
+    discount: money('discount').notNull().default('0'),
+    charges: money('charges').notNull().default('0'),
+    typedTotal: money('typed_total'),
+    note: text('note').notNull().default(''),
+    state: text('state').notNull().default('live'),
+    reason: text('reason').notNull().default(''), // of a cancellation
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    version: integer('version').notNull().default(1),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('purchase_shop_id_id_key').on(t.shopId, t.id),
+    unique('purchase_shop_number_key').on(t.shopId, t.number),
+    index('purchase_shop_branch_date_idx').on(t.shopId, t.branchId, t.billDate),
+    index('purchase_shop_supplier_idx').on(t.shopId, t.supplierId, t.billDate),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.supplierId], foreignColumns: [supplier.shopId, supplier.id] }),
+    check('purchase_kind_check', sql`${t.kind} in ('purchase', 'made')`),
+    check('purchase_supplier_check', sql`(${t.supplierId} is null) = (${t.kind} = 'made')`),
+    check('purchase_bill_state_check', sql`${t.billState} in ('has', 'later', 'none')`),
+    check('purchase_state_check', sql`${t.state} in ('live', 'cancelled')`),
+    check(
+      'purchase_money_check',
+      sql.join(
+        [t.discount, t.charges, t.typedTotal].map((c) => sql`${c} >= 0 and ${c} <> 'NaN'::numeric`),
+        sql` and `,
+      ),
+    ),
+  ],
+);
+
+// A line is never deleted, only marked removed.
+export const purchaseLine = pgTable(
+  'purchase_line',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    purchaseId: uuid('purchase_id').notNull(),
+    lineNo: integer('line_no').notNull(),
+    variantId: uuid('variant_id').notNull(),
+    qty: qty('qty').notNull(), // in packs or units, or in pieces
+    inPieces: boolean('in_pieces').notNull().default(false),
+    price: money('price'), // null: missing
+    gstRate: numeric('gst_rate', { precision: 4, scale: 2 }).notNull(),
+    expiryDate: date('expiry_date', { mode: 'string' }),
+    removed: boolean('removed').notNull().default(false),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.purchaseId, t.lineNo] }),
+    index('purchase_line_shop_variant_idx').on(t.shopId, t.variantId),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+    foreignKey({ columns: [t.shopId, t.variantId], foreignColumns: [variant.shopId, variant.id] }),
+    check('purchase_line_qty_check', sql`${t.qty} > 0 and ${t.qty} <> 'NaN'::numeric`),
+    check('purchase_line_money_check', sql`${t.price} >= 0 and ${t.price} <> 'NaN'::numeric and ${t.gstRate} between 0 and 40`),
+  ],
+);
+
+export const purchasePhoto = pgTable(
+  'purchase_photo',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    purchaseId: uuid('purchase_id').notNull(),
+    no: integer('no').notNull(),
+    bytes: bytea('bytes').notNull(),
+    type: text('type').notNull(),
+    version: integer('version').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.purchaseId, t.no] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+    check('purchase_photo_no_check', sql`${t.no} between 1 and 3`),
+    check('purchase_photo_type_check', sql`${t.type} in ('image/png', 'image/jpeg', 'image/webp')`),
+  ],
+);
+
+export const purchaseChange = pgTable(
+  'purchase_change',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    purchaseId: uuid('purchase_id').notNull(),
+    at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    what: jsonb('what').$type<{ line?: number; field: string; old: unknown; new: unknown }[]>().notNull(),
+  },
+  (t) => [
+    index('purchase_change_shop_purchase_idx').on(t.shopId, t.purchaseId, t.at),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+  ],
+);
+
+// One product that came into one branch at one price. Goes only with its variant, which only a never sold product does.
+export const delivery = pgTable(
+  'delivery',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    seq: seqId(), // its age
+    branchId: uuid('branch_id').notNull(),
+    variantId: uuid('variant_id').notNull(),
+    kind: text('kind').notNull(),
+    size: baseQty('size').notNull(),
+    value: numeric('value', { precision: 20, scale: 2 }), // of the whole size; null: unknown
+    // The product as it was then.
+    packSize: qty('pack_size'),
+    unitName: text('unit_name').notNull(),
+    pieceName: text('piece_name'),
+    // Which units those were, so that a renamed unit is still the same one. Null on deliveries from before.
+    unitId: uuid('unit_id'),
+    pieceUnitId: uuid('piece_unit_id'),
+    purchaseId: uuid('purchase_id'),
+    lineNo: integer('line_no'),
+    cameOn: date('came_on', { mode: 'string' }).notNull(),
+    createdAt: now(),
+  },
+  // Written out because delivery and variant reference each other.
+  (t): PgTableExtraConfigValue[] => [
+    unique('delivery_shop_id_id_key').on(t.shopId, t.id),
+    index('delivery_shop_variant_idx').on(t.shopId, t.variantId, t.branchId),
+    index('delivery_shop_purchase_idx').on(t.shopId, t.purchaseId).where(sql`${t.purchaseId} is not null`),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.variantId], foreignColumns: [variant.shopId, variant.id] }).onDelete('cascade'),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId, t.lineNo], foreignColumns: [purchaseLine.shopId, purchaseLine.purchaseId, purchaseLine.lineNo] }),
+    check('delivery_kind_check', sql`${t.kind} in ('purchase', 'made', 'in', 'opening', 'before', 'back', 'replacement')`),
+    check('delivery_amount_check', sql`${t.size} >= 0 and ${t.size} <> 'NaN'::numeric and ${t.value} >= 0 and ${t.value} <> 'NaN'::numeric`),
+  ],
+);
+
+// Where goods went: signed rows that name a delivery, or wait (sold without stock), or are closed (the count was
+// corrected). Written once.
+export const deliveryUse = pgTable(
+  'delivery_use',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    seq: seqId(),
+    branchId: uuid('branch_id').notNull(),
+    variantId: uuid('variant_id').notNull(),
+    place: text('place').notNull(),
+    deliveryId: uuid('delivery_id'),
+    expiryDate: date('expiry_date', { mode: 'string' }),
+    qty: baseQty('qty').notNull(),
+    inPieces: boolean('in_pieces').notNull().default(false),
+    waited: boolean('waited').notNull().default(false), // this part was sold before it came
+    // What it belongs to: a bill line, a movement or a supplier return line. None: a shortage no bill explains.
+    billId: uuid('bill_id'),
+    lineNo: integer('line_no'),
+    movementId: uuid('movement_id'),
+    supplierReturnId: uuid('supplier_return_id'),
+    createdAt: now(),
+  },
+  (t): PgTableExtraConfigValue[] => [
+    index('delivery_use_shop_bill_idx').on(t.shopId, t.billId, t.lineNo).where(sql`${t.billId} is not null`),
+    index('delivery_use_shop_delivery_idx').on(t.shopId, t.deliveryId).where(sql`${t.deliveryId} is not null`),
+    index('delivery_use_shop_waiting_idx').on(t.shopId, t.branchId, t.variantId, t.seq).where(sql`${t.place} = 'waiting'`),
+    index('delivery_use_shop_movement_idx').on(t.shopId, t.movementId).where(sql`${t.movementId} is not null`),
+    index('delivery_use_shop_return_idx').on(t.shopId, t.supplierReturnId).where(sql`${t.supplierReturnId} is not null`),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.variantId], foreignColumns: [variant.shopId, variant.id] }).onDelete('cascade'),
+    foreignKey({ columns: [t.shopId, t.deliveryId], foreignColumns: [delivery.shopId, delivery.id] }),
+    foreignKey({ columns: [t.shopId, t.billId, t.lineNo], foreignColumns: [billLine.shopId, billLine.billId, billLine.lineNo] }),
+    foreignKey({ columns: [t.shopId, t.movementId], foreignColumns: [stockMovement.shopId, stockMovement.id] }),
+    foreignKey({ columns: [t.shopId, t.supplierReturnId, t.lineNo], foreignColumns: [supplierReturnLine.shopId, supplierReturnLine.returnId, supplierReturnLine.lineNo] }),
+    check('delivery_use_place_check', sql`${t.place} in ('delivery', 'waiting', 'closed') and (${t.place} = 'delivery') = (${t.deliveryId} is not null)`),
+    check('delivery_use_qty_check', sql`${t.qty} <> 0 and ${t.qty} <> 'NaN'::numeric`),
+    check(
+      'delivery_use_source_check',
+      sql`num_nonnulls(${t.billId}, ${t.movementId}, ${t.supplierReturnId}) <= 1 and (${t.lineNo} is null) = (${t.billId} is null and ${t.supplierReturnId} is null)`,
+    ),
+  ],
+);
+
+export const supplierPayment = pgTable(
+  'supplier_payment',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    supplierId: uuid('supplier_id').notNull(),
+    number: text('number').notNull(),
+    paidOn: date('paid_on', { mode: 'string' }).notNull(),
+    amount: money('amount').notNull(),
+    note: text('note').notNull().default(''),
+    undoneAt: timestamp('undone_at', { withTimezone: true }),
+    undoneReason: text('undone_reason').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('supplier_payment_shop_id_id_key').on(t.shopId, t.id),
+    unique('supplier_payment_shop_number_key').on(t.shopId, t.number),
+    index('supplier_payment_shop_supplier_idx').on(t.shopId, t.supplierId, t.paidOn),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.supplierId], foreignColumns: [supplier.shopId, supplier.id] }),
+    check('supplier_payment_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+export const supplierPaymentPart = pgTable(
+  'supplier_payment_part',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    paymentId: uuid('payment_id').notNull(),
+    way: text('way').notNull(),
+    accountId: uuid('account_id'),
+    amount: money('amount').notNull(),
+  },
+  (t) => [
+    unique('supplier_payment_part_key').on(t.shopId, t.paymentId, t.way, t.accountId).nullsNotDistinct(),
+    foreignKey({ columns: [t.shopId, t.paymentId], foreignColumns: [supplierPayment.shopId, supplierPayment.id] }),
+    foreignKey({ columns: [t.shopId, t.accountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
+    check('supplier_payment_part_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque') and (${t.way} = 'cash') = (${t.accountId} is null)`),
+    check('supplier_payment_part_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+export const supplierPaymentPick = pgTable(
+  'supplier_payment_pick',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    paymentId: uuid('payment_id').notNull(),
+    purchaseId: uuid('purchase_id').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.paymentId, t.purchaseId] }),
+    index('supplier_payment_pick_shop_purchase_idx').on(t.shopId, t.purchaseId),
+    foreignKey({ columns: [t.shopId, t.paymentId], foreignColumns: [supplierPayment.shopId, supplierPayment.id] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+  ],
+);
+
+export const supplierReturn = pgTable(
+  'supplier_return',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    purchaseId: uuid('purchase_id').notNull(),
+    number: text('number').notNull(),
+    onDate: date('on_date', { mode: 'string' }).notNull(),
+    settle: text('settle').notNull(),
+    valueOff: money('value_off').notNull().default('0'), // taken off what was paid for the goods
+    note: text('note').notNull().default(''),
+    reason: text('reason').notNull().default(''),
+    undoneAt: timestamp('undone_at', { withTimezone: true }),
+    undoneReason: text('undone_reason').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('supplier_return_shop_id_id_key').on(t.shopId, t.id),
+    unique('supplier_return_shop_number_key').on(t.shopId, t.number),
+    index('supplier_return_shop_purchase_idx').on(t.shopId, t.purchaseId),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+    check('supplier_return_settle_check', sql`${t.settle} in ('less', 'money', 'replacement')`),
+    check('supplier_return_value_off_check', sql`${t.valueOff} >= 0 and ${t.valueOff} <> 'NaN'::numeric`),
+  ],
+);
+
+export const supplierReturnLine = pgTable(
+  'supplier_return_line',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    returnId: uuid('return_id').notNull(),
+    lineNo: integer('line_no').notNull(),
+    deliveryId: uuid('delivery_id').notNull(),
+    qty: baseQty('qty').notNull(),
+    inPieces: boolean('in_pieces').notNull().default(false),
+    // What these goods were worth: their share of the purchase line's total. Null while the line has no price.
+    value: money('value'),
+    // Of a replacement: what has come, and what will not.
+    arrived: baseQty('arrived').notNull().default('0'),
+    givenUp: baseQty('given_up').notNull().default('0'),
+  },
+  (t): PgTableExtraConfigValue[] => [
+    primaryKey({ columns: [t.shopId, t.returnId, t.lineNo] }),
+    index('supplier_return_line_shop_delivery_idx').on(t.shopId, t.deliveryId),
+    foreignKey({ columns: [t.shopId, t.returnId], foreignColumns: [supplierReturn.shopId, supplierReturn.id] }),
+    foreignKey({ columns: [t.shopId, t.deliveryId], foreignColumns: [delivery.shopId, delivery.id] }),
+    check('supplier_return_line_qty_check', sql`${t.qty} > 0 and ${t.qty} <> 'NaN'::numeric and ${t.arrived} >= 0 and ${t.arrived} <> 'NaN'::numeric and ${t.givenUp} >= 0 and ${t.givenUp} <> 'NaN'::numeric`),
+  ],
+);
+
+export const supplierEntry = pgTable(
+  'supplier_entry',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    seq: seqId(),
+    supplierId: uuid('supplier_id').notNull(),
+    branchId: uuid('branch_id').notNull(),
+    kind: text('kind').notNull(),
+    amount: money('amount').notNull(), // signed: + is owed
+    onDate: date('on_date', { mode: 'string' }).notNull(),
+    purchaseId: uuid('purchase_id'),
+    paymentId: uuid('payment_id'),
+    supplierReturnId: uuid('supplier_return_id'),
+    note: text('note').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    index('supplier_entry_shop_supplier_idx').on(t.shopId, t.supplierId, t.seq),
+    index('supplier_entry_shop_purchase_idx').on(t.shopId, t.purchaseId).where(sql`${t.purchaseId} is not null`),
+    foreignKey({ columns: [t.shopId, t.supplierId], foreignColumns: [supplier.shopId, supplier.id] }),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+    foreignKey({ columns: [t.shopId, t.paymentId], foreignColumns: [supplierPayment.shopId, supplierPayment.id] }),
+    foreignKey({ columns: [t.shopId, t.supplierReturnId], foreignColumns: [supplierReturn.shopId, supplierReturn.id] }),
+    check(
+      'supplier_entry_kind_check',
+      sql`${t.kind} in ('opening', 'purchase', 'payment', 'payment_undone', 'return', 'money_back', 'return_undone', 'money_back_undone')`,
+    ),
+    check('supplier_entry_amount_check', sql`${t.amount} <> 0 and ${t.amount} <> 'NaN'::numeric`),
   ],
 );

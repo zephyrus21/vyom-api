@@ -4,8 +4,9 @@ import type { App } from '../app.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { branchWrite } from '../auth/shop-write.ts';
 import { withShop, type Tx } from '../db/client.ts';
-import { product, stockBatch, stockMovement, stockReason, variant } from '../db/schema.ts';
-import { formatQty, parseQty } from '../shared/decimal.ts';
+import { delivery, product, stockBatch, stockMovement, stockReason, variant } from '../db/schema.ts';
+import { lossValues } from '../deliveries.ts';
+import { formatMoney, formatQty, parseQty } from '../shared/decimal.ts';
 import { AppError } from '../shared/errors.ts';
 import { hasPermission } from '../shared/permissions.ts';
 import {
@@ -110,8 +111,10 @@ export function stockRoutes(app: App): void {
             looseQty: stockBatch.looseQty,
             expiryDate: stockBatch.expiryDate,
             version: stockBatch.version,
+            cameOn: delivery.cameOn,
           })
           .from(stockBatch)
+          .innerJoin(delivery, and(eq(delivery.shopId, stockBatch.shopId), eq(delivery.id, stockBatch.deliveryId)))
           .innerJoin(variant, and(eq(variant.shopId, stockBatch.shopId), eq(variant.id, stockBatch.variantId)))
           .where(and(eq(stockBatch.shopId, shopId), eq(stockBatch.branchId, branchId), eq(variant.productId, id), isNull(variant.archivedAt)))
           .orderBy(
@@ -127,6 +130,7 @@ export function stockRoutes(app: App): void {
             loose: formatQty(parseQty(r.looseQty)),
             expiryDate: r.expiryDate,
             version: r.version,
+            cameOn: r.cameOn,
           })),
         };
       });
@@ -165,6 +169,9 @@ export function stockRoutes(app: App): void {
             reason: stockMovement.reason,
             isLoss: stockMovement.isLoss,
             lossValue: stockMovement.lossValue,
+            lossEach: stockMovement.lossEach,
+            lossSaved: stockMovement.lossSaved,
+            packSize: product.packSize,
             source: stockMovement.source,
             notes: stockMovement.notes,
             actorName: stockMovement.actorName,
@@ -173,6 +180,7 @@ export function stockRoutes(app: App): void {
           })
           .from(stockMovement)
           .innerJoin(variant, and(eq(variant.shopId, stockMovement.shopId), eq(variant.id, stockMovement.variantId)))
+          .innerJoin(product, and(eq(product.shopId, variant.shopId), eq(product.id, variant.productId)))
           .where(
             and(
               scope,
@@ -184,6 +192,13 @@ export function stockRoutes(app: App): void {
           .orderBy(desc(stockMovement.createdAt), desc(stockMovement.id))
           .limit(HISTORY_PAGE + 1);
         const page = rows.slice(0, HISTORY_PAGE);
+        // The value of a loss is cost, so only someone who may see cost gets it. Worked out, except for losses from before.
+        const worth = showCost ? await lossValues(tx, shopId, page.filter((r) => r.isLoss && !r.lossSaved)) : new Map<string, bigint | null>();
+        const lossValueOf = (r: (typeof page)[number]) => {
+          if (r.lossSaved) return r.lossValue;
+          const paise = worth.get(r.id);
+          return paise === undefined || paise === null ? null : formatMoney(paise);
+        };
         return {
           items: page.map((r) => ({
             id: r.id,
@@ -194,8 +209,7 @@ export function stockRoutes(app: App): void {
             unitName: r.unitName,
             reason: r.reason,
             isLoss: r.isLoss,
-            // The value of a loss is cost, so only someone who may see cost gets it.
-            ...(showCost && r.lossValue !== null ? { lossValue: r.lossValue } : {}),
+            ...(showCost && lossValueOf(r) !== null ? { lossValue: lossValueOf(r)! } : {}),
             source: r.source,
             notes: r.notes,
             actorName: r.actorName,

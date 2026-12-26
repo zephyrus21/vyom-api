@@ -9,6 +9,7 @@ import { billDetailOf, priceBill, refuseEarly, writeBill, type BillContext, type
 import { problemOf } from './cancel.ts';
 import { addEntry, balanceOf, entriesOf, findOrCreateCustomer, paise, type Customer } from './customers.ts';
 import type { Tx } from './db/client.ts';
+import { usesOf } from './deliveries.ts';
 import { bill, billLine, billPayment, billReturn, billReturnLine, branch, customer, product, shop, shopSettings, unit, variant } from './db/schema.ts';
 import { addPoints, dueOffer, loyaltyOf, pointsOf, type PendingReturn } from './loyalty.ts';
 import { once } from './request-key.ts';
@@ -21,7 +22,7 @@ import { returnPoints, type BillPoints } from './shared/loyalty.ts';
 import { carriedShort, counterPaidOf, returnFigures, settle, swapFigures, type SoldBill } from './shared/returns.ts';
 import { financialYearStart, todayIn, wholeUnits } from './shared/stock-rules.ts';
 import { returnEffect, standingOf, type EntryType } from './shared/udhaar.ts';
-import { byDate, lockForStock, returnPart, writeMovements, type LockedVariant, type Movement, type StockTarget } from './stock.ts';
+import { comingBack, lockForStock, returnPart, type LockedVariant, type SoldLine, type StockTarget } from './stock.ts';
 
 type Bill = typeof bill.$inferSelect;
 
@@ -100,6 +101,7 @@ async function factsOf(tx: Tx, shopId: string, b: Bill, account: Customer | null
     .where(and(eq(variant.shopId, shopId), inArray(variant.id, lines.map((l) => l.variantId))));
   const units = new Map((await tx.select({ id: unit.id, decimals: unit.allowsDecimals }).from(unit).where(eq(unit.shopId, shopId))).map((u) => [u.id, u.decimals]));
   const today = todayIn(s!.timezone);
+  const uses = await usesOf(tx, shopId, { billId: b.id });
 
   const facts = lines.map((l) => {
     const rows = returned.filter((r) => r.lineNo === l.lineNo);
@@ -108,13 +110,22 @@ async function factsOf(tx: Tx, shopId: string, b: Bill, account: Customer | null
     const back = sum(rows);
     // Only what went into stock moves along the line's dates and shortage.
     const stocked = sum(rows.filter((r) => r.sellable && r.stockProblem === ''));
-    const taken = byDate(l.taken).map((x) => ({ expiryDate: x.expiryDate, qty: parseQty(x.qty) }));
+    const line: SoldLine = {
+      billId: b.id,
+      lineNo: l.lineNo,
+      inPieces: l.inPieces,
+      taken: l.taken.map((x) => ({ expiryDate: x.expiryDate, qty: parseQty(x.qty) })),
+      short: parseQty(l.shortQty),
+      costSaved: l.costSaved,
+      cost: l.cost === null ? null : parseMoney(l.cost),
+      price: parseMoney(l.price),
+    };
     const p = products.find((x) => x.id === l.variantId)!;
     const now = p.variantGone !== null || p.productGone !== null ? undefined : { ...p, packSize: p.packSize === null ? null : parseQty(p.packSize) };
     const problem = problemOf(l, now);
-    // What was sold without stock comes back first and has no date.
-    let skip = stocked - parseQty(l.shortQty);
-    const next = skip < 0n ? undefined : taken.find((x) => (skip -= x.qty) < 0n);
+    // What waits comes back first and has no date.
+    const held_ = uses.filter((u) => u.lineNo === l.lineNo);
+    const next = comingBack(line, l.packSize === null ? null : parseQty(l.packSize), held_, stocked)[0];
     const passed = l.counted && problem === null && now!.tracksExpiry && back < sold && next?.expiryDate != null && next.expiryDate < today;
     const decimals = units.get((l.inPieces ? l.pieceUnitId : l.unitId) ?? '') ?? !wholeUnits(sold);
     // Its present price, in what was sold: an option at the same price is a swap. Not where the price is typed, or
@@ -135,7 +146,7 @@ async function factsOf(tx: Tx, shopId: string, b: Bill, account: Customer | null
       sold,
       back,
       stocked,
-      taken,
+      line,
       problem,
       returnable: p.returnable,
       whole: (!l.inPieces && l.packSize !== null) || !decimals,
@@ -427,26 +438,15 @@ export async function writeReturn(tx: Tx, a: BillContext, c: CheckedReturn, vari
   const { facts: f, figures, settlement: m } = c;
   const b = f.bill;
 
-  const movements: Movement[] = [];
-  for (const { line, qty, sellable } of c.chosen) {
-    const l = line.row;
-    if (!l.counted || line.problem !== null) continue;
-    movements.push(
-      ...(await returnPart(tx, t, variants.get(l.variantId)!, {
-        inPieces: l.inPieces,
-        taken: line.taken,
-        short: parseQty(l.shortQty),
-        back: line.stocked,
-        qty,
-        sellable,
-        cost: parseMoney(l.cost ?? l.price),
-      })),
-    );
-  }
-
   // The drawer before the number, and only where cash moves.
   if (c.givenMethod === 'cash') await lockDrawers(tx, shopId, [branchId]);
   const number = await nextNumber(tx, c.locked.branchRef, b.kind === 'normal' ? 'return' : 'return_gst', f.today);
+  // Only rows of the variants locked above from here on.
+  for (const { line, qty, sellable } of c.chosen) {
+    const l = line.row;
+    if (!l.counted || line.problem !== null) continue;
+    await returnPart(tx, t, variants.get(l.variantId)!, line.line, { back: line.stocked, qty, sellable, billNumber: number });
+  }
   const sum = (key: 'taxable' | 'cgst' | 'sgst' | 'igst') => formatMoney(figures.lines.reduce((n, l) => n + l[key], 0n));
   const [made] = await tx
     .insert(billReturn)
@@ -515,7 +515,6 @@ export async function writeReturn(tx: Tx, a: BillContext, c: CheckedReturn, vari
     const accountId = way === 'cash' ? null : await accountFor(tx, shopId, branchId, way, { billId: b.id });
     await postLines(tx, { shopId, actor }, [{ branchId, accountId, amount: -c.given, way, kind: 'return', onDate: f.today, source: { returnId: id } }]);
   }
-  await writeMovements(tx, movements, number);
   // Numbers and the amount only: the reason is on the return, and may name the customer.
   if (c.outside) {
     await logActivity(tx, { shopId, branchId, actor: actor.id, type: 'bill', notes: `Return ${number} of bill ${b.number} was taken outside the rules: ${formatMoney(figures.value)}.` });

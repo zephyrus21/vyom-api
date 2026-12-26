@@ -139,7 +139,9 @@ async function writeCancel(tx: Tx, a: BillContext, billId: string, body: BillCan
     if (problem !== null) kept.push({ line: index, problem });
     else if (l.counted) {
       const taken = l.taken.map((x) => ({ expiryDate: x.expiryDate, qty: parseQty(x.qty) }));
-      movements.push(...(await returnSale(tx, t, v!, { inPieces: l.inPieces, taken, short: parseQty(l.shortQty) })));
+      const cost = l.cost === null ? null : parseMoney(l.cost);
+      const line = { billId: b.id, lineNo: l.lineNo, inPieces: l.inPieces, taken, short: parseQty(l.shortQty), costSaved: l.costSaved, cost };
+      movements.push(...(await returnSale(tx, t, v!, line)));
     }
   }
 

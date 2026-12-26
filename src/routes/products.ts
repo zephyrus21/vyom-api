@@ -8,7 +8,7 @@ import { requirePermission } from '../auth/guard.ts';
 import { branchWrite, shopWrite } from '../auth/shop-write.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
-import { billLine, branch, category, product, shop, shopSettings, stock, stockBatch, stockMovement, unit, variant } from '../db/schema.ts';
+import { billLine, branch, category, product, purchaseLine, shop, shopSettings, stock, stockBatch, stockMovement, unit, variant } from '../db/schema.ts';
 import { formatMoney, formatQty, parseMoney, parseQty } from '../shared/decimal.ts';
 import { AppError } from '../shared/errors.ts';
 import { hasPermission, type Access, type PermissionKey } from '../shared/permissions.ts';
@@ -29,6 +29,7 @@ import type { Actor } from '../shared/staff-rules.ts';
 import { sellable, stockStatus, todayIn, wholeUnits, type BatchQty } from '../shared/stock-rules.ts';
 import { addStock, lockForStock, type StockTarget } from '../stock.ts';
 import { once } from '../request-key.ts';
+import { priceUnknown } from '../deliveries.ts';
 import { PHOTO_BODY_LIMIT, deletePhoto, getPhoto, photoOf, photoVersionColumn, photoVersionOfListRow, putPhoto, removePhoto } from '../photos.ts';
 
 type ProductUpdate = z.infer<typeof productUpdateBody>;
@@ -141,14 +142,15 @@ function checkAsksPrice(countsStock: boolean, asksPrice: boolean): void {
   }
 }
 
-// Variants with stock movements or on a bill. Their history must stay, so they are archived rather than deleted.
+// Variants with stock movements, on a bill or on a purchase. Their history must stay, so they are archived, not deleted.
 async function variantsWithHistory(tx: Tx, variantIds: string[]): Promise<Set<string>> {
   if (variantIds.length === 0) return new Set();
   const rows = await tx
     .selectDistinct({ variantId: stockMovement.variantId })
     .from(stockMovement)
     .where(inArray(stockMovement.variantId, variantIds))
-    .union(tx.selectDistinct({ variantId: billLine.variantId }).from(billLine).where(inArray(billLine.variantId, variantIds)));
+    .union(tx.selectDistinct({ variantId: billLine.variantId }).from(billLine).where(inArray(billLine.variantId, variantIds)))
+    .union(tx.selectDistinct({ variantId: purchaseLine.variantId }).from(purchaseLine).where(inArray(purchaseLine.variantId, variantIds)));
   return new Set(rows.map((r) => r.variantId));
 }
 
@@ -435,7 +437,12 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
     const newCost = v.costPrice === undefined ? oldCost : v.costPrice === null ? null : parseMoney(v.costPrice);
     if (oldCost !== newCost) {
       await logActivity(tx, { shopId, actor: actor.id, type: 'product', notes: `Cost changed for ${label}.` });
+      // A figure typed by hand no longer follows a purchase.
+      await tx.update(variant).set({ costFrom: null }).where(eq(variant.id, old.id));
     }
+    // Typed by hand: deliveries whose price nobody knew take it. Also when the figure sent is the one a purchase set, which
+    // can't be told from one sent back: a product with a cost price has no stock of unknown cost besides.
+    if (v.costPrice != null && (oldCost !== newCost || old.costFrom !== null)) await priceUnknown(tx, shopId, old.id, v.costPrice);
   }
   const parts = [
     ...changedFields,

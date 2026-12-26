@@ -17,7 +17,7 @@ describe("counting a drawer", () => {
     expect(balanceOfDrawer(195000n, -200000n)).toBe(-5000n);
   });
   it("lists each kind of line once, and takes entries up to 30 days back", () => {
-    expect(new Set(LINE_KINDS).size).toBe(19);
+    expect(new Set(LINE_KINDS).size).toBe(23);
     expect(DAYS_BACK).toBe(30);
   });
 });

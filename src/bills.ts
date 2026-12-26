@@ -6,6 +6,7 @@ import { lockDrawers, noCashBack, postLines } from './cashbook.ts';
 import { addEntry, balanceOf, entriesOf, findOrCreateCustomer, paise } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { bill, billLine, billPayment, billReturn, billReturnLine, branch, customer, shop, shopSettings } from './db/schema.ts';
+import { writeUses } from './deliveries.ts';
 import { addPoints, dueOffer, loyaltyOf, pointsOf, type PendingReturn } from './loyalty.ts';
 import { once } from './request-key.ts';
 import { billTotals, type BillKind, type Discount, type LineOut } from './shared/bill-math.ts';
@@ -471,6 +472,8 @@ export async function writeBill(tx: Tx, a: BillContext, body: NewBill, priced: P
       };
     }),
   );
+  // In one statement, after the lines they name.
+  await writeUses(tx, t, sold.flatMap((x, i) => (x.uses ?? []).map((u) => ({ ...u, billId: id, lineNo: i + 1 }))));
   if (amounts.length > 0) {
     await tx.insert(billPayment).values(amounts.map((p) => ({ shopId, billId: id, method: p.method, amount: formatMoney(p.amount) })));
   }

@@ -3,7 +3,7 @@
 // exclusively, so each line belongs to exactly one count. The lock order: ..., customer rows, drawers by branch id,
 // number counters last. An advisory lock, because a waiting count must not be overtaken by later sales.
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, isNotNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, gte, isNotNull, or, sql, type SQL } from 'drizzle-orm';
 import type { Tx } from './db/client.ts';
 import { bill, branch, cashLine, customerEntry, shop } from './db/schema.ts';
 import { balanceOfDrawer, DAYS_BACK, type LineKind } from './shared/cashbook.ts';
@@ -15,7 +15,7 @@ import { paise } from './customers.ts';
 
 export type Way = 'cash' | 'upi' | 'card' | 'transfer' | 'cheque';
 /** What a line belongs to. To accountFor and coverOfUndo, `undoes` names a line itself (and its "already counted" one). */
-export type Source = Partial<{ billId: string; returnId: string; entryId: string; expenseId: string; countNo: number; checkId: string; moveId: string; undoes: string }>;
+export type Source = Partial<{ billId: string; returnId: string; entryId: string; expenseId: string; countNo: number; checkId: string; moveId: string; undoes: string; supplierPaymentId: string; supplierReturnId: string; sinceSeq: bigint }>;
 export type NewLine = {
   branchId: string;
   accountId: string | null; // null: the branch's drawer
@@ -175,7 +175,11 @@ function of(s: Source): SQL {
     s.countNo ? eq(cashLine.countNo, s.countNo) : undefined,
     s.checkId ? eq(cashLine.checkId, s.checkId) : undefined,
     s.moveId ? eq(cashLine.moveId, s.moveId) : undefined,
+    s.supplierPaymentId ? eq(cashLine.supplierPaymentId, s.supplierPaymentId) : undefined,
+    s.supplierReturnId ? eq(cashLine.supplierReturnId, s.supplierReturnId) : undefined,
     s.undoes ? or(eq(cashLine.id, s.undoes), eq(cashLine.covers, s.undoes)) : undefined,
+    // Only narrows one of the above: lines from there on.
+    s.sinceSeq ? gte(cashLine.seq, s.sinceSeq) : undefined,
   );
   // An empty source would match every line of the shop.
   if (!where) throw new Error('a source names at least one thing');

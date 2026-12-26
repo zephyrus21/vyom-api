@@ -100,7 +100,7 @@ async function addVariant(c: Ctx, productId: string, v: VariantSpec = {}): Promi
 type BatchSpec = { packs?: string; loose?: string; expiry?: string | null };
 async function addStock(c: Ctx, branch: string, variantId: string, b: BatchSpec): Promise<void> {
   await q(
-    'insert into stock_batch (shop_id, branch_id, variant_id, expiry_date, qty, loose_qty) values ($1, $2, $3, $4, $5, $6)',
+    'insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, expiry_date, qty, loose_qty) values ($1, $2, $3, seed_delivery($1, $2, $3), $4, $5, $6)',
     [c.shopId, branch, variantId, b.expiry ?? null, b.packs ?? '0', b.loose ?? '0'],
   );
 }
@@ -401,8 +401,8 @@ describe('plan for a shop whose rows are newer than the last ANALYZE', () => {
         [c.shopId],
       );
       await q(
-        `insert into stock_batch (shop_id, branch_id, variant_id, expiry_date, qty)
-         select $1, $2, v.id, current_date + ((v.sort_order * 7 + g * 13) % 90 - 20), (v.sort_order * 3 + g) % 25 from variant v cross join generate_series(1, 2) g where v.shop_id = $1`,
+        `insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, expiry_date, qty)
+         select $1, $2, v.id, seed_delivery($1, $2, v.id), current_date + ((v.sort_order * 7 + g * 13) % 90 - 20), (v.sort_order * 3 + g) % 25 from variant v cross join generate_series(1, 2) g where v.shop_id = $1`,
         [c.shopId, c.main],
       );
       for (const url of [

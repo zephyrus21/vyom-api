@@ -60,6 +60,7 @@ describe("catalogue", () => {
         "customers.view", "customers.edit", "credit.give", "credit.receive", "credit.manage",
         "loyalty.redeem", "loyalty.settings",
         "cashbook.view", "cashbook.entry", "cashbook.close", "cashbook.bank", "expense.view", "expense.create", "expense.pay", "expense.cancel",
+        "suppliers.view", "suppliers.create", "suppliers.edit", "suppliers.status", "purchases.create", "purchases.pay", "purchases.return", "suppliers.financial",
       ]),
     );
     for (const key of AVAILABLE_PERMISSIONS) expect(ALL_PERMISSIONS).toContain(key);
@@ -263,11 +264,10 @@ describe("presets", () => {
     expect(ROLE_PRESETS.Manager).not.toContain("purchases.return");
   });
 
-  it("suppliers: Cashier and Storekeeper get nothing", () => {
-    for (const k of ALL_PERMISSIONS.filter((p) => p.startsWith("suppliers.") || p.startsWith("purchases."))) {
-      expect(ROLE_PRESETS.Cashier, k).not.toContain(k);
-      expect(ROLE_PRESETS.Storekeeper, k).not.toContain(k);
-    }
+  it("suppliers: a Cashier gets nothing, a Storekeeper records quantities only", () => {
+    const keys = ALL_PERMISSIONS.filter((p) => p.startsWith("suppliers.") || p.startsWith("purchases."));
+    for (const k of keys) expect(ROLE_PRESETS.Cashier, k).not.toContain(k);
+    expect(keys.filter((k) => ROLE_PRESETS.Storekeeper.includes(k))).toEqual(["suppliers.view", "purchases.create"]);
   });
 
   it("loyalty: a Cashier redeems but cannot configure; Admin has both", () => {

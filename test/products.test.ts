@@ -712,7 +712,7 @@ describe('reading and deleting products', () => {
     const [v] = await variantRows(id);
     const [{ id: third }] = await asSuperuser("insert into branch (shop_id, name, code) values ($1, 'Third', 'TH') returning id", [ctx.shopId]);
     await asSuperuser(
-      "insert into stock_batch (shop_id, branch_id, variant_id, qty) values ($1, $2, $3, 2), ($1, $4, $3, 3)",
+      "insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty) values ($1, $2, $3, seed_delivery($1, $2, $3), 2), ($1, $4, $3, seed_delivery($1, $4, $3), 3)",
       [ctx.shopId, ctx.second, v!.id, third],
     );
     await seedStaff(ctx.shopId, { userId: 'manager', perms: ['stock.view'], branchIds: [ctx.main] });
@@ -931,7 +931,7 @@ describe('product routes, edit and reading', () => {
     ctx = await setup();
     const id = await createdId(ctx.owner, { tracksExpiry: true });
     const [v] = await variantRows(id);
-    await asSuperuser(`insert into stock_batch (shop_id, branch_id, variant_id, qty, expiry_date) values ($1, $2, $3, 3, ${YESTERDAY})`, [
+    await asSuperuser(`insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, expiry_date) values ($1, $2, $3, seed_delivery($1, $2, $3), 3, ${YESTERDAY})`, [
       ctx.shopId,
       ctx.main,
       v!.id,
@@ -953,7 +953,7 @@ describe('product routes, edit and reading', () => {
     const id = await createdId(ctx.owner, { unitId: ctx.units.box, packSize: '10', pieceUnitId: ctx.units.pcs });
     const [v] = await variantRows(id);
     // 30 loose pieces are 3 packs of 10: at or below the shop's level of 5 packs, so low.
-    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values ($1, $2, $3, 0, 30)', [ctx.shopId, ctx.main, v!.id]);
+    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, loose_qty) values ($1, $2, $3, seed_delivery($1, $2, $3), 0, 30)', [ctx.shopId, ctx.main, v!.id]);
     expect((await detail(ctx.owner, id)).variants[0].status).toBe('low');
   });
 
@@ -1059,7 +1059,7 @@ describe('product routes, permissions, stock and locks', () => {
       ],
     });
     const [, m] = await variantRows(id);
-    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values ($1, $2, $3, 0, 2)', [ctx.shopId, ctx.main, m!.id]);
+    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, loose_qty) values ($1, $2, $3, seed_delivery($1, $2, $3), 0, 2)', [ctx.shopId, ctx.main, m!.id]);
     const d = await detail(ctx.owner, id);
     const removal = await edit(ctx.owner, id, formOf(d, { variants: [{ id: d.variants[0].id, optionValues: ['S'], price: '10', piecePrice: null, barcode: '' }] }));
     expect(removal.statusCode).toBe(409);
@@ -1067,7 +1067,7 @@ describe('product routes, permissions, stock and locks', () => {
 
     const loose = await createdId(ctx.owner, { name: 'Loose' });
     const [lv] = await variantRows(loose);
-    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values ($1, $2, $3, 0, 2)', [ctx.shopId, ctx.main, lv!.id]);
+    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, loose_qty) values ($1, $2, $3, seed_delivery($1, $2, $3), 0, 2)', [ctx.shopId, ctx.main, lv!.id]);
     const deleted = await remove(ctx.owner, loose);
     expect(deleted.statusCode).toBe(409);
     expect(errorOf(deleted).code).toBe('HAS_STOCK');
@@ -1181,9 +1181,9 @@ describe('other branches, sellable only', () => {
     const [{ id: third }] = await asSuperuser("insert into branch (shop_id, name, code) values ($1, 'Third', 'TH') returning id", [ctx.shopId]);
     const [{ id: old }] = await asSuperuser("insert into branch (shop_id, name, code, archived_at) values ($1, 'Old', 'OL', now()) returning id", [ctx.shopId]);
     // Expired at Second: left out. Loose pieces at Third: listed. Stock at the archived branch: left out.
-    await asSuperuser(`insert into stock_batch (shop_id, branch_id, variant_id, qty, expiry_date) values ($1, $2, $3, 3, ${YESTERDAY})`, [ctx.shopId, ctx.second, vid]);
-    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty) values ($1, $2, $3, 0, 2)', [ctx.shopId, third, vid]);
-    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, qty) values ($1, $2, $3, 4)', [ctx.shopId, old, vid]);
+    await asSuperuser(`insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, expiry_date) values ($1, $2, $3, seed_delivery($1, $2, $3), 3, ${YESTERDAY})`, [ctx.shopId, ctx.second, vid]);
+    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty, loose_qty) values ($1, $2, $3, seed_delivery($1, $2, $3), 0, 2)', [ctx.shopId, third, vid]);
+    await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, qty) values ($1, $2, $3, seed_delivery($1, $2, $3), 4)', [ctx.shopId, old, vid]);
 
     const owner = await detail(ctx.owner, id);
     expect(owner.otherBranches).toEqual([{ branchName: 'Third', variantId: vid, packs: '0', loose: '2' }]);

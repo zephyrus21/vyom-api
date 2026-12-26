@@ -127,6 +127,27 @@
       "when": 1798136152588,
       "tag": "0017_cashbook_access",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798258637880,
+      "tag": "0018_purchases",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798258668321,
+      "tag": "0019_purchases_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798262252204,
+      "tag": "0020_purchase_returns",
+      "breakpoints": true
     }
   ]
 }

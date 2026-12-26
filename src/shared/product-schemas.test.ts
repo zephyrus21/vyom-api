@@ -349,14 +349,14 @@ const SAMPLES: Record<string, unknown> = {
   },
   summaryResponse: { products: 1, stockValue: "100.00", lowOrOut: 0, expiring: 0, short: 0 },
   detailLabelsResponse: { items: ["Brand", "Material"] },
-  batchRow: { id: A, variantId: B, packs: "2", loose: "0", expiryDate: "2027-04-01", version: 1 },
+  batchRow: { id: A, variantId: B, packs: "2", loose: "0", expiryDate: "2027-04-01", version: 1, cameOn: "2026-12-25" },
   movementRow: {
     id: A, variantLabel: "Tea", type: "out", qty: "1", inPieces: false, unitName: "pcs", reason: "Damaged", isLoss: true,
     lossValue: "50.00", source: "Supplier", notes: "Broken", actorName: "Asha", billNumber: "MN/N2627/0004", createdAt: "2027-04-01T10:00:00Z",
   },
   stockChangeResponse: { variantId: A, stock: { packs: "2", loose: "40" }, status: "low" },
   batchesResponse: {
-    items: [{ id: A, variantId: B, packs: "2", loose: "40", expiryDate: "2027-04-01", version: 3 }],
+    items: [{ id: A, variantId: B, packs: "2", loose: "40", expiryDate: "2027-04-01", version: 3, cameOn: "2026-12-25" }],
   },
   historyResponse: {
     items: [{
@@ -459,7 +459,7 @@ describe("stock route schemas", () => {
     const stock = { variantId: A, stock: { packs: "2", loose: "0" }, status: "ok" };
     expect(schemas.stockChangeResponse.parse(stock)).toEqual(stock);
     expect(schemas.stockChangeResponse.safeParse({ ...stock, status: "full" }).success).toBe(false);
-    const batch = { id: A, variantId: B, packs: "2", loose: "0", expiryDate: null, version: 1 };
+    const batch = { id: A, variantId: B, packs: "2", loose: "0", expiryDate: null, version: 1, cameOn: "2026-12-25" };
     expect(schemas.batchesResponse.parse({ items: [batch] }).items).toHaveLength(1);
     const row = {
       id: A, variantLabel: "Tea (M)", type: "in", qty: "2", inPieces: false, unitName: null, reason: null, isLoss: false,

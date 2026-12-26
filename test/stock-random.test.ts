@@ -60,7 +60,7 @@ describe('random selling and stock changes, eight at a time', () => {
     const expired = items.filter((i) => i.tracks);
     for (const item of expired) {
       for (const branch of branches) {
-        await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, expiry_date, qty) values ($1, $2, $3, $4, 1000)', [seeded.shopId, branch, item.id, dateAfter(-1)]);
+        await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, expiry_date, qty) values ($1, $2, $3, seed_delivery($1, $2, $3), $4, 1000)', [seeded.shopId, branch, item.id, dateAfter(-1)]);
         await asSuperuser("insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name) values ($1, $2, $3, 'in', 1000, 'Owner')", [seeded.shopId, branch, item.id]);
       }
     }

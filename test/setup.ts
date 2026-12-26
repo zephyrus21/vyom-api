@@ -40,3 +40,13 @@ try {
 } finally {
   await pool.end();
 }
+
+// Tests that put stock in by hand need a delivery for the pile to belong to.
+const owner = new pg.Client({ connectionString: process.env.MIGRATION_DATABASE_URL });
+await owner.connect();
+try {
+  await owner.query(`create function seed_delivery(s uuid, b uuid, v uuid) returns uuid language sql as
+    $$ insert into delivery (shop_id, branch_id, variant_id, kind, size, unit_name, came_on) values (s, b, v, 'before', 0, 'pcs', current_date) returning id $$`);
+} finally {
+  await owner.end();
+}

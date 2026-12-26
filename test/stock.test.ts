@@ -4,6 +4,7 @@ import { buildApp, type App } from '../src/app.ts';
 import { closeDb } from '../src/db/client.ts';
 import type { PermissionKey } from '../src/shared/permissions.ts';
 import { asSuperuser, loginAs, resetDb, seedShop, seedStaff, type Client, type Reply } from './helpers.ts';
+import { todayIn } from '../src/shared/stock-rules.ts';
 
 type Body = Record<string, any>;
 type Batch = { id: string; packs: string; loose: string; version: number };
@@ -225,7 +226,7 @@ describe('stock in and out', () => {
     expect(json(await ctx.owner.get(`/products/${ctx.product}`, at(ctx.main))).variants[0].status).toBe('low');
     const back = await stockIn(ctx, { qty: '6', expiryDate: '2027-05-01' });
     expect(json(back)).toEqual({ variantId: ctx.variant, stock: { packs: '7', loose: '0' }, status: 'ok' });
-    expect(await batchesOf(ctx.variant, ctx.main)).toHaveLength(1);
+    expect(await batchesOf(ctx.variant, ctx.main)).toHaveLength(2); // one per delivery
   });
 
   it('answers out when nothing sellable is left', async () => {
@@ -280,7 +281,7 @@ describe('stock in and out', () => {
     expect(first.statusCode).toBe(200);
     expect(again.body).toBe(first.body);
     expect(await movementCount(ctx.variant, 'in')).toBe(before + 1);
-    expect((await batchesOf(ctx.variant, ctx.main))[0]!.packs).toBe('13.000');
+    expect((await batchesOf(ctx.variant, ctx.main)).map((b) => b.packs)).toEqual(['10.000', '3.000']);
   });
 
   it('a repeated stock-out request key takes stock once, sequentially and when sent twice at the same time', async () => {
@@ -309,7 +310,7 @@ describe('stock in and out', () => {
     expect(b.statusCode).toBe(200);
     expect(b.body).toBe(a.body);
     expect(await movementCount(ctx.variant, 'in')).toBe(before + 1);
-    expect((await batchesOf(ctx.variant, ctx.main))[0]!.packs).toBe('13.000');
+    expect((await batchesOf(ctx.variant, ctx.main)).map((b) => b.packs)).toEqual(['10.000', '3.000']);
   });
 
   it('two stock-outs of the last item sent at the same time: one is 200, the other NOT_ENOUGH_STOCK', async () => {
@@ -355,7 +356,7 @@ describe('batches', () => {
 
   it('returns each batch with its variant, packs, loose pieces, expiry and version', async () => {
     expect(json(await batches(ctx)).items).toEqual([
-      { id: ctx.batch, variantId: ctx.variant, packs: '10', loose: '0', expiryDate: '2027-05-01', version: 1 },
+      { id: ctx.batch, variantId: ctx.variant, packs: '10', loose: '0', expiryDate: '2027-05-01', version: 1, cameOn: todayIn('Asia/Kolkata') },
     ]);
   });
 
@@ -532,7 +533,7 @@ describe('a request key used with another branch', () => {
     expect(second.body).not.toContain('"packs"');
     expect(second.body).not.toContain(ctx.variant);
     expect(await batchesOf(ctx.variant, ctx.second)).toEqual([]);
-    expect((await batchesOf(ctx.variant, ctx.main))[0]!.packs).toBe('13.000');
+    expect((await batchesOf(ctx.variant, ctx.main)).map((b) => b.packs)).toEqual(['10.000', '3.000']);
   });
 
   it('stock out: refused as VALIDATION; the other branch, which holds nothing, is not asked to give stock', async () => {
@@ -578,7 +579,7 @@ describe('pieces of a pack product', () => {
     expect(json(opened)).toEqual({ variantId: rice.variant, stock: { packs: '1', loose: '80' }, status: await detailStatus(rice) });
 
     expect(json(await batches(rice)).items).toEqual([
-      { id: expect.any(String), variantId: rice.variant, packs: '1', loose: '80', expiryDate: null, version: 3 },
+      { id: expect.any(String), variantId: rice.variant, packs: '1', loose: '80', expiryDate: null, version: 2, cameOn: todayIn('Asia/Kolkata') },
     ]);
 
     const items = json(await history(rice)).items as Body[];
@@ -658,7 +659,7 @@ describe('batch order', () => {
     const ids = ['00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001'];
     for (const [i, id] of ids.entries()) {
       await asSuperuser(
-        'insert into stock_batch (id, shop_id, branch_id, variant_id, qty, loose_qty, created_at) values ($1, $2, $3, $4, $5, 0, $6)',
+        'insert into stock_batch (id, shop_id, branch_id, variant_id, delivery_id, qty, loose_qty, created_at) values ($1, $2, $3, $4, seed_delivery($2, $3, $4), $5, 0, $6)',
         [id, ctx.shopId, ctx.main, variant, i + 1, `2027-01-01T10:00:0${i}Z`],
       );
     }
@@ -748,7 +749,7 @@ describe('correcting the count of what was sold without stock', () => {
   it('is settled by stock in', async () => {
     expect((await stockIn(ctx, { qty: '5', expiryDate: '2027-05-01' })).statusCode).toBe(200);
     expect(await shortRow(ctx)).toBe(0);
-    expect((await batchesOf(ctx.variant, ctx.main))[0]!.packs).toBe('13.000');
+    expect((await batchesOf(ctx.variant, ctx.main)).map((b) => b.packs)).toEqual(['10.000', '3.000']);
   });
 });
 

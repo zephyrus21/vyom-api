@@ -184,6 +184,18 @@ An account can be put away only when no branch uses it and it holds no money.
 
 Not covered: suppliers and purchases, salaries, dashboards and exports, and reopening a count. Counting, expenses and cash book entries need the connection.
 
+### Updating to part 3b: suppliers and purchases
+
+Part 3b adds suppliers, purchases, goods made here, payments to suppliers and returns to them. Its migrations are `0018` to `0020`, which follow `0017`. The same steps apply: stop the API and the UI, **back up the database first**, run `pnpm db:migrate`, start the new API, then build and start the new UI.
+
+What the update does to data you already have: the stock on hand becomes deliveries at each product's present cost price. A product without a cost price has no cost there.
+
+Then, the Owner:
+
+- gives each Storekeeper their role again, in Settings, Staff, so that they can record deliveries;
+- checks what Admins and Managers hold. The rights to suppliers and purchases that they already have, for example through a ready-made role, count from now on;
+- asks the accountant to confirm how GST is counted in the cost of goods: without GST in a branch that charges it (it has a GSTIN and the Regular scheme), with GST in all others.
+
 ## Shop settings and limits
 
 `GET /shop/settings` reads a shop's settings, and `PATCH /shop/settings` changes them. It needs `loyalty.settings` for the loyalty settings and `store.settings` for all others. The start values below are those of "Any shop". Other starter lists differ in the three switches and in the warning days (`expiringSoonDays`).

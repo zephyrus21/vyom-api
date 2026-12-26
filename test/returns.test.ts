@@ -609,6 +609,7 @@ describe('stock', () => {
     await stockIn(a, '2', daysAgo(-10));
     const bill = await k.make([k.line(a, { qty: '2' })]);
     expect((await state(bill.id)).lines[0].passedDate).toBeNull();
+    await asBefore(bill.id);
     await q('update bill_line set taken = $1 where bill_id = $2', [JSON.stringify([{ expiryDate: '2026-01-01', qty: '1' }, { expiryDate: daysAgo(-10), qty: '1' }]), bill.id]);
     expect((await state(bill.id)).lines[0].passedDate).toBe('2026-01-01');
     await take(bill.id, [[1, '1', false]]);
@@ -644,11 +645,12 @@ describe('stock', () => {
     await q('update variant set cost_price = 90 where id = $1', [a.variant]);
     const slip = await take(bill.id, [[1, '2', false]]);
     expect([await short(a), await batches(a)]).toEqual([[2, 0], []]);
-    const moved = await q("select type, qty::float as qty, reason, is_loss, loss_value::text as loss, bill_number from stock_movement where bill_number = $1 order by type", [slip.number]);
+    const moved = await q("select type, qty::float as qty, reason, is_loss, loss_each::text as each, bill_number from stock_movement where bill_number = $1 order by type", [slip.number]);
     expect(moved).toEqual([
-      { type: 'sale_return', qty: 2, reason: null, is_loss: false, loss: null, bill_number: slip.number },
-      { type: 'write_off', qty: 2, reason: 'Returned, not sellable', is_loss: true, loss: '120.00', bill_number: slip.number },
+      { type: 'sale_return', qty: 2, reason: null, is_loss: false, each: null, bill_number: slip.number },
+      { type: 'write_off', qty: 2, reason: 'Returned, not sellable', is_loss: true, each: '60.00', bill_number: slip.number },
     ]);
+    expect((await history(a)).find((m) => m.type === 'write_off')!.lossValue).toBe('120.00');
     expect(slip.lines[0]).toMatchObject({ sellable: false, stockProblem: null });
     await inStep(a);
   });
@@ -767,7 +769,22 @@ describe('at once', () => {
   });
 });
 
+// As the update leaves a line sold before it: no rows, and the figures stored on it tell what it took.
+async function asBefore(billId: string): Promise<void> {
+  await q('delete from delivery_use where bill_id = $1', [billId]);
+  await q('update bill_line set cost_saved = true where bill_id = $1', [billId]);
+}
+
 describe('what the slip, the refusals and the dates say', () => {
+  it('tells of a passed date also for goods of a new line', async () => {
+    const a = await k.item('Dated', { stock: null, tracksExpiry: true });
+    ok(await k.owner.post('/stock/in', { requestKey: randomUUID(), variantId: a.variant, qty: '2', inPieces: false, expiryDate: '2027-06-01', source: '', notes: '' }, k.at()));
+    const bill = await k.make([k.line(a, { qty: '2' })]);
+    expect((await state(bill.id)).lines[0].passedDate).toBeNull();
+    await q("update delivery_use set expiry_date = '2026-01-01' where bill_id = $1", [bill.id]); // days passed
+    expect((await state(bill.id)).lines[0].passedDate).toBe('2026-01-01');
+  });
+
   it("keeps the invoice's buyer on the slip, and names who keeps the credit apart", async () => {
     const bill = await billOf(['200'], { customer: { name: 'ABC Traders', gstin: '', address: 'Lane 9', placeOfSupply: '' } });
     const slip = await take(bill.id, [[1, '1']], { give: 'credit', customer: { phone: person.phone, name: '' } });
@@ -806,6 +823,7 @@ describe('what the slip, the refusals and the dates say', () => {
   it('names no passed date while what comes back next was sold without stock', async () => {
     const a = await k.item('Dated', { stock: null, tracksExpiry: true });
     const bill = await k.make([k.line(a, { qty: '2' })]);
+    await asBefore(bill.id);
     await q('update bill_line set taken = $1, short_qty = 1 where bill_id = $2', [JSON.stringify([{ expiryDate: '2026-01-01', qty: '1' }]), bill.id]);
     expect((await state(bill.id)).lines[0].passedDate).toBeNull();
     await take(bill.id, [[1, '1']]);

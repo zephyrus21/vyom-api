@@ -371,6 +371,7 @@ export const batchRow = z.object({
   loose: z.string(),
   expiryDate: z.string().nullable(),
   version: z.int().min(0),
+  cameOn: z.string(), // the day its delivery came
 });
 
 export const movementType = z.enum(["opening", "in", "out", "write_off", "expiry_change", "sale", "sale_cancel", "count", "sale_return"]);

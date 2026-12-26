@@ -3,7 +3,7 @@
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { logActivity } from './audit.ts';
 import { nextNumber, numberBranch } from './bill-number.ts';
-import { belowZero, checkDay, checkSeenCount, coverOfUndo, isCovered, lockDrawers, postLines, shopToday, type NewLine } from './cashbook.ts';
+import { belowZero, checkDay, checkSeenCount, coverOfUndo, isCovered, lockDrawers, postLines, shopToday, type NewLine, type Source } from './cashbook.ts';
 import { paise, searchPatterns } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { branch, expense, expenseCategory, expensePayment, moneyAccount } from './db/schema.ts';
@@ -42,7 +42,7 @@ async function liveCategory(tx: Tx, shopId: string, id: string): Promise<string>
 }
 
 /** The parts as they are stored: the day and the sum checked, and an account for everything that isn't cash. */
-async function partsOf(tx: Tx, who: Who, pay: ExpensePaymentBody, amount: string, today: string): Promise<Part[]> {
+export async function partsOf(tx: Tx, who: Who, pay: ExpensePaymentBody, amount: string, today: string): Promise<Part[]> {
   checkDay(today, pay.date);
   if (pay.parts.reduce((sum, p) => sum + parseMoney(p.amount), 0n) !== parseMoney(amount)) {
     throw refuse(`The parts must add up to the amount, ${money(amount)}.`);
@@ -67,12 +67,14 @@ async function partsOf(tx: Tx, who: Who, pay: ExpensePaymentBody, amount: string
   return parts;
 }
 
-/** Stores the parts and writes their lines, on the day the money moved. */
-async function payOut(tx: Tx, who: Who, e: { id: string; number: string }, parts: Part[], pay: ExpensePaymentBody): Promise<void> {
+/**
+ * The lines of money paid out in parts, on the day it moved. Also for supplier payments. Answers whether cash was recorded
+ * as paid before the last count.
+ */
+export async function linesOut(tx: Tx, who: Who, parts: Part[], pay: ExpensePaymentBody, kind: 'expense' | 'supplier' | 'supplier_back', source: Source): Promise<boolean> {
   const hasCash = parts.some((p) => p.way === 'cash');
   const drawer = hasCash ? (await lockDrawers(tx, who.shopId, [who.branchId])).get(who.branchId)! : null;
   if (drawer) checkSeenCount(drawer, pay.lastCountAt);
-  await tx.insert(expensePayment).values(parts.map((p) => ({ shopId: who.shopId, expenseId: e.id, ...p })));
   const before = pay.cash === 'before';
   await postLines(
     tx,
@@ -80,15 +82,23 @@ async function payOut(tx: Tx, who: Who, e: { id: string; number: string }, parts
     parts.map((p): NewLine => ({
       branchId: who.branchId,
       accountId: p.accountId,
-      amount: -parseMoney(p.amount),
+      // 'supplier_back' is money coming in.
+      amount: kind === 'supplier_back' ? parseMoney(p.amount) : -parseMoney(p.amount),
       way: p.way,
-      kind: 'expense',
+      kind,
       onDate: pay.date,
-      source: { expenseId: e.id },
+      source,
       covered: p.way === 'cash' && before,
     })),
   );
-  if (drawer && isCovered(drawer, before)) await logExpense(tx, who, `Recorded expense ${e.number} as paid in cash before the last count.`);
+  return drawer !== null && isCovered(drawer, before);
+}
+
+async function payOut(tx: Tx, who: Who, e: { id: string; number: string }, parts: Part[], pay: ExpensePaymentBody): Promise<void> {
+  await tx.insert(expensePayment).values(parts.map((p) => ({ shopId: who.shopId, expenseId: e.id, ...p })));
+  if (await linesOut(tx, who, parts, pay, 'expense', { expenseId: e.id })) {
+    await logExpense(tx, who, `Recorded expense ${e.number} as paid in cash before the last count.`);
+  }
 }
 
 /** Records an expense: paid, waiting, or waiting with the cash already taken. Returns its id. */
@@ -220,13 +230,22 @@ export async function payExpense(tx: Tx, who: Who, id: string, b: ExpensePayBody
   await payOut(tx, who, e, parts, b.pay);
 }
 
-/** Puts every part back where it came from, today. Cash that a count covered needs the answer (CASH_QUESTION). */
-async function putBack(tx: Tx, who: Who, e: Row, cashBack: ExpenseUndoBody['cashBack']): Promise<void> {
-  const parts = await tx.select().from(expensePayment).where(and(eq(expensePayment.shopId, who.shopId), eq(expensePayment.expenseId, e.id)));
+/**
+ * Puts every part back where it came from, today. Cash that a count covered needs the answer (CASH_QUESTION). Also for
+ * supplier payments. Answers whether the cash was said to be entered wrong.
+ */
+export async function linesBack(
+  tx: Tx,
+  who: Who,
+  parts: { way: string; accountId: string | null; amount: string }[],
+  cashBack: ExpenseUndoBody['cashBack'],
+  kind: 'expense_undone' | 'supplier_undone' | 'supplier_back_undone',
+  source: Source,
+): Promise<boolean> {
   // Cash first, as it was paid out.
   parts.sort((a, b) => Number(b.way === 'cash') - Number(a.way === 'cash'));
   const drawer = parts.some((p) => p.way === 'cash') ? (await lockDrawers(tx, who.shopId, [who.branchId])).get(who.branchId)! : null;
-  const covered = drawer !== null && (await coverOfUndo(tx, drawer, { expenseId: e.id }, cashBack));
+  const covered = drawer !== null && (await coverOfUndo(tx, drawer, source, cashBack));
   const onDate = await shopToday(tx, who.shopId);
   await postLines(
     tx,
@@ -234,15 +253,23 @@ async function putBack(tx: Tx, who: Who, e: Row, cashBack: ExpenseUndoBody['cash
     parts.map((p): NewLine => ({
       branchId: who.branchId,
       accountId: p.accountId,
-      amount: parseMoney(p.amount),
+      // What had come back from a supplier goes out again.
+      amount: kind === 'supplier_back_undone' ? -parseMoney(p.amount) : parseMoney(p.amount),
       way: p.way as ExpenseWay,
-      kind: 'expense_undone',
+      kind,
       onDate,
-      source: { expenseId: e.id },
+      source,
       covered: p.way === 'cash' && covered,
     })),
   );
-  if (covered) await logExpense(tx, who, `Said that the cash of expense ${e.number} was entered wrong.`);
+  return covered;
+}
+
+async function putBack(tx: Tx, who: Who, e: Row, cashBack: ExpenseUndoBody['cashBack']): Promise<void> {
+  const parts = await tx.select().from(expensePayment).where(and(eq(expensePayment.shopId, who.shopId), eq(expensePayment.expenseId, e.id)));
+  if (await linesBack(tx, who, parts, cashBack, 'expense_undone', { expenseId: e.id })) {
+    await logExpense(tx, who, `Said that the cash of expense ${e.number} was entered wrong.`);
+  }
 }
 
 /** Refused, or withdrawn by its recorder. */

@@ -220,9 +220,11 @@ const ADDED: Record<string, Record<string, unknown>> = {
   branch: { gst_scheme: 'regular', upi_account_id: expect.any(String), card_account_id: expect.any(String) },
   product: { counts_stock: true, asks_price: false, returnable: true },
   stock: { short_qty: 0, short_loose: 0 },
-  stock_movement: { bill_number: null },
+  stock_movement: { bill_number: null, loss_each: null, loss_saved: false },
+  variant: { cost_from: null },
+  stock_batch: { delivery_id: expect.any(String) },
 };
-const OLD_TABLES = [...Object.keys(ADDED), 'shop', 'app_user', 'variant', 'stock_batch'];
+const OLD_TABLES = [...Object.keys(ADDED), 'shop', 'app_user'];
 
 const part1Data = `
   insert into branch (shop_id, name, code, gstin, gst_state_code) select id, 'Main', 'MN', '27AAAAA0000A1Z5', '27' from shop;
@@ -362,7 +364,10 @@ describe('returns on a database with part 2a data', () => {
         rounded: row.round_off !== 0, exchange_return_id: null, offer_kind: null, offer_amount: 0, points_used: 0, points_value: 0,
         points_earned: 0, points_after: null, points_per_rupee: null, earn_points: null, earn_per: null, own_paid: null,
       }),
-      bill_line: () => ({ swap: false, points_used: 0, points_earned: 0, offer_bill_id: null }),
+      bill_line: () => ({ swap: false, points_used: 0, points_earned: 0, offer_bill_id: null, cost_saved: true }),
+      stock_movement: () => ({ loss_each: null, loss_saved: false }),
+      variant: () => ({ cost_from: null }),
+      stock_batch: () => ({ delivery_id: expect.any(String) }),
       customer_entry: () => ({ return_id: null }),
     };
     const after = await all();
@@ -613,6 +618,7 @@ describe('the cash book on a database with part 2b data', () => {
       const after = await rows(table);
       const expected = before[table]!.map((row) => {
         if (table === 'branch') return { ...row, upi_account_id: bankOf.get(row.shop_id), card_account_id: bankOf.get(row.shop_id) };
+        if (table === 'bill_line') return { ...row, cost_saved: true };
         if (table === 'app_user' && ['one', 'two', 'three'].includes(row.user_id as string)) {
           return { ...row, perms: (row.perms as string[]).filter((p) => p !== 'cashbook.view') };
         }
@@ -624,5 +630,144 @@ describe('the cash book on a database with part 2b data', () => {
     const forced = await query(DB, `select relname from pg_class where relname in ('shop', 'branch', 'app_user', 'money_account', 'expense_category',
       'cash_line', 'cash_count', 'bank_check', 'expense', 'expense_payment', 'expense_photo') and relrowsecurity and relforcerowsecurity`);
     expect(forced).toHaveLength(11);
+  });
+});
+
+// Part 3b on a database that already holds part 3a data: two shops, three branches (one archived), stock and shortages.
+const BEFORE_DELIVERIES = TAGS.slice(0, 18); // 0000 to 0017
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const [A1, A2, B1] = [id(1), id(2), id(3)];
+const [BISCUIT, SALT, SOAP, PEN, RICE] = [id(11), id(12), id(13), id(14), id(15)];
+
+const part3aData = `
+  insert into branch (id, shop_id, name, code, archived_at) select v.id::uuid, s.id, v.name, v.code, v.gone::timestamptz
+    from (values ('${A1}', 'alpha', 'Main', 'MN', null), ('${A2}', 'alpha', 'Old', 'OL', '2026-01-01'), ('${B1}', 'beta', 'Main', 'MN', null)) v(id, slug, name, code, gone)
+    join shop s on s.slug = v.slug;
+  insert into unit (shop_id, name, allows_decimals, sort_order)
+    select id, u.name, u.dec, u.n from shop, (values ('pcs', false, 1), ('box', false, 2), ('kg', true, 3)) u(name, dec, n);
+  insert into product (id, shop_id, name, unit_id, pack_size, piece_unit_id, gst_rate, tracks_expiry)
+    select v.id::uuid, s.id, v.name, u.id, v.pack::numeric, p.id, 5, v.expiry
+    from (values ('${BISCUIT}', 'alpha', 'Biscuit', 'box', '10', true), ('${SALT}', 'alpha', 'Salt', 'pcs', null, false),
+                 ('${SOAP}', 'alpha', 'Soap', 'pcs', null, false), ('${PEN}', 'alpha', 'Pen', 'box', '10', false),
+                 ('${RICE}', 'beta', 'Rice', 'kg', null, false)) v(id, slug, name, unit, pack, expiry)
+    join shop s on s.slug = v.slug
+    join unit u on u.shop_id = s.id and u.name = v.unit
+    left join unit p on p.shop_id = s.id and p.name = 'pcs' and v.pack is not null;
+  -- A variant has its product's id, to keep the rows below short.
+  insert into variant (id, shop_id, product_id, price, cost_price, sort_order)
+    select p.id, p.shop_id, p.id, 20, v.cost::numeric, 1
+    from (values ('${BISCUIT}', '100'), ('${SALT}', null), ('${SOAP}', '7'), ('${PEN}', null), ('${RICE}', '12.50')) v(id, cost)
+    join product p on p.id = v.id::uuid;
+  insert into stock (shop_id, branch_id, variant_id, short_qty, short_loose)
+    select v.shop_id, v2.b::uuid, v.id, v2.q, v2.l
+    from (values ('${A1}', '${BISCUIT}', 0, 0), ('${A2}', '${BISCUIT}', 0, 0), ('${A1}', '${SALT}', 0, 0), ('${A1}', '${SOAP}', 5, 0),
+                 ('${A1}', '${PEN}', 2, 7), ('${B1}', '${RICE}', 1.5, 0)) v2(b, v, q, l)
+    join variant v on v.id = v2.v::uuid;
+  insert into stock_batch (shop_id, branch_id, variant_id, qty, loose_qty, expiry_date, version, created_at)
+    select v.shop_id, x.b::uuid, v.id, x.q, x.l, x.e::date, x.ver, x.at::timestamptz
+    from (values ('${A1}', '${BISCUIT}', 2, 3, '2027-01-01', 4, '2026-01-05 20:00+00'), ('${A1}', '${BISCUIT}', 1, 0, '2027-02-01', 1, '2026-02-01 10:00+00'),
+                 ('${A2}', '${BISCUIT}', 1, 0, null, 1, '2026-03-01 10:00+00'), ('${A1}', '${SALT}', 4, 0, null, 2, '2026-04-01 10:00+00'),
+                 ('${B1}', '${RICE}', 0.333, 0, null, 1, '2026-05-01 10:00+00')) x(b, v, q, l, e, ver, at)
+    join variant v on v.id = x.v::uuid;
+  insert into bill (shop_id, branch_id, number, invoice_type, bill_date, created_at, seller, prices_include_gst, subtotal, discount,
+      taxable, cgst, sgst, igst, round_off, total, short, actor_name, cancelled_at)
+    select b.shop_id, b.id, v.number, 'normal', '2026-12-24', v.at::timestamptz, '{}', true, 10, 0, 10, 0, 0, 0, 0, 10, 0, 'Owner', v.gone::timestamptz
+    from branch b, (values ('OLD', '2026-06-01', null), ('MID', '2026-06-02', null), ('NEW', '2026-06-03', null),
+                           ('HALF', '2026-06-04', null), ('PACKS', '2026-06-05', null), ('GONE', '2026-06-06', '2026-06-06')) v(number, at, gone)
+    where b.id = '${A1}';
+  insert into bill_line (shop_id, branch_id, bill_id, bill_at, line_no, variant_id, name, unit_name, in_pieces, qty, price, cost, gst_rate,
+      amount, line_discount, bill_discount, taxable, cgst, sgst, igst, total, counted, unit_id, piece_unit_id, pack_size, short_qty)
+    select b.shop_id, b.branch_id, b.id, b.created_at, 1, p.id, p.name, case when x.pieces then 'pcs' else u.name end, x.pieces, x.qty, 10, 7, 0,
+      10, 0, 0, 10, 0, 0, 0, 10, true, p.unit_id, p.piece_unit_id, p.pack_size, x.short
+    from (values ('OLD', '${SOAP}', false, 2, 2), ('MID', '${SOAP}', false, 6, 3), ('NEW', '${SOAP}', false, 4, 4),
+                 ('HALF', '${PEN}', true, 8, 6), ('PACKS', '${PEN}', false, 2, 2), ('GONE', '${PEN}', true, 5, 5)) x(number, v, pieces, qty, short)
+    join bill b on b.number = x.number join product p on p.id = x.v::uuid join unit u on u.id = p.unit_id;
+  insert into bill_return (shop_id, branch_id, bill_id, number, kind, return_date, goods, round_off, value, taxable, cgst, sgst, igst,
+      lowered, exchanged, given, kept, covered, lost, everything, actor_name)
+    select shop_id, branch_id, id, 'R1', 'normal', '2026-12-24', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 'Owner' from bill where number = 'HALF';
+  insert into bill_return_line (shop_id, return_id, bill_id, line_no, qty, sellable, taxable, cgst, sgst, igst, total)
+    select shop_id, id, bill_id, 1, 2, true, 0, 0, 0, 0, 0 from bill_return;
+  insert into stock_movement (shop_id, branch_id, variant_id, type, qty, is_loss, loss_value, actor_name)
+    select v.shop_id, '${A1}', v.id, x.type, 1, x.loss, x.value, 'Owner' from variant v,
+      (values ('opening', false, null::numeric), ('write_off', true, 100::numeric)) x(type, loss, value) where v.id = '${BISCUIT}';
+  insert into auth_user (name, email) values ('keeper', 'keeper@example.test');
+  insert into app_user (shop_id, auth_user_id, user_id, name, role, perms)
+    select s.id, u.id, 'keeper', 'keeper', 'Staff', '{stock.view,stock.in,stock.out,stock.expiry,items.create,items.edit}'
+    from shop s, auth_user u where s.slug = 'alpha' and u.name = 'keeper';
+`;
+
+describe('deliveries on a database with part 3a data', () => {
+  const DB = `${BASE}_deliveries`;
+  const CHANGED = ['stock_batch', 'bill_line', 'stock_movement', 'variant', 'stock', 'bill', 'bill_return_line', 'app_user', 'shop', 'product', 'unit'];
+  const rows = async (table: string) => (await query(DB, `select to_jsonb(t) as row from ${table} t order by to_jsonb(t)::text`)).map((r) => r.row);
+  const before: Record<string, Record<string, unknown>[]> = {};
+
+  beforeAll(async () => {
+    await createDb(DB);
+    await migrateDb(DB, folderWith(BEFORE_BILLING));
+    await addShops(DB);
+    await migrateDb(DB, folderWith(BEFORE_DELIVERIES));
+    await query(DB, part3aData);
+    for (const table of CHANGED) before[table] = await rows(table);
+    await migrateDb(DB, DRIZZLE);
+  });
+
+  it('makes one delivery per variant and branch that has stock, at the cost price or unknown, and changes no old row', async () => {
+    const made = await query(DB, `select p.name, d.branch_id, d.kind, d.size::text, d.value::text, d.pack_size::text, d.unit_name, d.piece_name, d.came_on::text,
+        d.purchase_id, d.line_no
+      from delivery d join variant v on v.id = d.variant_id join product p on p.id = v.product_id order by p.name, d.branch_id`);
+    const d = (name: string, branch_id: string, size: string, value: string | null, unit_name: string, came_on: string, pack: string | null = null) =>
+      ({ name, branch_id, kind: 'before', size, value, pack_size: pack, unit_name, piece_name: pack && 'pcs', came_on, purchase_id: null, line_no: null });
+    expect(made).toEqual([
+      d('Biscuit', A1, '33.000', '330.00', 'box', '2026-01-06', '10.000'), // 20:00 UTC is the next day in the shop
+      d('Biscuit', A2, '10.000', '100.00', 'box', '2026-03-01', '10.000'),
+      d('Rice', B1, '0.333', '4.16', 'kg', '2026-05-01'),
+      d('Salt', A1, '4.000', null, 'pcs', '2026-04-01'),
+    ]);
+
+    for (const table of CHANGED) {
+      const expected = before[table]!.map((row) => ({
+        ...row,
+        ...(table === 'stock_batch' && { delivery_id: expect.any(String) }),
+        ...(table === 'bill_line' && { cost_saved: true }),
+        ...(table === 'stock_movement' && { loss_each: null, loss_saved: row.is_loss }),
+        ...(table === 'variant' && { cost_from: null }),
+      }));
+      const after = await rows(table);
+      expect(after, table).toHaveLength(expected.length);
+      expect(after, table).toEqual(expect.arrayContaining(expected));
+    }
+    expect(await query(DB, `select count(*)::int as n from stock_batch b join delivery d on d.id = b.delivery_id
+      where d.shop_id = b.shop_id and d.branch_id = b.branch_id and d.variant_id = b.variant_id`)).toEqual([{ n: 5 }]);
+  });
+
+  it('matches open shortages to the newest bills that sold without stock, the rest without a bill, in order of age', async () => {
+    const uses = await query(DB, `select p.name, b.number, u.line_no, u.qty::text, u.in_pieces, u.place, u.waited, u.delivery_id, u.expiry_date,
+        u.movement_id, u.supplier_return_id
+      from delivery_use u join variant v on v.id = u.variant_id join product p on p.id = v.product_id left join bill b on b.id = u.bill_id
+      order by p.name, u.in_pieces, u.seq`);
+    const u = (name: string, number: string | null, qty: string, in_pieces = false) => ({
+      name, number, line_no: number && 1, qty, in_pieces, place: 'waiting', waited: false, delivery_id: null, expiry_date: null, movement_id: null, supplier_return_id: null,
+    });
+    expect(uses).toEqual([
+      u('Pen', 'PACKS', '20.000'), // 2 packs of 10
+      u('Pen', null, '3.000', true),
+      u('Pen', 'HALF', '4.000', true), // 6 were sold without stock and 2 came back
+      u('Rice', null, '1.500'),
+      u('Soap', 'MID', '1.000'),
+      u('Soap', 'NEW', '4.000'),
+    ]);
+    const open = await query(DB, `select s.variant_id, s.branch_id from stock s join product p on p.id = s.variant_id
+      where s.short_qty * coalesce(p.pack_size, 1) + s.short_loose <>
+        coalesce((select sum(u.qty) from delivery_use u where u.variant_id = s.variant_id and u.branch_id = s.branch_id and u.place = 'waiting'), 0)`);
+    expect(open).toEqual([]);
+  });
+
+  it('forces row-level security again on every table it lifted it from, and on the new ones', async () => {
+    const open = await query(DB, `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public' and c.relkind = 'r' and not (c.relrowsecurity and c.relforcerowsecurity)
+        and exists (select 1 from information_schema.columns col where col.table_schema = 'public' and col.table_name = c.relname
+                      and col.column_name = 'shop_id' and col.is_nullable = 'NO')`);
+    expect(open).toEqual([]);
   });
 });

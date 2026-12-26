@@ -46,13 +46,14 @@ export const cashLineRow = z.object({
   at: z.string(), // ISO, UTC
   by: z.string(),
   note: z.string(),
-  // What the line belongs to, and its number (bill, return, receipt or expense).
+  // What the line belongs to, and its number (bill, return, receipt, expense or supplier payment).
   ref: z.string().nullable(),
   billId: z.uuid().nullable(),
   returnId: z.uuid().nullable(),
   entryId: z.uuid().nullable(),
   customerId: z.uuid().nullable(),
   expenseId: z.uuid().nullable(),
+  supplierPaymentId: z.uuid().nullable(),
   countNo: z.number().nullable(),
   checkId: z.uuid().nullable(),
   moveId: z.uuid().nullable(), // the lines of a move share it, their undo lines too

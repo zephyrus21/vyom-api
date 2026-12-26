@@ -4,7 +4,8 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { addStock, changeBatchExpiry, clearShortage, lockForStock, removeStock, returnSale, sellStock, writeMovements, writeOffBatch, type LockedVariant, type StockTarget } from '../src/stock.ts';
 import { closeDb, withShop, type Tx } from '../src/db/client.ts';
 import { AppError } from '../src/shared/errors.ts';
-import { parseQty, parseMoney } from '../src/shared/decimal.ts';
+import { lossValues } from '../src/deliveries.ts';
+import { formatMoney, parseQty, parseMoney } from '../src/shared/decimal.ts';
 import { todayIn } from '../src/shared/stock-rules.ts';
 import { asSuperuser, resetDb, seedShop, sleep } from './helpers.ts';
 
@@ -126,16 +127,20 @@ async function batches(f: Fixture, variantId: string, branchId = f.branchId, que
 type Movement = { type: string; qty: bigint; inPieces: boolean; reason: string | null; isLoss: boolean; loss: string | null; notes: string };
 async function movements(f: Fixture, variantId: string, query: Query = asSuperuser): Promise<Movement[]> {
   const rows = await query(
-    'select type, qty::text as qty, in_pieces, reason, is_loss, loss_value::text as loss, notes from stock_movement where shop_id = $1 and variant_id = $2 order by created_at, id',
+    'select id, type, qty::text as qty, in_pieces, reason, is_loss, loss_each::text as each, notes from stock_movement where shop_id = $1 and variant_id = $2 order by created_at, id',
     [f.shopId, variantId],
   );
+  // A loss's value is not stored: it is worked out from its deliveries.
+  const lost = rows.filter((r) => r.is_loss).map((r) => ({ id: r.id as string, qty: r.qty as string, inPieces: r.in_pieces as boolean, lossEach: r.each as string | null }));
+  const worth = await withShop(f.shopId, (tx) => lossValues(tx, f.shopId, lost));
+  const loss = (id: string) => (worth.get(id) == null ? null : formatMoney(worth.get(id)!));
   return rows.map((r) => ({
     type: r.type as string,
     qty: parseQty(r.qty as string),
     inPieces: r.in_pieces as boolean,
     reason: r.reason as string | null,
     isLoss: r.is_loss as boolean,
-    loss: r.loss as string | null,
+    loss: loss(r.id as string),
     notes: r.notes as string,
   }));
 }
@@ -197,7 +202,7 @@ describe('removing pieces', () => {
     const v = await product(f, { unit: 'box', pieceUnit: 'pcs', packSize: '100', tracksExpiry: true });
     // Past dates are refused by addStock, so the expired box is put in directly.
     await asSuperuser(
-      'insert into stock_batch (shop_id, branch_id, variant_id, expiry_date, qty, loose_qty) values ($1, $2, $3, $4, 1, 0)',
+      'insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, expiry_date, qty, loose_qty) values ($1, $2, $3, seed_delivery($1, $2, $3), $4, 1, 0)',
       [f.shopId, f.branchId, v, dateAfter(-1)],
     );
     await remove(target(f), v, { qty: 1000n, inPieces: true });
@@ -280,8 +285,8 @@ describe('units and quantities', () => {
     const f = await shopFixture('overflow');
     const v = await product(f, { unit: 'kg' });
     const t = target(f);
+    expect(await codeOf(add(t, v, { qty: 1_000_000_000_000n }))).toBe('VALIDATION');
     await add(t, v, { qty: 999_999_999_999n });
-    expect(await codeOf(add(t, v, { qty: 1n }))).toBe('VALIDATION');
     expect((await batches(f, v))[0]!.qty).toBe(999_999_999_999n);
   });
 });
@@ -296,15 +301,14 @@ describe('expiry dates on stock in', () => {
     expect(await codeOf(add(t, plain, { qty: 1000n, expiryDate: dateAfter(5) }))).toBe('VALIDATION');
   });
 
-  it('merges stock with the same date into one batch', async () => {
+  it('keeps two stock ins with the same date apart', async () => {
     const f = await shopFixture('merge');
     const v = await product(f, { unit: 'box', pieceUnit: 'pcs', packSize: '100', tracksExpiry: true });
     const t = target(f);
     await add(t, v, { qty: 1000n, expiryDate: dateAfter(5) });
     await add(t, v, { qty: 2000n, expiryDate: dateAfter(5) });
     const rows = await batches(f, v);
-    expect(rows).toHaveLength(1);
-    expect({ packs: rows[0]!.qty, version: rows[0]!.version }).toEqual({ packs: 3000n, version: 2 });
+    expect(rows.map((r) => ({ packs: r.qty, version: r.version }))).toEqual([{ packs: 1000n, version: 1 }, { packs: 2000n, version: 1 }]);
   });
 });
 
@@ -413,8 +417,8 @@ describe('write-offs and expiry changes', () => {
     const f = await shopFixture('write-off');
     const v = await product(f, { unit: 'box', pieceUnit: 'pcs', packSize: '100', cost: '500.00' });
     const t = target(f);
-    await add(t, v, { qty: 2000n });
-    await add(t, v, { qty: 30_000n, inPieces: true });
+    await add(t, v, { qty: 3000n });
+    await remove(t, v, { qty: 70_000n, inPieces: true }); // one box opened: 2 boxes and 30 loose
     const [b] = await batches(f, v);
     await writeOff(t, v, b!.id, b!.version);
     expect(await batches(f, v)).toEqual([]);
@@ -430,16 +434,16 @@ describe('write-offs and expiry changes', () => {
     const f = await shopFixture('stale');
     const v = await product(f, { unit: 'box', pieceUnit: 'pcs', packSize: '100', tracksExpiry: true });
     const t = target(f);
-    await add(t, v, { qty: 1000n, expiryDate: dateAfter(9) });
+    await add(t, v, { qty: 2000n, expiryDate: dateAfter(9) });
     const [before] = await batches(f, v);
-    await add(t, v, { qty: 1000n, expiryDate: dateAfter(9) });
+    await remove(t, v, { qty: 1000n }); // the batch changes
     expect(await codeOf(writeOff(t, v, before!.id, before!.version))).toBe('STOCK_CHANGED');
     expect(await codeOf(setExpiry(t, v, before!.id, before!.version, dateAfter(20)))).toBe('STOCK_CHANGED');
     await remove(t, v, { qty: 1000n });
     expect(await codeOf(writeOff(t, v, before!.id, before!.version))).toBe('STOCK_CHANGED');
   });
 
-  it('changes a date with one expiry_change movement, merges into a batch with that date, and ignores the same date', async () => {
+  it("changes a date with one expiry_change movement, leaves another delivery's batch of that date alone, and ignores the same date", async () => {
     const f = await shopFixture('expiry');
     const v = await product(f, { unit: 'box', pieceUnit: 'pcs', packSize: '100', tracksExpiry: true });
     const t = target(f);
@@ -450,7 +454,10 @@ describe('write-offs and expiry changes', () => {
     expect((await batches(f, v))[0]!.version).toBe(first!.version);
     await setExpiry(t, v, first!.id, first!.version, dateAfter(9));
     const rows = await batches(f, v);
-    expect(rows).toEqual([{ id: second!.id, qty: 3000n, loose: 0n, expiry: dateAfter(9), version: second!.version + 1 }]);
+    expect(rows).toEqual([
+      { id: first!.id, qty: 1000n, loose: 0n, expiry: dateAfter(9), version: first!.version + 1 },
+      { id: second!.id, qty: 2000n, loose: 0n, expiry: dateAfter(9), version: second!.version },
+    ]);
     const changes = (await movements(f, v)).filter((m) => m.type === 'expiry_change');
     expect(changes.map((m) => m.notes)).toEqual([`${dateAfter(5)} to ${dateAfter(9)}`]);
     expect(changes[0]!.qty).toBe(1000n);
@@ -535,27 +542,9 @@ function modelRemove(m: Model, qty: bigint, inPieces: boolean): boolean {
   return true;
 }
 
+// Each stock in is a delivery with a pile of its own, so the pools stay in the order the piles were made.
 function modelAdd(m: Model, date: string | null, packs: bigint, loose: bigint): void {
-  const same = m.pools.find((p) => p.date === date);
-  if (same) {
-    same.packs += packs;
-    same.loose += loose;
-  } else {
-    m.pools.push({ date, seq: m.seq++, packs, loose });
-  }
-}
-
-function modelExpiry(m: Model, date: string | null, next: string | null): void {
-  if (next === date) return;
-  const self = m.pools.find((p) => p.date === date)!;
-  const other = m.pools.find((p) => p.date === next);
-  if (other) {
-    other.packs += self.packs;
-    other.loose += self.loose;
-    m.pools = m.pools.filter((p) => p !== self);
-  } else {
-    self.date = next;
-  }
+  m.pools.push({ date, seq: m.seq++, packs, loose });
 }
 
 describe('random changes', () => {
@@ -607,7 +596,7 @@ describe('random changes', () => {
         if (model.pools.length === 0) continue;
         label = 'write-off';
         const pool = pick(model.pools);
-        const row = (await batches(f, id, f.branchId, query)).find((b) => b.expiry === pool.date);
+        const row = (await batches(f, id, f.branchId, query))[model.pools.indexOf(pool)];
         expect(row, `seed ${SEED}, step ${i}: batch for ${pool.date} exists in the database`).toBeDefined();
         await writeOff(t, id, row!.id, row!.version);
         model.pools = model.pools.filter((p) => p !== pool);
@@ -616,19 +605,18 @@ describe('random changes', () => {
         label = 'expiry';
         const pool = pick(model.pools);
         const next = dateChoices();
-        const row = (await batches(f, id, f.branchId, query)).find((b) => b.expiry === pool.date);
+        const row = (await batches(f, id, f.branchId, query))[model.pools.indexOf(pool)];
         expect(row, `seed ${SEED}, step ${i}: batch for ${pool.date} exists in the database`).toBeDefined();
         await setExpiry(t, id, row!.id, row!.version, next);
-        modelExpiry(model, pool.date, next);
+        pool.date = next;
       }
       ran[label] = (ran[label] ?? 0) + 1;
 
       // The database must hold exactly the model's batches, and no date may appear in two batches.
       const rows = await batches(f, id, f.branchId, query);
-      const fromDb = rows.map((b) => `${b.expiry}|${b.qty}|${b.loose}`).sort();
-      const fromModel = model.pools.map((p) => `${p.date}|${p.packs}|${p.loose}`).sort();
+      const fromDb = rows.map((b) => `${b.expiry}|${b.qty}|${b.loose}`);
+      const fromModel = model.pools.map((p) => `${p.date}|${p.packs}|${p.loose}`);
       expect(fromDb, `seed ${SEED}, step ${i}, ${label}, ${kind.name}`).toEqual(fromModel);
-      expect(new Set(rows.map((b) => b.expiry)).size, `seed ${SEED}, step ${i}: a date appears twice`).toBe(rows.length);
       // The movements in the database, signed and in pieces, must add up to the model's total. Expiry changes are not stock.
       const signed = (await movements(f, id, query)).reduce((sum, m) => {
         if (m.type === 'expiry_change') return sum;
@@ -662,12 +650,13 @@ describe('round 1: locks, values and limits', () => {
       await edit.end();
     }
     expect(await codeOf(removal)).toBe('ok');
-    // 30 pcs of a 50-piece pack costing 800: 48000 paise. The old values would give 150.00 and 70 loose pieces.
-    expect((await movements(f, v)).filter((m) => m.isLoss).map((m) => m.loss)).toEqual(['480.00']);
+    // The loss keeps the cost price of the moment, and 30 pieces leave a 50-piece pack: the old values would give 500.00
+    // and 70 loose pieces. What it is worth follows the delivery.
+    expect(await asSuperuser("select loss_each::text as each from stock_movement where variant_id = $1 and is_loss", [v])).toEqual([{ each: '800.00' }]);
     expect((await batches(f, v))[0]!.loose).toBe(20_000n);
   }, 30_000);
 
-  it('two first adds at once on a fresh variant, with the same date, give one batch with both amounts', async () => {
+  it('two first adds at once on a fresh variant, with the same date, give a batch each', async () => {
     const f = await shopFixture('first-adds');
     const v = await product(f, { unit: 'pcs', tracksExpiry: true });
     const t = target(f);
@@ -682,7 +671,7 @@ describe('round 1: locks, values and limits', () => {
     expect(await codeOf(first.done)).toBe('ok');
     expect(await codeOf(second)).toBe('ok');
     const rows = await batches(f, v);
-    expect(rows.map((b) => ({ qty: b.qty, expiry: b.expiry }))).toEqual([{ qty: 3000n, expiry: date }]);
+    expect(rows.map((b) => ({ qty: b.qty, expiry: b.expiry }))).toEqual([{ qty: 1000n, expiry: date }, { qty: 2000n, expiry: date }]);
   });
 
   it('refuses a loss too large for numeric(20,2) with VALIDATION, not a database error', async () => {
@@ -708,8 +697,8 @@ describe('round 1: locks, values and limits', () => {
     const f = await shopFixture('mixed-expiry');
     const v = await product(f, { unit: 'box', pieceUnit: 'pcs', packSize: '100', tracksExpiry: true });
     const t = target(f);
-    await add(t, v, { qty: 1000n, expiryDate: dateAfter(5) });
-    await add(t, v, { qty: 30_000n, inPieces: true, expiryDate: dateAfter(5) });
+    await add(t, v, { qty: 2000n, expiryDate: dateAfter(5) });
+    await remove(t, v, { qty: 70_000n, inPieces: true }); // one box opened: 1 box and 30 loose
     const [b] = await batches(f, v);
     await setExpiry(t, v, b!.id, b!.version, dateAfter(9));
     const changes = (await movements(f, v)).filter((m) => m.type === 'expiry_change');
@@ -759,7 +748,7 @@ const BOXES = { unit: 'box', pieceUnit: 'pcs', packSize: '100' } as const;
 
 // A batch whose date has passed cannot be added through the engine. Its movement keeps the sum right.
 async function expiredBatch(f: Fixture, v: string, packs: number) {
-  await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, expiry_date, qty) values ($1, $2, $3, $4, $5)', [f.shopId, f.branchId, v, dateAfter(-1), packs]);
+  await asSuperuser('insert into stock_batch (shop_id, branch_id, variant_id, delivery_id, expiry_date, qty) values ($1, $2, $3, seed_delivery($1, $2, $3), $4, $5)', [f.shopId, f.branchId, v, dateAfter(-1), packs]);
   await asSuperuser("insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name) values ($1, $2, $3, 'in', $4, 'Owner')", [f.shopId, f.branchId, v, packs]);
 }
 
@@ -921,7 +910,7 @@ describe('a shortage and stock in', () => {
     await sell(t, v, { qty: 1000n });
     expect(await addAndReport(t, v, 200_000n, true)).toEqual({ packs: 0n, loose: 0n });
     expect(await shortOf(f, v)).toEqual({ packs: 1000n, loose: 0n });
-    expect(await held(f, v)).toEqual([{ packs: 0n, loose: 240_000n, expiry: null }]);
+    expect(await held(f, v)).toEqual([{ packs: 0n, loose: 40_000n, expiry: null }, { packs: 0n, loose: 200_000n, expiry: null }]);
     expect(await addAndReport(t, v, 1000n)).toEqual({ packs: 1000n, loose: 0n });
     expect(await shortOf(f, v)).toEqual({ packs: 0n, loose: 0n });
     await expectBalanced(f, v, 100_000n);
