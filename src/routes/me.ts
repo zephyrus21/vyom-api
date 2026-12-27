@@ -1,14 +1,24 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql, type SQL } from 'drizzle-orm';
+import { z } from 'zod';
 import type { App } from '../app.ts';
+import { monthOfPerson } from '../attendance.ts';
 import { logActivity } from '../audit.ts';
 import { enforceAccountLimit, type AccountLimit } from '../auth/account-limit.ts';
 import { ROW_LOCK, hashPassword, passwordMatches, setPassword } from '../auth/credentials.ts';
+import { shopToday } from '../cashbook.ts';
 import { withShop, type Tx } from '../db/client.ts';
-import { appUser, shop } from '../db/schema.ts';
-import { branchesFor } from '../auth/guard.ts';
+import { appUser, payslip, person, shop, shopSettings } from '../db/schema.ts';
+import { branchesFor, type ShopSession } from '../auth/guard.ts';
+import { payslipOf, slipMonth } from '../payslips.ts';
+import { factsOf, figuresOf, type Person } from '../people.ts';
+import { paidTo } from '../staff-payments.ts';
+import { formatSignedMoney } from '../shared/decimal.ts';
 import { AppError } from '../shared/errors.ts';
+import { daysEarn, nextPeriod, rateOn, type Facts } from '../shared/pay.ts';
 import { changePasswordBody, meResponse, type Me } from '../shared/schemas.ts';
+import { myPayResponse, myPayslipResponse, payMonthQuery } from '../shared/staff-schemas.ts';
 import { ALL_PERMISSIONS, type PermissionKey } from '../shared/permissions.ts';
+import { productIdParam as idParam } from './products.ts';
 
 export type MeUser = {
   id: string;
@@ -25,8 +35,18 @@ export const logoUrlFor = (slug: string, hasLogo: boolean, logoVersion: string |
 
 // The shop part of Me. Login, GET /me and the shop routes all build it here.
 export async function shopView(tx: Tx, shopId: string): Promise<Me['shop']> {
+  return (await shopRead(tx, shopId, sql<boolean>`false`)).view;
+}
+
+// Whether this login has a page of its own: linked to a person, in a shop that shows staff their own. Never the Owner's.
+const linkedAndShown = (userId: string) => sql<boolean>`exists (
+  select 1 from person p join shop_settings s on s.shop_id = p.shop_id
+  where p.shop_id = shop.id and p.app_user_id = ${userId}::uuid and s.staff_see_own)`;
+
+async function shopRead(tx: Tx, shopId: string, ownPay: SQL<boolean>) {
   const [s] = await tx
     .select({
+      ownPay,
       slug: shop.slug,
       name: shop.name,
       tagline: shop.tagline,
@@ -39,7 +59,7 @@ export async function shopView(tx: Tx, shopId: string): Promise<Me['shop']> {
     .from(shop)
     .where(eq(shop.id, shopId))
     .limit(1);
-  return {
+  const view: Me['shop'] = {
     id: shopId,
     slug: s.slug,
     name: s.name,
@@ -49,12 +69,13 @@ export async function shopView(tx: Tx, shopId: string): Promise<Me['shop']> {
     theme: s.theme as Me['shop']['theme'],
     logoUrl: logoUrlFor(s.slug, s.hasLogo, s.logoVersion),
   };
+  return { view, ownPay: s.ownPay };
 }
 
 // The one place that builds Me, so login and GET /me cannot disagree.
 export async function loadMe(shopId: string, user: MeUser): Promise<Me> {
   return withShop(shopId, async (tx: Tx) => {
-    const shopInfo = await shopView(tx, shopId);
+    const { view: shopInfo, ownPay } = await shopRead(tx, shopId, user.role === 'Owner' ? sql<boolean>`false` : linkedAndShown(user.id));
     const branches = await branchesFor(tx, user);
     return {
       user: {
@@ -69,8 +90,61 @@ export async function loadMe(shopId: string, user: MeUser): Promise<Me> {
       branches: branches
         .filter((b) => b.archivedAt === null)
         .map(({ id, name, code, isOpen }) => ({ id, name, code, isOpen })),
+      ownPay,
     };
   });
+}
+
+// The person behind the login, the only one these routes ever read. No right is needed, and no branch.
+async function ownPerson(tx: Tx, shopId: string, user: ShopSession['user']): Promise<Person> {
+  if (user.role === 'Owner') throw new AppError('FORBIDDEN', 'The owner has no attendance or pay of their own here.');
+  const [row] = await tx
+    .select({ p: person, shown: shopSettings.staffSeeOwn })
+    .from(person)
+    .innerJoin(shopSettings, eq(shopSettings.shopId, person.shopId))
+    .where(and(eq(person.shopId, shopId), eq(person.appUserId, user.id)));
+  if (!row) throw new AppError('FORBIDDEN', "Your login isn't linked to a person on the staff.");
+  if (!row.shown) throw new AppError('FORBIDDEN', "This shop doesn't show staff their own attendance and pay.");
+  return row.p;
+}
+
+// What daily pay has earned on days no payslip covers: the periods the next payslips would have, until none is left.
+function unconfirmed(f: Facts, covered: { kind: 'monthly' | 'daily'; from: string; to: string }[], today: string): bigint {
+  let sum = 0n;
+  for (let next = nextPeriod(f, covered, today); next; next = nextPeriod(f, covered, today)) {
+    if (next.kind === 'monthly') covered.push({ kind: 'monthly', from: `${next.month}-01`, to: `${next.month}-31` });
+    else {
+      sum += daysEarn(f, next.from, next.lastTo).earned;
+      covered.push({ kind: 'daily', from: next.from, to: next.lastTo });
+    }
+  }
+  return sum;
+}
+
+// One month of one's own: marks, payslips and payments. What is still to pay and the advance are today's.
+async function myPay(tx: Tx, shopId: string, user: ShopSession['user'], p: Person, month: string) {
+  const { person: attended } = await monthOfPerson(tx, shopId, p, month);
+  const [{ timezone }] = (await tx.select({ timezone: shop.timezone }).from(shop).where(eq(shop.id, shopId))) as [{ timezone: string }];
+  // Their own, so read as someone who may see pay. The answer's shape drops the notes, and advances let go are left out.
+  // With salary.view both lists are there.
+  const paid = (await paidTo(tx, shopId, { ...user, permissions: ['salary.view'] }, p.id, true)) as Pick<z.output<typeof myPayResponse>, 'payslips' | 'payments'>;
+  const figures = (await figuresOf(tx, shopId, [p.id])).get(p.id)!;
+  const today = await shopToday(tx, shopId);
+  const facts = (await factsOf(tx, shopId, [p.id], '1900-01-01', '9999-12-31')).get(p.id)!;
+  const daily = (rateOn(facts.rates, today) ?? facts.rates[0])?.kind === 'daily';
+  const covered = paid.payslips
+    .filter((s) => !s.undone && s.from !== null)
+    .map((s) => ({ kind: s.kind as 'monthly' | 'daily', from: s.from!, to: s.to! }));
+  return {
+    marks: Object.fromEntries(attended.days.map((d) => [d.date, d.mark])),
+    daysOff: attended.daysOff,
+    stretches: facts.stretches,
+    payslips: paid.payslips.filter((s) => slipMonth(timezone, s.to, new Date(s.madeAt)) === month),
+    payments: paid.payments.filter((x) => x.paidOn.startsWith(month)),
+    due: formatSignedMoney(figures.due),
+    advance: formatSignedMoney(figures.advance),
+    ...(daily && { earnedSoFar: formatSignedMoney(unconfirmed(facts, covered, today)) }),
+  };
 }
 
 // Allowed during a forced password change, so the person can see who they are and set a new password.
@@ -79,6 +153,27 @@ export function meRoutes(app: App, accountLimit: AccountLimit): void {
     '/me',
     { config: { access: 'shop', allowDuringPasswordChange: true }, schema: { response: { 200: meResponse } } },
     async (req) => loadMe(req.shop.shopId, req.shop.user),
+  );
+
+  app.get('/me/pay', { config: { access: 'shop' }, schema: { querystring: payMonthQuery, response: { 200: myPayResponse } } }, async (req) => {
+    const { shopId, user } = req.shop;
+    return withShop(shopId, async (tx) => myPay(tx, shopId, user, await ownPerson(tx, shopId, user), req.query.month));
+  });
+
+  app.get(
+    '/me/payslips/:id',
+    { config: { access: 'shop' }, schema: { params: z.object({ id: z.string() }), response: { 200: myPayslipResponse } } },
+    async (req) => {
+      const { shopId, user } = req.shop;
+      return withShop(shopId, async (tx) => {
+        const p = await ownPerson(tx, shopId, user);
+        const id = idParam(req.params.id);
+        const [own] = await tx.select({ id: payslip.id }).from(payslip).where(and(eq(payslip.shopId, shopId), eq(payslip.personId, p.id), eq(payslip.id, id)));
+        if (!own) throw new AppError('NOT_FOUND');
+        // Also after they moved to a branch the login doesn't have.
+        return payslipOf(tx, shopId, { ...user, branchIds: [p.branchId] }, id);
+      });
+    },
   );
 
   // Every attempt counts toward the login limit, so a session thief gets no more guesses than a login would.

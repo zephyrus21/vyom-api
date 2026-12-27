@@ -111,6 +111,8 @@ const settingsFields = z.strictObject({
   // The birthday and anniversary offer; a percent or a cap of 0 switches it off.
   offerPercent: money.refine((v) => Number(v) <= 100, "A percentage can be up to 100.").optional(),
   offerCap: money.optional(),
+  // Whether staff with a login see their own attendance and pay.
+  staffSeeOwn: z.boolean().optional(),
 });
 // Any of these, at least one: each settings card sends its own. Left out: the stored value stays.
 export const settingsBody = settingsFields.partial().refine((body) => Object.keys(body).length > 0, "Nothing to save.");
@@ -130,6 +132,7 @@ export const settingsResponse = z.object({
   returnExchange: z.boolean(),
   returnCredit: z.boolean(),
   returnDays: z.int().nullable(),
+  staffSeeOwn: z.boolean(),
   // Always sent. The six after it only while loyalty is on, or to someone with loyalty.settings.
   loyaltyEnabled: z.boolean().optional(),
   earnPoints: z.int().optional(),

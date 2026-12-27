@@ -166,24 +166,24 @@ export const PERMISSION_CATALOG: PermissionGroup[] = [
   {
     title: "Attendance",
     perms: [
-      { key: "attendance.view", label: "View attendance", hint: "See who was present, absent or on leave" },
-      { key: "attendance.edit", label: "Record & edit attendance", hint: "Mark the day and correct earlier entries" },
+      { key: "attendance.view", label: "View attendance", hint: "See who was present, on a day off or on holiday, and days off used" },
+      { key: "attendance.edit", label: "Record & edit attendance", hint: "Mark the day, and change or clear marks" },
     ],
   },
   {
     title: "Salary",
     perms: [
-      { key: "salary.view", label: "View salaries & payroll", hint: "See what each employee earns and their payment history" },
-      { key: "salary.edit", label: "Set salaries & run payroll", hint: "Change a salary and prepare the monthly payroll" },
-      { key: "salary.pay", label: "Record payments", hint: "Mark a month paid, with date and payment mode" },
+      { key: "salary.view", label: "View salaries & payroll", hint: "See pay, payslips, payments and advances" },
+      { key: "salary.edit", label: "Set salaries & run payroll", hint: "Set pay, confirm and undo payslips; also needs View salaries & payroll" },
+      { key: "salary.pay", label: "Record payments", hint: "Pay someone, and undo a payment; also needs View salaries & payroll" },
     ],
   },
   {
     title: "Advances",
     perms: [
-      { key: "advance.view", label: "View advances & balances", hint: "See what each employee owes and their advance history" },
+      { key: "advance.view", label: "View advances & balances", hint: "See what each employee owes and their advance history, without their pay" },
       { key: "advance.request", label: "Record advances", hint: "Put in a request for an advance against salary" },
-      { key: "advance.approve", label: "Approve & hand over advances", hint: "Approve or refuse a request, with date and payment mode" },
+      { key: "advance.approve", label: "Give advances", hint: "Give an advance, take one back in money and undo both; also needs a right to see them" },
       { key: "advance.delete", label: "Delete decided advances", hint: "Undo a mistaken approval or refusal — leaves no trail" },
     ],
   },
@@ -252,7 +252,7 @@ export const PERMISSION_CATALOG: PermissionGroup[] = [
       { key: "store.status", label: "Open & close store", hint: "Toggle whether the store is trading" },
       { key: "store.lists", label: "Manage lists", hint: "Categories, units and stock-out reasons" },
       { key: "loyalty.settings", label: "Loyalty programme setup", hint: "Turn the programme on or off and set earn, redemption and occasion rates" },
-      { key: "staff.manage", label: "Manage staff", hint: "Add staff and change their permissions" },
+      { key: "staff.manage", label: "Manage staff", hint: "Add logins and change their permissions; add, change and put away people" },
       { key: "activity.view", label: "View activity log", hint: "Who changed stock, when and why" },
     ],
   },
@@ -319,6 +319,13 @@ export const AVAILABLE_PERMISSIONS: PermissionKey[] = [
   "purchases.pay",
   "purchases.return",
   "suppliers.financial",
+  "attendance.view",
+  "attendance.edit",
+  "salary.view",
+  "salary.edit",
+  "salary.pay",
+  "advance.view",
+  "advance.approve",
 ];
 
 export type PresetRole = "Admin" | "Manager" | "Cashier" | "Storekeeper";

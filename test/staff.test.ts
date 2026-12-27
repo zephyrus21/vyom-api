@@ -13,6 +13,7 @@ import { ROLE_PRESETS, permissionLabel, type PermissionKey } from '../src/shared
 import {
   OWNER_PASSWORD,
   type Reply,
+  asSuperuser,
   clientFor,
   loginAs,
   rawAppQuery,
@@ -287,6 +288,20 @@ describe('POST /staff', () => {
 });
 
 describe('PATCH /staff/:id', () => {
+  it('opens and saves a role that holds rights no longer offered, and keeps them', async () => {
+    const app = await buildTestApp();
+    const { shopId, branchId } = await seedShop('bakers');
+    const owner = await loginAs(app, 'bakers', 'owner');
+    const perms: PermissionKey[] = ['advance.request', 'advance.delete'];
+    const asha = await seedStaff(shopId, { userId: 'asha', perms, branchIds: [branchId] });
+
+    const listed = (await owner.get('/staff')).json().find((r: { id: string }) => r.id === asha);
+    const res = await owner.patch(`/staff/${asha}`, { name: 'Asha K', permissions: listed.permissions, branchIds: [branchId] });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(await asSuperuser('select perms from app_user where id = $1', [asha])).toEqual([{ perms }]);
+  });
+
   it('refuses a manager resetting an Admin password, and the old password still works', async () => {
     const app = await buildTestApp();
     const slug = 'bakers';

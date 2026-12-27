@@ -43,7 +43,7 @@ async function lockPerson(tx: Tx, id: string): Promise<PersonRow> {
 
 // Assignments for one person, or for every person when no id is given. One query either way, in the same order
 // branchesFor uses, so branchIds and log text do not change between reads.
-async function assignmentsFor(tx: Tx, userId?: string): Promise<Assignment[]> {
+export async function assignmentsFor(tx: Tx, userId?: string): Promise<Assignment[]> {
   const rows = await tx
     .select({ userId: userBranch.userId, branchId: branch.id, branchName: branch.name, archivedAt: branch.archivedAt })
     .from(userBranch)
@@ -53,7 +53,7 @@ async function assignmentsFor(tx: Tx, userId?: string): Promise<Assignment[]> {
   return rows.map(({ archivedAt, ...rest }) => ({ ...rest, archived: archivedAt !== null }));
 }
 
-function targetOf(person: PersonRow, assigned: Assignment[]): Target {
+export function targetOf(person: PersonRow, assigned: Assignment[]): Target {
   return {
     id: person.id,
     role: person.role as Target['role'],

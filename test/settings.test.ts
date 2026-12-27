@@ -30,6 +30,7 @@ const START = {
   returnExchange: true,
   returnCredit: true,
   returnDays: null,
+  staffSeeOwn: true,
 };
 // What an answer also says of loyalty: the switch to anyone, its values (while it is off) only to who may change them.
 const SEEN = { ...START, loyaltyEnabled: false };
@@ -66,12 +67,23 @@ describe('GET /shop/settings', () => {
 });
 
 describe('PATCH /shop/settings', () => {
+  it('needs store.settings to switch off staff seeing their own pay, and logs it', async () => {
+    const c = await setup();
+
+    expect((await c.lister.patch('/shop/settings', { staffSeeOwn: false })).statusCode).toBe(403);
+    const res = await c.manager.patch('/shop/settings', { staffSeeOwn: false });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json().staffSeeOwn).toBe(false);
+    expect(await activity(c.shopId)).toEqual(['Changed the settings: staff seeing their own pay.']);
+  });
+
   it('saves every switch and level for an owner and returns them', async () => {
     const c = await setup();
     const next = {
       usesOptions: false, usesExpiry: true, usesPacks: false, pricesIncludeGst: false, lowStockLevel: '2.5', expiringSoonDays: 3,
       sellWithoutStock: false, showTiles: false, roundBills: false, receiptFooter: 'Thank you.\nNo exchange after 7 days.',
-      returnMoney: false, returnExchange: false, returnCredit: false, returnDays: 30,
+      returnMoney: false, returnExchange: false, returnCredit: false, returnDays: 30, staffSeeOwn: false,
     };
 
     const res = await c.owner.patch('/shop/settings', next);

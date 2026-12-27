@@ -42,6 +42,57 @@ function daysFromToday(n: number): string {
 
 type Shop = { c: Client; branch: string };
 const at = (s: Shop) => ({ 'x-branch-id': s.branch });
+// The first day of the month `back` months before this one.
+function monthStart(back: number): string {
+  const d = new Date(`${today().slice(0, 7)}-01T00:00:00Z`);
+  d.setUTCMonth(d.getUTCMonth() - back);
+  return d.toISOString().slice(0, 10);
+}
+
+async function addPerson(s: Shop, name: string, firstDay: string, kind: 'monthly' | 'daily', amount: string, over: Json = {}): Promise<string> {
+  const rate = { kind, amount, daysOff: '0', holidaysPaid: true };
+  return body(await s.c.post('/people', { requestKey: randomUUID(), name, branchId: s.branch, firstDay, rate, ...over }), 201).id;
+}
+async function markDay(s: Shop, personId: string, date: string, mark: string, was: string | null = null): Promise<void> {
+  const marks = [{ personId, mark, was: was && { mark: was, note: '' } }];
+  body(await s.c.put('/attendance/day', { date, marks }, at(s)), 200);
+}
+// Confirms what GET next offers, taking in every correction.
+async function confirmNext(s: Shop, personId: string, over: Json = {}, to = ''): Promise<Json> {
+  const next = body(await s.c.get(`/pay/people/${personId}/next${to && `?to=${to}`}`), 200);
+  const lines = next.corrections.map((c: Json) => ({ kind: 'correction', forPayslipId: c.payslipId, amount: c.amount }));
+  const b = { requestKey: randomUUID(), seen: next.seen, lines, takeBack: '0', ...(to && { to }), ...over };
+  return body(await s.c.post(`/pay/people/${personId}/payslips`, b, at(s)), 201);
+}
+const cashPay = (kind: string, amount: string, note = '') =>
+  ({ requestKey: randomUUID(), kind, amount, note, date: today(), parts: [{ way: 'cash', accountId: null, amount }] });
+const payStaff = async (s: Shop, personId: string, kind: string, amount: string, note = ''): Promise<Json> =>
+  body(await s.c.post(`/pay/people/${personId}/payments`, cashPay(kind, amount, note), at(s)), 201);
+
+// Staff work the same whatever the shop sells: a monthly and a daily person are marked, confirmed, paid and corrected.
+async function staffAtWork(s: Shop): Promise<void> {
+  const due = async (id: string) => body(await s.c.get(`/people/${id}`), 200).due;
+  // Monthly, 12000 for the whole of last month.
+  const monthly = await addPerson(s, 'Asha', monthStart(1), 'monthly', '12000');
+  await markDay(s, monthly, monthStart(1), 'present');
+  expect(await confirmNext(s, monthly)).toMatchObject({ toPay: '12000.00' });
+  await payStaff(s, monthly, 'pay', '12000');
+  expect(await due(monthly)).toBe('0.00');
+
+  // Daily, 600: two days confirmed and paid, then one of them corrected to a half day, taken into the next payslip.
+  const [three, two, one] = [daysFromToday(-3), daysFromToday(-2), daysFromToday(-1)];
+  const daily = await addPerson(s, 'Binu', three, 'daily', '600');
+  await markDay(s, daily, three, 'present');
+  await markDay(s, daily, two, 'present');
+  expect(await confirmNext(s, daily, {}, two)).toMatchObject({ toPay: '1200.00' });
+  await payStaff(s, daily, 'pay', '1200');
+  await markDay(s, daily, three, 'half', 'present');
+  await markDay(s, daily, one, 'present');
+  // 600 for yesterday, less 300.
+  expect(await confirmNext(s, daily, {}, one)).toMatchObject({ toPay: '300.00' });
+  await payStaff(s, daily, 'pay', '300');
+  expect(await due(daily)).toBe('0.00');
+}
 
 // Creates the shop as the platform admin does, with the "Any shop" starter, then the owner changes the
 // temporary password and signs in again. The branch id comes from GET /branches.
@@ -554,6 +605,10 @@ describe('every starter list makes a working shop', () => {
     expect(body(await stockOut(s, v, '1', reason.name), 200)).toEqual({ variantId: v, stock: { packs: '1', loose: '0' }, status: 'low' });
     expect((await detail(s, id)).variants[0].stock).toEqual({ packs: '1', loose: '0' });
   });
+
+  it.each(STARTER_KEYS)('starter "%s": a monthly and a daily person are marked, paid and corrected', async (key) => {
+    await staffAtWork(await start(`staff-${key}`, key));
+  }, 30_000);
 });
 
 // "Done when": a shop from "any" can do what a shop from any other list can. Its three switches are on, and it can
@@ -1215,7 +1270,18 @@ const EXEMPT_ROUTES: { why: string; routes: string[] }[] = [
     why: 'units, categories and reasons: names only',
     routes: ['GET /lists', 'POST /lists/:kind', 'PATCH /lists/:kind/:id', 'DELETE /lists/:kind/:id', 'PUT /lists/:kind/order'],
   },
-  { why: 'the signed-in person and their password', routes: ['GET /me', 'POST /me/password'] },
+  { why: 'the signed-in person, their password and their own page', routes: ['GET /me', 'POST /me/password', 'GET /me/pay', 'GET /me/payslips/:id'] },
+  {
+    why: 'staff, attendance and pay: no product behind them, and pay has its own leak test below',
+    routes: [
+      'GET /people', 'GET /people/logins', 'GET /people/:id', 'POST /people', 'PATCH /people/:id', 'DELETE /people/:id', 'POST /people/:id/left',
+      'POST /people/:id/back', 'PUT /people/:id/rates', 'DELETE /people/:id/rates/:from', 'PUT /people/:id/opening', 'GET /attendance/day',
+      'PUT /attendance/day', 'POST /attendance/fill', 'GET /attendance/month', 'GET /attendance/person/:id', 'GET /attendance/others', 'GET /pay',
+      'GET /pay/people/:id/next', 'POST /pay/people/:id/payslips', 'GET /pay/payslips/:id', 'POST /pay/payslips/:id/undo',
+      'POST /pay/payslips/:id/difference', 'POST /pay/settled/:id/undo', 'POST /pay/people/:id/payments', 'GET /pay/payments/:id',
+      'POST /pay/payments/:id/undo', 'POST /pay/people/:id/let-go', 'POST /pay/entries/:id/undo',
+    ],
+  },
   {
     why: 'shop settings, name and logo',
     routes: ['GET /shop/settings', 'PATCH /shop', 'PATCH /shop/settings', 'PUT /shop/logo', 'DELETE /shop/logo'],
@@ -1563,4 +1629,148 @@ describe('cost never reaches a person without items.cost', () => {
     expect(CALLED_ROUTES.filter((key) => !registered.includes(key)), 'table entries for routes that do not exist').toEqual([]);
     expect([...EXEMPT].filter((key) => !registered.includes(key)), 'exempt entries for routes that do not exist').toEqual([]);
   });
+});
+
+// Pay must never reach a person without salary.* and advance.*. The amounts are planted so that each can be told apart, and
+// worked out by hand: two people, one monthly at 31337 and one daily at 9771.
+// Monthly: 31337 + an extra of 2719 = 34056, less 6500 of the advance = 27556. Open before Vyom: 7351 to pay, 6143 of advance.
+// Still to pay 7351 + 27556 - 4211 = 30696. Advance 6143 + 5323 = 11466, less 6500 = 4966, less 1117 let go = 3849.
+// Daily: two days = 19542, less 8887 paid = 10655.
+const PAY_AMOUNTS = [31337, 2719, 34056, 6500, 27556, 7351, 6143, 30696, 11466, 4966, 1117, 3849, 9771, 19542, 10655];
+// What left the drawer: the cash book and the drawer show these, without a name.
+const CASH_AMOUNTS = [4211, 5323, 8887];
+const amounts = (list: number[]) => new RegExp(`(?<![\\d.])(?:${list.join('|')})(?:\\.0{1,2})?(?!\\d|\\.\\d)`);
+const withoutIds = (text: string) => text.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, '');
+
+describe('pay never reaches a person without the salary and advance rights', () => {
+  it('has every other right: no route answers an amount of pay, or a number or amount beside a name', async () => {
+    const s = await start('any-pay');
+    const month = monthStart(1).slice(0, 7);
+
+    const devika = await addPerson(s, 'Devika Rao', monthStart(1), 'monthly', '31337', { opening: { due: '7351', advance: '6143', onDate: monthStart(1) } });
+    body(await s.c.put('/attendance/day', { date: monthStart(1), marks: [{ personId: devika, mark: 'present', note: 'Came late', was: null }] }, at(s)), 200);
+    const advance = await payStaff(s, devika, 'advance', '5323', 'For school fees');
+    const slip = await confirmNext(s, devika, { takeBack: '6500', lines: [{ kind: 'extra', reason: 'Festival', amount: '2719' }] });
+    const payment = await payStaff(s, devika, 'pay', '4211', 'First part');
+    const letGo = body(await s.c.post(`/pay/people/${devika}/let-go`, { requestKey: randomUUID(), amount: '1117', reason: 'Old loan' }), 201);
+    expect(slip).toMatchObject({ toPay: '27556.00' });
+    expect(body(await s.c.get(`/people/${devika}`), 200)).toMatchObject({ due: '30696.00', advance: '3849.00' });
+
+    const [two, one] = [daysFromToday(-2), daysFromToday(-1)];
+    const tomas = await addPerson(s, 'Tomas Lim', two, 'daily', '9771');
+    await markDay(s, tomas, two, 'present');
+    await markDay(s, tomas, one, 'present');
+    const daily = await confirmNext(s, tomas, {}, one);
+    const dailyPaid = await payStaff(s, tomas, 'pay', '8887');
+    // Someone who left in January 2025 and came back in February, with a payslip for each.
+    const omar = await addPerson(s, 'Omar Aziz', '2025-01-01', 'monthly', '31337');
+    body(await s.c.post(`/people/${omar}/left`, { lastDay: '2025-01-10' }), 204);
+    body(await s.c.post(`/people/${omar}/back`, { firstDay: '2025-02-01' }), 204);
+    const omarSlips = [await confirmNext(s, omar), await confirmNext(s, omar)];
+    const here = body(await s.c.get('/cashbook/here', at(s)), 200);
+    body(await s.c.post('/cashbook/counts', { requestKey: randomUUID(), counted: '1', openedAt: here.now }, at(s)), 201);
+
+    const rights = ALL_PERMISSIONS.filter((key) => !/^(salary|advance)\./.test(key));
+    const clerkLogin = async (userId: string, permissions: string[]): Promise<Shop> => {
+      body(await s.c.post('/staff', { userId, name: userId, password: OWNER_PASSWORD, permissions, branchIds: [s.branch] }), 201);
+      const first = await loginAs(app, 'any-pay', userId);
+      body(await first.post('/me/password', { current: OWNER_PASSWORD, next: OWNER_NEW_PASSWORD }), 204);
+      return { c: await loginAs(app, 'any-pay', userId, OWNER_NEW_PASSWORD), branch: s.branch };
+    };
+    const clerk = await clerkLogin('clerk', rights);
+
+    const numbers = [slip.number, daily.number, ...omarSlips.map((x) => x.number)];
+    const paymentNumbers = [advance.number, payment.number, dailyPaid.number];
+    const names = /Devika|Tomas/;
+    // `cash`: an answer of the cash book or the drawer, where amounts and payment numbers may be, but never whose.
+    const clean = (text: string, label: string, cash = false) => {
+      const bare = withoutIds(text);
+      expect(bare, label).not.toMatch(amounts(PAY_AMOUNTS));
+      for (const number of numbers) expect(bare, label).not.toContain(number);
+      if (cash) {
+        expect(bare, label).not.toMatch(names);
+        for (const id of [devika, tomas, omar]) expect(text, label).not.toContain(id);
+        return;
+      }
+      expect(bare, label).not.toMatch(amounts(CASH_AMOUNTS));
+      for (const number of paymentNumbers) expect(bare, label).not.toContain(number);
+    };
+
+    // Every GET route there is, so a new one is walked too.
+    const gets = shopRoutes.filter((r) => r.method === 'GET').map((r) => r.url);
+    const queries: Record<string, string> = {
+      '/attendance/month': `?month=${month}`,
+      '/attendance/person/:id': `?month=${month}`,
+      '/pay': `?month=${month}`,
+      '/me/pay': `?month=${month}`,
+      '/products': '?sort=name&offset=0',
+      '/people/:id': '?all=true',
+    };
+    const idFor = (url: string) =>
+      /^\/(people|attendance\/person|pay\/people)\//.test(url) ? devika : /payslips/.test(url) ? slip.id : /^\/pay\/payments/.test(url) ? payment.id : randomUUID();
+    const statuses = new Map<string, number>();
+    for (const template of gets) {
+      const url = template.replace(':id', idFor(template)).replace(':no', '1').replace(/:\w+/g, randomUUID()) + (queries[template] ?? '');
+      const r = await clerk.c.get(url, at(clerk));
+      expect(r.statusCode, `${template}: ${r.body}`).toBeLessThan(500);
+      statuses.set(template, r.statusCode);
+      clean(r.body, `GET ${template}`, template.startsWith('/cashbook'));
+    }
+    // What they may read answered, so it was really looked through; what needs pay rights was refused.
+    for (const url of ['/people', '/people/:id', '/attendance/day', '/attendance/month', '/attendance/person/:id', '/cashbook/drawer', '/cashbook/here', '/cashbook/counts']) {
+      expect(statuses.get(url), url).toBe(200);
+    }
+    for (const url of gets.filter((u) => /^\/(pay|me\/)/.test(u))) expect(statuses.get(url), url).toBe(403);
+
+    const book = body(await clerk.c.post('/cashbook/lines/search', {}, at(clerk)), 200);
+    for (const cash of CASH_AMOUNTS) expect(JSON.stringify(book)).toContain(`${cash}.00`);
+    clean(JSON.stringify(book), 'POST /cashbook/lines/search', true);
+
+    // Every write of pay is refused, and the refusal tells nothing.
+    const key = () => ({ requestKey: randomUUID(), reason: 'x' });
+    const writes: [string, string, unknown?][] = [
+      ['POST /pay/people/:id/payslips', `/pay/people/${devika}/payslips`, { requestKey: randomUUID(), seen: { from: null, to: null, earned: '0', corrections: [] }, takeBack: '0', lines: [] }],
+      ['POST /pay/payslips/:id/undo', `/pay/payslips/${slip.id}/undo`, key()],
+      ['POST /pay/payslips/:id/difference', `/pay/payslips/${slip.id}/difference`, { ...key(), as: 'let_go', amount: '1' }],
+      ['POST /pay/settled/:id/undo', `/pay/settled/${randomUUID()}/undo`, key()],
+      ...['pay', 'advance', 'back'].map((kind): [string, string, unknown] => ['POST /pay/people/:id/payments', `/pay/people/${devika}/payments`, cashPay(kind, '1')]),
+      ['POST /pay/payments/:id/undo', `/pay/payments/${payment.id}/undo`, key()],
+      ['POST /pay/people/:id/let-go', `/pay/people/${devika}/let-go`, { ...key(), amount: '1' }],
+      ['POST /pay/entries/:id/undo', `/pay/entries/${letGo.id}/undo`, key()],
+      ['PUT /people/:id/rates', `/people/${devika}/rates`, { from: monthStart(0), kind: 'monthly', amount: '1', daysOff: '0', holidaysPaid: true }],
+      ['DELETE /people/:id/rates/:from', `/people/${devika}/rates/${monthStart(1)}`],
+      ['PUT /people/:id/opening', `/people/${devika}/opening`, { due: '1', advance: '1', onDate: monthStart(1), seen: null }],
+    ];
+    const payWrites = shopRoutes.filter((r) => r.url.startsWith('/pay/') && r.method === 'POST').map((r) => `${r.method} ${r.url}`);
+    expect(payWrites.filter((r) => !writes.some(([route]) => route === r)), 'pay routes not tried').toEqual([]);
+    for (const [route, url, payload] of writes) {
+      const method = route.split(' ')[0] as Method;
+      const r = await sendAs[method](clerk.c, url, payload, at(clerk));
+      expect(r.statusCode, `${route}: ${r.body}`).toBe(403);
+      clean(r.body, route);
+    }
+
+    // What staff.manage and attendance.edit may still do answers no pay either, also when refused.
+    const current = body(await clerk.c.get(`/people/${devika}`), 200);
+    clean((await clerk.c.patch(`/people/${devika}`, { version: current.version, note: 'Evenings', firstDay: monthStart(2) })).body, 'PATCH /people/:id');
+    clean((await clerk.c.del(`/people/${devika}`)).body, 'DELETE /people/:id');
+    // A last day before the return would drop days that are on a payslip.
+    const dropped = await clerk.c.post(`/people/${omar}/left`, { lastDay: '2025-01-05' });
+    expect(dropped.statusCode, dropped.body).toBe(400);
+    clean(dropped.body, 'POST /people/:id/left');
+
+    // The activity log, which no route reads yet, holds no amount and no payment number (the cash book has both). A payslip's
+    // number is in it: no screen shows that number beside an amount to someone without the right.
+    for (const row of await asSuperuser('select notes from activity_log')) {
+      const notes = String(row.notes);
+      expect(notes).not.toMatch(amounts([...PAY_AMOUNTS, ...CASH_AMOUNTS]));
+      for (const number of paymentNumbers) expect(notes).not.toContain(number);
+    }
+
+    // Someone who gives advances but sees no pay is told of no payslip, when one has taken the advance back.
+    const lender = await clerkLogin('lender', ['advance.view', 'advance.approve']);
+    const refused = await lender.c.post(`/pay/payments/${advance.id}/undo`, key(), at(lender));
+    expect(refused.statusCode, refused.body).toBe(400);
+    for (const number of numbers) expect(refused.body).not.toContain(number);
+  }, 60_000);
 });

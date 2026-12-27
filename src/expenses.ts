@@ -68,10 +68,10 @@ export async function partsOf(tx: Tx, who: Who, pay: ExpensePaymentBody, amount:
 }
 
 /**
- * The lines of money paid out in parts, on the day it moved. Also for supplier payments. Answers whether cash was recorded
+ * The lines of money paid out in parts, on the day it moved. Also for supplier and staff payments. Answers whether cash was recorded
  * as paid before the last count.
  */
-export async function linesOut(tx: Tx, who: Who, parts: Part[], pay: ExpensePaymentBody, kind: 'expense' | 'supplier' | 'supplier_back', source: Source): Promise<boolean> {
+export async function linesOut(tx: Tx, who: Who, parts: Part[], pay: ExpensePaymentBody, kind: 'expense' | 'supplier' | 'supplier_back' | 'staff_pay' | 'staff_advance' | 'staff_back', source: Source): Promise<boolean> {
   const hasCash = parts.some((p) => p.way === 'cash');
   const drawer = hasCash ? (await lockDrawers(tx, who.shopId, [who.branchId])).get(who.branchId)! : null;
   if (drawer) checkSeenCount(drawer, pay.lastCountAt);
@@ -82,8 +82,8 @@ export async function linesOut(tx: Tx, who: Who, parts: Part[], pay: ExpensePaym
     parts.map((p): NewLine => ({
       branchId: who.branchId,
       accountId: p.accountId,
-      // 'supplier_back' is money coming in.
-      amount: kind === 'supplier_back' ? parseMoney(p.amount) : -parseMoney(p.amount),
+      // 'supplier_back' and 'staff_back' are money coming in.
+      amount: kind === 'supplier_back' || kind === 'staff_back' ? parseMoney(p.amount) : -parseMoney(p.amount),
       way: p.way,
       kind,
       onDate: pay.date,
@@ -232,14 +232,14 @@ export async function payExpense(tx: Tx, who: Who, id: string, b: ExpensePayBody
 
 /**
  * Puts every part back where it came from, today. Cash that a count covered needs the answer (CASH_QUESTION). Also for
- * supplier payments. Answers whether the cash was said to be entered wrong.
+ * supplier and staff payments. Answers whether the cash was said to be entered wrong.
  */
 export async function linesBack(
   tx: Tx,
   who: Who,
   parts: { way: string; accountId: string | null; amount: string }[],
   cashBack: ExpenseUndoBody['cashBack'],
-  kind: 'expense_undone' | 'supplier_undone' | 'supplier_back_undone',
+  kind: 'expense_undone' | 'supplier_undone' | 'supplier_back_undone' | 'staff_pay_undone' | 'staff_advance_undone' | 'staff_back_undone',
   source: Source,
 ): Promise<boolean> {
   // Cash first, as it was paid out.
@@ -253,8 +253,8 @@ export async function linesBack(
     parts.map((p): NewLine => ({
       branchId: who.branchId,
       accountId: p.accountId,
-      // What had come back from a supplier goes out again.
-      amount: kind === 'supplier_back_undone' ? -parseMoney(p.amount) : parseMoney(p.amount),
+      // What had come back, from a supplier or from staff, goes out again.
+      amount: kind === 'supplier_back_undone' || kind === 'staff_back_undone' ? -parseMoney(p.amount) : parseMoney(p.amount),
       way: p.way as ExpenseWay,
       kind,
       onDate,

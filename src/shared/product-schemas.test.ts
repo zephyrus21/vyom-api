@@ -336,7 +336,7 @@ const SAMPLES: Record<string, unknown> = {
     reasons: [{ id: A, name: "Damaged", isLoss: true }],
   },
   settingsResponse: { usesOptions: true, usesExpiry: true, usesPacks: true, pricesIncludeGst: true, lowStockLevel: "5", expiringSoonDays: 7,
-    sellWithoutStock: true, showTiles: true, roundBills: true, receiptFooter: "Thank you", ...RETURN_RULES, returnDays: 30,
+    sellWithoutStock: true, showTiles: true, roundBills: true, receiptFooter: "Thank you", staffSeeOwn: true, ...RETURN_RULES, returnDays: 30,
   },
   productRow: SAMPLE_ROW,
   productListResponse: { total: 1, items: [SAMPLE_ROW] },

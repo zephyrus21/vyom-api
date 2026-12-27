@@ -23,6 +23,7 @@ import { accountLimit } from './auth/account-limit.ts';
 import { loginIpLimit } from './auth/login.ts';
 import { UNSET, guard } from './auth/guard.ts';
 import { config } from './config.ts';
+import { attendanceRoutes } from './routes/attendance.ts';
 import { authRoutes } from './routes/auth.ts';
 import { billingRoutes } from './routes/billing.ts';
 import { billRoutes } from './routes/bills.ts';
@@ -33,6 +34,8 @@ import { expenseRoutes } from './routes/expenses.ts';
 import { listRoutes } from './routes/lists.ts';
 import { importRoutes } from './routes/import.ts';
 import { meRoutes } from './routes/me.ts';
+import { payRoutes } from './routes/pay.ts';
+import { peopleRoutes } from './routes/people.ts';
 import { productRoutes } from './routes/products.ts';
 import { purchaseRoutes } from './routes/purchases.ts';
 import { stockRoutes } from './routes/stock.ts';
@@ -269,6 +272,8 @@ export async function buildApp(
   branchRoutes(app);
   cashbookRoutes(app);
   staffRoutes(app);
+  peopleRoutes(app);
+  payRoutes(app);
   productRoutes(app);
   importRoutes(app);
   listRoutes(app);
@@ -281,6 +286,7 @@ export async function buildApp(
   expenseRoutes(app);
   supplierRoutes(app);
   purchaseRoutes(app);
+  attendanceRoutes(app);
   publicRoutes(app);
   platformRoutes(app, limit, ipLimit);
 

@@ -224,6 +224,7 @@ export const shopSettings = pgTable(
     minPoints: integer('min_points').notNull().default(100),
     offerPercent: money('offer_percent').notNull().default('10'),
     offerCap: money('offer_cap').notNull().default('200'),
+    staffSeeOwn: boolean('staff_see_own').notNull().default(true),
   },
   (t) => [
     check('shop_settings_low_stock_check', sql`${t.lowStockLevel} >= 0 and ${t.lowStockLevel} <> 'NaN'::numeric`),
@@ -767,7 +768,7 @@ export const billCounter = pgTable(
   (t) => [
     primaryKey({ columns: [t.shopId, t.branchId, t.series, t.year] }),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
-    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt', 'return_gst', 'return', 'expense', 'purchase', 'supplier_payment', 'supplier_return')`),
+    check('bill_counter_series_check', sql`${t.series} in ('gst', 'normal', 'receipt', 'return_gst', 'return', 'expense', 'purchase', 'supplier_payment', 'supplier_return', 'payslip', 'staff_payment')`),
     check('bill_counter_next_no_check', sql`${t.nextNo} >= 1`),
   ],
 );
@@ -1007,6 +1008,7 @@ export const cashLine = pgTable(
     covers: uuid('covers'), // of an "already counted" line: the line it takes back out of the balance
     supplierPaymentId: uuid('supplier_payment_id'),
     supplierReturnId: uuid('supplier_return_id'),
+    staffPaymentId: uuid('staff_payment_id'),
   },
   (t): PgTableExtraConfigValue[] => [
     unique('cash_line_shop_id_id_key').on(t.shopId, t.id),
@@ -1022,6 +1024,8 @@ export const cashLine = pgTable(
     foreignKey({ columns: [t.shopId, t.covers], foreignColumns: [t.shopId, t.id] }),
     foreignKey({ columns: [t.shopId, t.supplierPaymentId], foreignColumns: [supplierPayment.shopId, supplierPayment.id] }),
     foreignKey({ columns: [t.shopId, t.supplierReturnId], foreignColumns: [supplierReturn.shopId, supplierReturn.id] }),
+    foreignKey({ columns: [t.shopId, t.staffPaymentId], foreignColumns: [staffPayment.shopId, staffPayment.id] }),
+    index('cash_line_shop_staff_payment_idx').on(t.shopId, t.staffPaymentId).where(sql`${t.staffPaymentId} is not null`),
     index('cash_line_shop_supplier_payment_idx').on(t.shopId, t.supplierPaymentId).where(sql`${t.supplierPaymentId} is not null`),
     index('cash_line_shop_supplier_return_idx').on(t.shopId, t.supplierReturnId).where(sql`${t.supplierReturnId} is not null`),
     index('cash_line_shop_drawer_period_idx').on(t.shopId, t.branchId, t.period).where(sql`${t.accountId} is null`),
@@ -1040,7 +1044,7 @@ export const cashLine = pgTable(
     check('cash_line_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque')`),
     check(
       'cash_line_kind_check',
-      sql`${t.kind} in ('bill', 'cancel', 'return', 'payment', 'reversal', 'refund', 'expense', 'expense_undone', 'owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move', 'undo', 'start', 'count', 'bank_difference', 'already_counted', 'supplier', 'supplier_undone', 'supplier_back', 'supplier_back_undone')`,
+      sql`${t.kind} in ('bill', 'cancel', 'return', 'payment', 'reversal', 'refund', 'expense', 'expense_undone', 'owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move', 'undo', 'start', 'count', 'bank_difference', 'already_counted', 'supplier', 'supplier_undone', 'supplier_back', 'supplier_back_undone', 'staff_pay', 'staff_pay_undone', 'staff_advance', 'staff_advance_undone', 'staff_back', 'staff_back_undone')`,
     ),
   ],
 );
@@ -1504,5 +1508,278 @@ export const supplierEntry = pgTable(
       sql`${t.kind} in ('opening', 'purchase', 'payment', 'payment_undone', 'return', 'money_back', 'return_undone', 'money_back_undone')`,
     ),
     check('supplier_entry_amount_check', sql`${t.amount} <> 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+// ─── Staff ─────────────────────────────────────────────────────────────────
+// Payslip lines and person entries are append-only for the shop role; a payslip, a settling or a payment only takes its undo
+// mark (drizzle/0022). The actor foreign keys and person.app_user_id are `on delete set null (<column>)`, so they are there too.
+
+// Deleted only when nothing refers to them: their stretches and pay rates go with them.
+export const person = pgTable(
+  'person',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    name: text('name').notNull(),
+    phone: text('phone').notNull().default(''),
+    note: text('note').notNull().default(''),
+    appUserId: uuid('app_user_id'), // their login, if any
+    version: integer('version').notNull().default(1),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('person_shop_id_id_key').on(t.shopId, t.id),
+    unique('person_shop_app_user_key').on(t.shopId, t.appUserId),
+    index('person_shop_branch_idx').on(t.shopId, t.branchId),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+  ],
+);
+
+// When they worked here. Stretches never overlap: checked under the person's lock.
+export const personStint = pgTable(
+  'person_stint',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    personId: uuid('person_id').notNull(),
+    fromDay: date('from_day', { mode: 'string' }).notNull(),
+    toDay: date('to_day', { mode: 'string' }), // null: still here
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.personId, t.fromDay] }),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }).onDelete('cascade'),
+    check('person_stint_days_check', sql`${t.toDay} >= ${t.fromDay}`),
+  ],
+);
+
+export const payRate = pgTable(
+  'pay_rate',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    personId: uuid('person_id').notNull(),
+    fromDay: date('from_day', { mode: 'string' }).notNull(),
+    kind: text('kind').notNull(),
+    amount: money('amount').notNull(), // a month's, or a day's
+    daysOff: numeric('days_off', { precision: 3, scale: 1 }).notNull(), // paid ones a month
+    holidaysPaid: boolean('holidays_paid').notNull(),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.personId, t.fromDay] }),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }).onDelete('cascade'),
+    check('pay_rate_kind_check', sql`${t.kind} in ('monthly', 'daily')`),
+    check('pay_rate_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
+    check('pay_rate_days_off_check', sql`${t.daysOff} between 0 and 31 and ${t.daysOff} * 2 = trunc(${t.daysOff} * 2)`),
+    check('pay_rate_by_kind_check', sql`case when ${t.kind} = 'daily' then ${t.daysOff} = 0 else ${t.holidaysPaid} end`),
+  ],
+);
+
+export const attendance = pgTable(
+  'attendance',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    personId: uuid('person_id').notNull(),
+    day: date('day', { mode: 'string' }).notNull(),
+    branchId: uuid('branch_id').notNull(), // where it was marked
+    mark: text('mark').notNull(),
+    note: text('note').notNull().default(''),
+    changed: boolean('changed').notNull().default(false),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.personId, t.day] }),
+    index('attendance_shop_branch_day_idx').on(t.shopId, t.branchId, t.day),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    check('attendance_mark_check', sql`${t.mark} in ('present', 'half', 'off', 'holiday')`),
+  ],
+);
+
+export const payslip = pgTable(
+  'payslip',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    personId: uuid('person_id').notNull(),
+    number: text('number').notNull(),
+    kind: text('kind').notNull(),
+    fromDay: date('from_day', { mode: 'string' }), // both null for a correction
+    toDay: date('to_day', { mode: 'string' }),
+    earned: money('earned').notNull(),
+    rounding: money('rounding').notNull(),
+    total: money('total').notNull(), // to the rupee, before the advance is taken back
+    takenBack: money('taken_back').notNull(), // of the total; the rest is to pay
+    basis: jsonb('basis').notNull(), // rates, stretches, marks and counts as used
+    undoneAt: timestamp('undone_at', { withTimezone: true }),
+    undoneReason: text('undone_reason').notNull().default(''),
+    undoneBy: uuid('undone_by'),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('payslip_shop_id_id_key').on(t.shopId, t.id),
+    unique('payslip_shop_number_key').on(t.shopId, t.number),
+    uniqueIndex('payslip_shop_person_month_key')
+      .on(t.shopId, t.personId, sql`date_trunc('month', ${t.fromDay}::timestamp)`)
+      .where(sql`${t.kind} = 'monthly' and ${t.undoneAt} is null`),
+    index('payslip_shop_person_idx').on(t.shopId, t.personId, t.fromDay),
+    index('payslip_shop_branch_idx').on(t.shopId, t.branchId, t.fromDay),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    check('payslip_kind_check', sql`${t.kind} in ('monthly', 'daily', 'correction')`),
+    check(
+      'payslip_days_check',
+      sql`(${t.fromDay} is null) = (${t.kind} = 'correction') and (${t.toDay} is null) = (${t.kind} = 'correction') and ${t.toDay} >= ${t.fromDay}`,
+    ),
+    check(
+      'payslip_money_check',
+      sql`${t.earned} >= 0 and ${t.earned} <> 'NaN'::numeric and ${t.rounding} <> 'NaN'::numeric and ${t.total} >= 0 and ${t.total} <> 'NaN'::numeric and ${t.takenBack} >= 0 and ${t.takenBack} <= ${t.total}`,
+    ),
+  ],
+);
+
+export const payslipLine = pgTable(
+  'payslip_line',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    payslipId: uuid('payslip_id').notNull(),
+    lineNo: integer('line_no').notNull(),
+    kind: text('kind').notNull(),
+    forPayslipId: uuid('for_payslip_id'), // the payslip a correction puts right
+    reason: text('reason').notNull(),
+    amount: money('amount').notNull(), // signed
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.payslipId, t.lineNo] }),
+    index('payslip_line_shop_for_idx').on(t.shopId, t.forPayslipId).where(sql`${t.forPayslipId} is not null`),
+    foreignKey({ columns: [t.shopId, t.payslipId], foreignColumns: [payslip.shopId, payslip.id] }),
+    foreignKey({ columns: [t.shopId, t.forPayslipId], foreignColumns: [payslip.shopId, payslip.id] }),
+    check('payslip_line_kind_check', sql`${t.kind} in ('extra', 'deduction', 'correction') and (${t.kind} = 'correction') = (${t.forPayslipId} is not null)`),
+    check('payslip_line_amount_check', sql`${t.amount} <> 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+// A difference of a payslip that was ended: turned into an advance, or let go.
+export const paySettled = pgTable(
+  'pay_settled',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    personId: uuid('person_id').notNull(),
+    payslipId: uuid('payslip_id').notNull(), // the one that differs
+    kind: text('kind').notNull(),
+    amount: money('amount').notNull(), // signed
+    reason: text('reason').notNull(),
+    undoneAt: timestamp('undone_at', { withTimezone: true }),
+    undoneReason: text('undone_reason').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('pay_settled_shop_id_id_key').on(t.shopId, t.id),
+    index('pay_settled_shop_person_idx').on(t.shopId, t.personId),
+    index('pay_settled_shop_payslip_idx').on(t.shopId, t.payslipId),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    foreignKey({ columns: [t.shopId, t.payslipId], foreignColumns: [payslip.shopId, payslip.id] }),
+    check('pay_settled_kind_check', sql`${t.kind} in ('advance', 'let_go')`),
+    check('pay_settled_amount_check', sql`${t.amount} <> 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+export const staffPayment = pgTable(
+  'staff_payment',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    personId: uuid('person_id').notNull(),
+    number: text('number').notNull(),
+    kind: text('kind').notNull(),
+    paidOn: date('paid_on', { mode: 'string' }).notNull(),
+    amount: money('amount').notNull(),
+    toAdvance: money('to_advance').notNull().default('0'), // of pay: what was more than due
+    note: text('note').notNull().default(''),
+    undoneAt: timestamp('undone_at', { withTimezone: true }),
+    undoneReason: text('undone_reason').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('staff_payment_shop_id_id_key').on(t.shopId, t.id),
+    unique('staff_payment_shop_number_key').on(t.shopId, t.number),
+    index('staff_payment_shop_person_idx').on(t.shopId, t.personId, t.paidOn),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    check('staff_payment_kind_check', sql`${t.kind} in ('pay', 'advance', 'back')`),
+    check('staff_payment_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
+    check('staff_payment_to_advance_check', sql`${t.toAdvance} >= 0 and ${t.toAdvance} <= ${t.amount} and (${t.kind} = 'pay' or ${t.toAdvance} = 0)`),
+  ],
+);
+
+export const staffPaymentPart = pgTable(
+  'staff_payment_part',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    paymentId: uuid('payment_id').notNull(),
+    way: text('way').notNull(),
+    accountId: uuid('account_id'),
+    amount: money('amount').notNull(),
+  },
+  (t) => [
+    unique('staff_payment_part_key').on(t.shopId, t.paymentId, t.way, t.accountId).nullsNotDistinct(),
+    foreignKey({ columns: [t.shopId, t.paymentId], foreignColumns: [staffPayment.shopId, staffPayment.id] }),
+    foreignKey({ columns: [t.shopId, t.accountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
+    check('staff_payment_part_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque') and (${t.way} = 'cash') = (${t.accountId} is null)`),
+    check('staff_payment_part_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+// A person's two figures, "still to pay" and "advance to get back", are the sums of these.
+export const personEntry = pgTable(
+  'person_entry',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    seq: seqId(),
+    personId: uuid('person_id').notNull(),
+    branchId: uuid('branch_id').notNull(),
+    kind: text('kind').notNull(),
+    due: money('due').notNull(), // signed
+    advance: money('advance').notNull(), // signed
+    onDate: date('on_date', { mode: 'string' }).notNull(),
+    payslipId: uuid('payslip_id'),
+    paymentId: uuid('payment_id'),
+    settledId: uuid('settled_id'),
+    undoes: uuid('undoes'),
+    note: text('note').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  (t): PgTableExtraConfigValue[] => [
+    unique('person_entry_shop_id_id_key').on(t.shopId, t.id),
+    index('person_entry_shop_person_idx').on(t.shopId, t.personId, t.seq),
+    // An entry can be undone once.
+    uniqueIndex('person_entry_shop_undoes_key').on(t.shopId, t.undoes).where(sql`${t.undoes} is not null`),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.payslipId], foreignColumns: [payslip.shopId, payslip.id] }),
+    foreignKey({ columns: [t.shopId, t.paymentId], foreignColumns: [staffPayment.shopId, staffPayment.id] }),
+    foreignKey({ columns: [t.shopId, t.settledId], foreignColumns: [paySettled.shopId, paySettled.id] }),
+    foreignKey({ columns: [t.shopId, t.undoes], foreignColumns: [t.shopId, t.id] }),
+    check(
+      'person_entry_kind_check',
+      sql`${t.kind} in ('opening', 'payslip', 'payslip_undone', 'pay', 'pay_undone', 'advance', 'advance_undone', 'back', 'back_undone', 'let_go', 'let_go_undone', 'overpaid', 'overpaid_undone')`,
+    ),
+    check('person_entry_amounts_check', sql`${t.due} <> 'NaN'::numeric and ${t.advance} <> 'NaN'::numeric and (${t.due} <> 0 or ${t.advance} <> 0)`),
   ],
 );

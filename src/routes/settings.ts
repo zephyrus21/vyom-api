@@ -40,6 +40,7 @@ const LABELS: Record<keyof Settings, string> = {
   minPoints: 'fewest points to use',
   offerPercent: 'offer percentage',
   offerCap: 'offer limit',
+  staffSeeOwn: 'staff seeing their own pay',
 };
 
 // These need loyalty.settings. All but the switch itself are also shown only while loyalty is on, or to who may change them.
@@ -78,6 +79,7 @@ async function settingsOf(tx: Tx, shopId: string): Promise<Settings> {
       minPoints: shopSettings.minPoints,
       offerPercent: shopSettings.offerPercent,
       offerCap: shopSettings.offerCap,
+      staffSeeOwn: shopSettings.staffSeeOwn,
     })
     .from(shopSettings)
     .where(eq(shopSettings.shopId, shopId))

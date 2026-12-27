@@ -196,6 +196,22 @@ Then, the Owner:
 - checks what Admins and Managers hold. The rights to suppliers and purchases that they already have, for example through a ready-made role, count from now on;
 - asks the accountant to confirm how GST is counted in the cost of goods: without GST in a branch that charges it (it has a GSTIN and the Regular scheme), with GST in all others.
 
+### Updating to part 4: staff
+
+Part 4 adds people, attendance, pay, payslips and advances. Its migrations are `0021` to `0023`, which follow `0020`. The same steps apply: stop the API and the UI, **back up the database first**, run `pnpm db:migrate`, start the new API, then build and start the new UI.
+
+The update adds nobody and changes no figure. In Settings, "Staff" is now called "Logins and roles"; "Staff" in the menu is the new part.
+
+Then, the Owner, or someone given these rights:
+
+- checks what everyone holds, in Settings, Logins and roles. Attendance and pay rights that people already have, for example through a ready-made role, count from now on. Ready-made Admins and Managers can mark attendance; pay and advances stay with the Owner until given to someone;
+- adds the people in Staff, People, by hand or from a login. "Pay counts from" is the day from which Vyom works out their pay; what was open before it is typed once under "Open from before Vyom";
+- decides whether staff see their own attendance and pay (Settings, Shop). It starts switched on, and works for logins linked to a person.
+
+**Don't enter the same pay twice.** Paying someone in Staff writes the cash book line by itself. The expense category "Salaries and wages" stays for shops that don't use this part.
+
+Not covered: hourly pay, shifts and clocking in, yearly leave balances, PF, ESI and tax worked out by Vyom (enter them as deductions), exports and dashboards.
+
 ## Shop settings and limits
 
 `GET /shop/settings` reads a shop's settings, and `PATCH /shop/settings` changes them. It needs `loyalty.settings` for the loyalty settings and `store.settings` for all others. The start values below are those of "Any shop". Other starter lists differ in the three switches and in the warning days (`expiringSoonDays`).
@@ -221,6 +237,7 @@ Then, the Owner:
 | `pointsPerRupee` | Points that are worth 1 rupee | 10 |
 | `minPoints` | Fewest points that can be used | 100 |
 | `offerPercent`, `offerCap` | Birthday and anniversary offer: percent off, and at most. 0% switches it off | 10%, at most 200 |
+| `staffSeeOwn` | Staff with a linked login see their own attendance and pay | on |
 
 With all three of `returnMoney`, `returnExchange` and `returnCredit` off, the shop takes nothing back.
 

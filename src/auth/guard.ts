@@ -107,7 +107,8 @@ export async function guard(req: FastifyRequest, reply: FastifyReply): Promise<v
 
 // For a route with branch: true, the header is trusted only when it names one of the user's active branches. It is
 // checked here, before the handler and before validation, so a route cannot skip the check by not reading the branch.
-function checkBranch(req: FastifyRequest): void {
+// A route that acts on a branch only for some bodies (confirm and pay) calls it itself before reading req.branchId.
+export function checkBranch(req: FastifyRequest): void {
   const header = req.headers['x-branch-id'];
   if (typeof header !== 'string' || !req.shop.user.branchIds.includes(header)) throw new AppError('BRANCH_NOT_ALLOWED');
   // An own data property shadows the decorator's getter, which throws on every other route.

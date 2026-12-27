@@ -216,7 +216,7 @@ const BEFORE_BILLING = TAGS.slice(0, 6); // 0000 to 0005
 const BILLING_TABLES = ['customer', 'bill', 'bill_line', 'bill_payment', 'customer_entry', 'bill_counter'];
 // The columns part 2a adds to old tables, with the value every existing row gets.
 const ADDED: Record<string, Record<string, unknown>> = {
-  shop_settings: { sell_without_stock: true, show_tiles: true, round_bills: true, receipt_footer: '', return_money: true, return_exchange: true, return_credit: true, return_days: null, loyalty_enabled: false, earn_points: 1, earn_per: 100, points_per_rupee: 10, min_points: 100, offer_percent: 10, offer_cap: 200 },
+  shop_settings: { sell_without_stock: true, show_tiles: true, round_bills: true, receipt_footer: '', return_money: true, return_exchange: true, return_credit: true, return_days: null, loyalty_enabled: false, earn_points: 1, earn_per: 100, points_per_rupee: 10, min_points: 100, offer_percent: 10, offer_cap: 200, staff_see_own: true },
   branch: { gst_scheme: 'regular', upi_account_id: expect.any(String), card_account_id: expect.any(String) },
   product: { counts_stock: true, asks_price: false, returnable: true },
   stock: { short_qty: 0, short_loose: 0 },
@@ -356,7 +356,7 @@ describe('returns on a database with part 2a data', () => {
     const added: Record<string, (row: Record<string, unknown>) => Record<string, unknown>> = {
       shop_settings: () => ({
         return_money: true, return_exchange: true, return_credit: true, return_days: null,
-        loyalty_enabled: false, earn_points: 1, earn_per: 100, points_per_rupee: 10, min_points: 100, offer_percent: 10, offer_cap: 200,
+        loyalty_enabled: false, earn_points: 1, earn_per: 100, points_per_rupee: 10, min_points: 100, offer_percent: 10, offer_cap: 200, staff_see_own: true,
       }),
       customer: () => ({ birthday: null, birthday_set_on: null, anniversary: null, anniversary_set_on: null }),
       product: () => ({ returnable: true }),
@@ -769,5 +769,46 @@ describe('deliveries on a database with part 3a data', () => {
         and exists (select 1 from information_schema.columns col where col.table_schema = 'public' and col.table_name = c.relname
                       and col.column_name = 'shop_id' and col.is_nullable = 'NO')`);
     expect(open).toEqual([]);
+  });
+});
+
+// Stage 4 on a database that already holds stock, bills, money and a role with the old advance rights.
+const BEFORE_STAFF = TAGS.slice(0, 21); // 0000 to 0020
+const STAFF_TABLES = ['person', 'person_stint', 'pay_rate', 'attendance', 'payslip', 'payslip_line', 'pay_settled', 'staff_payment', 'staff_payment_part', 'person_entry'];
+
+describe('staff on a database with data from before it', () => {
+  const DB = `${BASE}_staff`;
+  const all = async () => {
+    const tables = await query(DB, "select tablename as t from pg_tables where schemaname = 'public' order by 1");
+    const out: Record<string, Record<string, unknown>[]> = {};
+    for (const { t } of tables) out[t] = (await query(DB, `select to_jsonb(t) as row from ${t} t order by to_jsonb(t)::text`)).map((r) => r.row);
+    return out;
+  };
+
+  it('keeps every row and figure, starts with staff seeing their own pay, and adds nobody', async () => {
+    await createDb(DB);
+    await migrateDb(DB, folderWith(BEFORE_BILLING));
+    await addShops(DB);
+    await migrateDb(DB, folderWith(BEFORE_DELIVERIES));
+    await query(DB, part3aData);
+    await migrateDb(DB, folderWith(BEFORE_STAFF));
+    await query(DB, `insert into shop_settings (shop_id, uses_options, uses_expiry, uses_packs, prices_include_gst, low_stock_level, expiring_soon_days)
+      select id, false, true, false, false, 3, 9 from shop`);
+    await query(DB, "update app_user set perms = perms || '{advance.request,advance.delete,salary.view}'");
+    await query(DB, `insert into cash_line (shop_id, branch_id, period, amount, way, kind, on_date, actor_name)
+      select shop_id, id, 0, 125.50, 'cash', 'owner_in', '2026-12-25', 'Owner' from branch`);
+    const before = await all();
+    for (const table of ['shop_settings', 'app_user', 'bill', 'cash_line', 'delivery']) expect(before[table]!.length, table).toBeGreaterThan(0);
+
+    await migrateDb(DB, DRIZZLE);
+
+    const after = await all();
+    expect(Object.keys(after).filter((t) => !(t in before)).sort()).toEqual([...STAFF_TABLES].sort());
+    for (const table of STAFF_TABLES) expect(after[table], table).toEqual([]);
+    const added: Record<string, Record<string, unknown>> = { shop_settings: { staff_see_own: true }, cash_line: { staff_payment_id: null } };
+    for (const [table, rows] of Object.entries(before)) {
+      expect(after[table], table).toHaveLength(rows.length);
+      expect(after[table], table).toEqual(expect.arrayContaining(rows.map((row) => ({ ...row, ...added[table] }))));
+    }
   });
 });

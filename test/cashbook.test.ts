@@ -298,7 +298,8 @@ describe('rights', () => {
     }
     for (const url of ['/cashbook/here', '/cashbook/counts']) refused(await nobody.get(url, k.at()), 'FORBIDDEN');
     refused(await nobody.post('/cashbook/lines/search', {}, k.at()), 'FORBIDDEN');
-    for (const [i, right] of (['credit.receive', 'expense.create'] as const).entries()) await here(await k.staff(`helper${i}`, [right]));
+    // Whoever pays money out or takes it in needs the accounts and the last count for the form.
+    for (const [i, right] of (['credit.receive', 'expense.create', 'salary.pay', 'advance.approve', 'purchases.pay', 'purchases.return'] as const).entries()) await here(await k.staff(`helper${i}`, [right]));
     expect((await here()).waitingExpenses).toBe(0);
     const clerk = await k.staff('clerk', ['cashbook.entry', 'cashbook.close', 'cashbook.view']);
     expect((await here(clerk)).waitingExpenses).toBeUndefined();

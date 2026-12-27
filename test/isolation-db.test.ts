@@ -1107,3 +1107,178 @@ describe('deliveries, suppliers and purchases with row-level security', () => {
     expect(await asSuperuser('select 1 from delivery where id = $1 union all select 1 from delivery_use where variant_id = $2', [product.deliveryId, product.variantId])).toEqual([]);
   });
 });
+
+// ─── Staff ──────────────────────────────────────────────────────────────────
+const STAFF_TABLES = ['person', 'person_stint', 'pay_rate', 'attendance', 'payslip', 'payslip_line', 'pay_settled', 'staff_payment', 'staff_payment_part', 'person_entry'];
+
+const personSql = (shopId: string, branchId: string, login: string | null = null) =>
+  sql`insert into person (shop_id, branch_id, name, app_user_id) values (${shopId}, ${branchId}, 'Ravi', ${login}) returning id`;
+
+// A valid row of the table with `over` laid on it.
+const insertSql = (table: string, row: Record<string, unknown>) =>
+  sql`insert into ${sql.raw(table)} (${sql.raw(Object.keys(row).join(', '))}) values (${sql.join(Object.values(row).map((v) => sql`${v}`), sql`, `)}) returning *`;
+
+async function seedPeople(shopId: string, branchId: string) {
+  return withShop(shopId, async (tx) => {
+    const one = async (text: ReturnType<typeof sql>) => (await tx.execute(text)).rows[0] as Record<string, string>;
+    const at = { shop_id: shopId, actor_name: 'Owner' };
+    const person = (await one(personSql(shopId, branchId))).id!;
+    const [{ id: account }] = (await tx.execute(sql`select id from money_account limit 1`)).rows as { id: string }[];
+    const stint = { shop_id: shopId, person_id: person, from_day: '2026-01-01' };
+    const rate = { ...at, person_id: person, from_day: '2026-01-01', kind: 'monthly', amount: '12000', days_off: '4', holidays_paid: true };
+    const mark = { ...at, person_id: person, branch_id: branchId, day: '2026-12-01', mark: 'present' };
+    await tx.execute(insertSql('person_stint', stint));
+    await tx.execute(insertSql('pay_rate', rate));
+    await tx.execute(insertSql('attendance', mark));
+    const slip = { ...at, branch_id: branchId, person_id: person, number: 'MN/PS2627/0001', kind: 'monthly', from_day: '2026-12-01', to_day: '2026-12-31',
+      earned: '12000', rounding: '0', total: '12000', taken_back: '2000', basis: '{}' };
+    const payslip = (await one(insertSql('payslip', slip))).id!;
+    const line = { shop_id: shopId, payslip_id: payslip, line_no: 1, kind: 'extra', reason: 'Bonus', amount: '10' };
+    await tx.execute(insertSql('payslip_line', line));
+    const settle = { ...at, person_id: person, payslip_id: payslip, kind: 'let_go', amount: '-400', reason: 'x' };
+    const settled = (await one(insertSql('pay_settled', settle))).id!;
+    const pay = { ...at, branch_id: branchId, person_id: person, number: 'MN/SP2627/0001', kind: 'pay', paid_on: '2026-12-31', amount: '500', to_advance: '100' };
+    const payment = (await one(insertSql('staff_payment', pay))).id!;
+    const part = { shop_id: shopId, payment_id: payment, way: 'upi', account_id: account, amount: '500' };
+    await tx.execute(insertSql('staff_payment_part', part));
+    const entry = { ...at, person_id: person, branch_id: branchId, kind: 'payslip', due: '10000', advance: '-2000', on_date: '2026-12-31', payslip_id: payslip };
+    const entryId = (await one(insertSql('person_entry', entry))).id!;
+    await tx.execute(insertSql('cash_line', { ...at, branch_id: branchId, account_id: account, amount: '-500', way: 'upi', kind: 'staff_pay', on_date: '2026-12-31', staff_payment_id: payment }));
+    await tx.execute(insertSql('bill_counter', { shop_id: shopId, branch_id: branchId, series: 'payslip', year: 2026, next_no: 2 }));
+    await tx.execute(insertSql('bill_counter', { shop_id: shopId, branch_id: branchId, series: 'staff_payment', year: 2026, next_no: 2 }));
+    return { person, payslip, payment, settled, entryId, account, rows: { stint, rate, mark, slip, line, settle, pay, part, entry } };
+  });
+}
+
+describe('staff tables with row-level security', () => {
+  let mine: Awaited<ReturnType<typeof seedPeople>>;
+  let theirs: Awaited<ReturnType<typeof seedPeople>>;
+
+  beforeEach(async () => {
+    mine = await seedPeople(a.shopId, a.branchId);
+    theirs = await seedPeople(b.shopId, b.branchId);
+  });
+
+  const run = (text: ReturnType<typeof sql>) => withShop(a.shopId, async (tx) => (await tx.execute(text)).rows);
+  const refused = (text: ReturnType<typeof sql>) => rejectionText(run(text));
+
+  it('shows only the current shop, and nothing with no shop set', async () => {
+    for (const table of STAFF_TABLES) {
+      expect((await run(sql.raw(`select shop_id from ${table}`))).map((r) => r.shop_id), table).toEqual([a.shopId]);
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+  });
+
+  it("inserts nothing as another shop, or pointing at another shop's rows", async () => {
+    const { rows } = theirs;
+    expect(await refused(personSql(b.shopId, b.branchId))).toMatch(/row-level security/);
+    expect(await refused(insertSql('attendance', { ...rows.mark, day: '2026-12-02' }))).toMatch(/row-level security/);
+
+    const m = mine.rows;
+    const atThem: [string, ReturnType<typeof sql>][] = [
+      ['a person in their branch', personSql(a.shopId, b.branchId)],
+      ['a person with their login', personSql(a.shopId, a.branchId, b.ownerId)],
+      ['a stretch of their person', insertSql('person_stint', { ...m.stint, person_id: theirs.person, from_day: '2027-01-01' })],
+      ['a rate of their person', insertSql('pay_rate', { ...m.rate, person_id: theirs.person, from_day: '2027-01-01' })],
+      ['a mark in their branch', insertSql('attendance', { ...m.mark, day: '2026-12-02', branch_id: b.branchId })],
+      ['a payslip of their person', insertSql('payslip', { ...m.slip, number: 'X', person_id: theirs.person })],
+      ['a line on their payslip', insertSql('payslip_line', { ...m.line, line_no: 2, payslip_id: theirs.payslip })],
+      ['a correction of their payslip', insertSql('payslip_line', { ...m.line, line_no: 2, kind: 'correction', for_payslip_id: theirs.payslip })],
+      ['a settling of their payslip', insertSql('pay_settled', { ...m.settle, payslip_id: theirs.payslip })],
+      ['a payment to their person', insertSql('staff_payment', { ...m.pay, number: 'X', person_id: theirs.person })],
+      ['a part of their payment', insertSql('staff_payment_part', { ...m.part, payment_id: theirs.payment })],
+      ['a part from their account', insertSql('staff_payment_part', { ...m.part, way: 'card', account_id: theirs.account })],
+      ['an entry of their person', insertSql('person_entry', { ...m.entry, person_id: theirs.person })],
+      ['an entry for their payslip', insertSql('person_entry', { ...m.entry, payslip_id: theirs.payslip })],
+      ['an entry for their payment', insertSql('person_entry', { ...m.entry, payment_id: theirs.payment })],
+      ['an entry for their settling', insertSql('person_entry', { ...m.entry, settled_id: theirs.settled })],
+      ['an undo of their entry', insertSql('person_entry', { ...m.entry, undoes: theirs.entryId })],
+      ['a cash line of their payment', sql`insert into cash_line (shop_id, branch_id, period, amount, kind, on_date, actor_name, staff_payment_id)
+        values (${a.shopId}, ${a.branchId}, 0, -1, 'staff_pay', '2026-12-31', 'Owner', ${theirs.payment})`],
+    ];
+    for (const [what, text] of atThem) expect(await refused(text), what).toMatch(/foreign key/);
+  });
+
+  it('keeps entries and lines unchangeable, and changes only the undo mark of a payslip, a settling or a payment', async () => {
+    for (const table of ['person_entry', 'payslip_line', 'staff_payment_part']) {
+      expect(await refused(sql.raw(`update ${table} set shop_id = shop_id`)), table).toMatch(/permission denied/);
+    }
+    for (const table of ['person_entry', 'payslip_line', 'staff_payment_part', 'payslip', 'pay_settled', 'staff_payment']) {
+      expect(await refused(sql.raw(`delete from ${table}`)), table).toMatch(/permission denied/);
+    }
+    const frozen: [string, string[]][] = [
+      ['payslip', ['shop_id', 'person_id', 'number', 'from_day', 'earned', 'rounding', 'total', 'taken_back', 'basis', 'actor_name']],
+      ['pay_settled', ['shop_id', 'payslip_id', 'kind', 'amount', 'reason']],
+      ['staff_payment', ['shop_id', 'person_id', 'number', 'paid_on', 'amount', 'to_advance', 'note']],
+    ];
+    for (const [table, columns] of frozen) {
+      for (const column of columns) expect(await refused(sql.raw(`update ${table} set ${column} = ${column}`)), `${table}.${column}`).toMatch(/permission denied/);
+    }
+    await run(sql`update payslip set undone_at = now(), undone_reason = 'x', undone_by = ${a.ownerId}`);
+    await run(sql`update pay_settled set undone_at = now(), undone_reason = 'x'`);
+    await run(sql`update staff_payment set undone_at = now(), undone_reason = 'x'`);
+  });
+
+  it('changes and deletes a person and their marks, and keeps one that something refers to', async () => {
+    expect(await refused(sql`delete from person where id = ${mine.person}`)).toMatch(/foreign key/);
+    for (const table of ['person', 'person_stint', 'pay_rate', 'attendance']) {
+      expect(await run(sql.raw(`update ${table} set shop_id = shop_id returning shop_id`)), table).toHaveLength(1);
+    }
+    expect(await run(sql`delete from attendance returning day`)).toHaveLength(1);
+
+    const [{ id }] = (await run(personSql(a.shopId, a.branchId))) as { id: string }[];
+    await run(insertSql('person_stint', { ...mine.rows.stint, person_id: id }));
+    await run(insertSql('pay_rate', { ...mine.rows.rate, person_id: id }));
+    await run(sql`delete from person where id = ${id}`);
+    expect(await asSuperuser('select (select count(*) from person_stint where person_id = $1)::int + (select count(*) from pay_rate where person_id = $1)::int as n', [id])).toEqual([{ n: 0 }]);
+  });
+
+  it('gives a login to one person only, and keeps the person when the login is deleted', async () => {
+    const login = await seedStaff(a.shopId, { userId: 'ravi', branchIds: [a.branchId] });
+    const [{ id }] = (await run(personSql(a.shopId, a.branchId, login))) as { id: string }[];
+    expect(await refused(personSql(a.shopId, a.branchId, login))).toMatch(/duplicate key/);
+    await run(sql`delete from app_user where id = ${login}`);
+    expect(await asSuperuser('select app_user_id, shop_id from person where id = $1', [id])).toEqual([{ app_user_id: null, shop_id: a.shopId }]);
+  });
+
+  it('keeps one live payslip per person and month', async () => {
+    // Another part of the same month counts as that month.
+    const second = () => insertSql('payslip', { ...mine.rows.slip, number: 'MN/PS2627/0002', from_day: '2026-12-21', taken_back: '0' });
+    expect(await refused(second())).toMatch(/payslip_shop_person_month_key/);
+    await run(insertSql('payslip', { ...mine.rows.slip, number: 'X/1', kind: 'daily', taken_back: '0' }));
+    await run(insertSql('payslip', { ...mine.rows.slip, number: 'X/2', from_day: '2027-01-01', to_day: '2027-01-31', taken_back: '0' }));
+    await run(insertSql('payslip', { ...mine.rows.slip, number: 'X/3', kind: 'correction', from_day: null, to_day: null, taken_back: '0' }));
+    await run(sql`update payslip set undone_at = now() where id = ${mine.payslip}`);
+    await run(second());
+  });
+
+  it('refuses figures and words that cannot be', async () => {
+    const m = mine.rows;
+    const slip = { ...m.slip, number: 'X/9', kind: 'daily', from_day: '2027-02-01', to_day: '2027-02-01' };
+    const bad: [string, Record<string, unknown>, Record<string, unknown>[]][] = [
+      ['person_stint', m.stint, [{ from_day: '2027-03-02', to_day: '2027-03-01' }]],
+      ['pay_rate', { ...m.rate, from_day: '2027-03-01' }, [{ amount: '0' }, { amount: 'NaN' }, { kind: 'hourly' }, { days_off: '1.3' }, { days_off: '31.5' }, { days_off: '-1' }, { kind: 'daily', holidays_paid: false }, { holidays_paid: false }]],
+      ['attendance', { ...m.mark, day: '2027-03-01' }, [{ mark: 'late' }]],
+      ['payslip', slip, [{ kind: 'weekly' }, { kind: 'correction' }, { from_day: null }, { to_day: null }, { from_day: null, to_day: null }, { to_day: '2027-01-31' }, { total: '-1', taken_back: '0' }, { taken_back: '-1' }, { taken_back: '12000.01' }, { earned: '-1' }, { earned: 'NaN' }, { rounding: 'NaN' }]],
+      ['payslip_line', { ...m.line, line_no: 9 }, [{ kind: 'bonus' }, { amount: '0' }, { amount: 'NaN' }, { kind: 'correction' }, { for_payslip_id: mine.payslip }]],
+      ['pay_settled', m.settle, [{ kind: 'forgot' }, { amount: '0' }, { amount: 'NaN' }]],
+      ['staff_payment', { ...m.pay, number: 'X/9' }, [{ kind: 'gift', to_advance: '0' }, { amount: '0', to_advance: '0' }, { amount: 'NaN', to_advance: '0' }, { to_advance: '501' }, { to_advance: '-1' }, { kind: 'advance' }, { kind: 'back' }]],
+      ['staff_payment_part', { ...m.part, way: 'card' }, [{ way: 'cash' }, { account_id: null }, { amount: '0' }]],
+      ['person_entry', m.entry, [{ kind: 'gift' }, { kind: 'opening_undone' }, { due: '0', advance: '0' }, { due: 'NaN' }, { advance: 'NaN' }]],
+    ];
+    for (const [table, row, changes] of bad) {
+      for (const change of changes) expect(await refused(insertSql(table, { ...row, ...change })), `${table} ${JSON.stringify(change)}`).toMatch(/check constraint/);
+    }
+    const kinds = ['opening', ...['payslip', 'pay', 'advance', 'back', 'let_go', 'overpaid'].flatMap((k) => [k, `${k}_undone`])];
+    for (const kind of kinds) await run(insertSql('person_entry', { ...m.entry, kind }));
+    for (const kind of ['staff_pay_undone', 'staff_advance', 'staff_advance_undone', 'staff_back', 'staff_back_undone']) {
+      await run(insertSql('cash_line', { shop_id: a.shopId, branch_id: a.branchId, period: 0, amount: '1', kind, on_date: '2026-12-31', actor_name: 'Owner' }));
+    }
+  });
+
+  it('undoes an entry once', async () => {
+    const undo = () => insertSql('person_entry', { ...mine.rows.entry, kind: 'payslip_undone', due: '-10000', advance: '2000', undoes: mine.entryId });
+    await run(undo());
+    expect(await refused(undo())).toMatch(/person_entry_shop_undoes_key/);
+  });
+});

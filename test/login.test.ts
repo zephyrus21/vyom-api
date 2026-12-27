@@ -151,6 +151,7 @@ describe('login', () => {
         logoUrl: null,
       },
       branches: [{ id: branchId, name: 'Main', code: 'MN', isOpen: true }],
+      ownPay: false,
     });
     expect(res.json()).not.toHaveProperty('password');
   });

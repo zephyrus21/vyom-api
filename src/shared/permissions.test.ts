@@ -61,6 +61,7 @@ describe("catalogue", () => {
         "loyalty.redeem", "loyalty.settings",
         "cashbook.view", "cashbook.entry", "cashbook.close", "cashbook.bank", "expense.view", "expense.create", "expense.pay", "expense.cancel",
         "suppliers.view", "suppliers.create", "suppliers.edit", "suppliers.status", "purchases.create", "purchases.pay", "purchases.return", "suppliers.financial",
+        "attendance.view", "attendance.edit", "salary.view", "salary.edit", "salary.pay", "advance.view", "advance.approve",
       ]),
     );
     for (const key of AVAILABLE_PERMISSIONS) expect(ALL_PERMISSIONS).toContain(key);
@@ -77,6 +78,16 @@ describe("catalogue", () => {
   });
   it("carries a human label for audit text", () => {
     expect(permissionLabel("loyalty.redeem")).toBe("Redeem loyalty points");
+  });
+});
+
+describe("staff rights", () => {
+  it("no longer offers the advance request step, and still knows its keys, so that stored roles keep them", () => {
+    for (const key of ["advance.request", "advance.delete"] as const) {
+      expect(AVAILABLE_PERMISSIONS).not.toContain(key);
+      expect(isPermissionKey(key)).toBe(true);
+    }
+    expect(permissionLabel("advance.approve")).toBe("Give advances");
   });
 });
 

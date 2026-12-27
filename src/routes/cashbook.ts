@@ -56,6 +56,8 @@ const PAGE = 50;
 const PERIOD_LINES = 500;
 const HERE_KEYS: PermissionKey[] = [
   'cashbook.view', 'cashbook.entry', 'cashbook.close', 'cashbook.bank', 'expense.view', 'expense.create', 'expense.pay', 'expense.cancel', 'credit.receive',
+  // Paying staff or suppliers, and money back from a supplier: their forms need the accounts and the last count.
+  'salary.pay', 'advance.approve', 'purchases.pay', 'purchases.return',
 ];
 // The kinds written by hand, which are the ones that can be undone here. For the others: where to put them right.
 const HAND: ReadonlySet<string> = new Set(['owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move']);
@@ -72,6 +74,12 @@ const PUT_RIGHT: Partial<Record<LineKind, string>> = {
   supplier_undone: 'This was written by undoing a payment to a supplier. Record the payment again.',
   supplier_back: 'This was written by money a supplier gave back for returned goods. Undo it on the purchase to put it right.',
   supplier_back_undone: 'This was written by an undo on a return to a supplier. Record the money again on the purchase.',
+  staff_pay: 'This was written by paying someone. Undo the payment to put it right.',
+  staff_pay_undone: 'This was written by undoing a payment to someone. Record the payment again.',
+  staff_advance: 'This was written by giving an advance. Undo the advance to put it right.',
+  staff_advance_undone: 'This was written by undoing an advance. Give the advance again.',
+  staff_back: 'This was written by an advance paid back. Undo it to put it right.',
+  staff_back_undone: 'This was written by undoing an advance paid back. Record it again.',
   start: "A count can't be undone. Count the drawer again.",
   count: "A count can't be undone. Count the drawer again.",
   bank_difference: 'This came from a bank check. Check the account again to put it right.',
@@ -94,12 +102,25 @@ const idOr404 = (raw: string): string => {
 
 // `where` is a condition on the cash_line `l`. Newest day first.
 async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: number): Promise<CashLineRow[]> {
+  // Whose pay a line is: with salary.view, an advance's also with advance.view, and only of one's own branches' people.
+  const named = (['salary.view', 'advance.view'] as const).filter((key) => hasPermission(user, key));
+  const reached = [...user.branchIds, ...user.archivedBranchIds];
+  const whose =
+    named.length === 0 || (user.role !== 'Owner' && reached.length === 0)
+      ? sql`false`
+      : sql.join(
+          [
+            named[0] === 'salary.view' ? sql`true` : sql`st.kind in ('advance', 'back')`,
+            ...(user.role === 'Owner' ? [] : [sql`pe.branch_id in (${sql.join(reached.map((id) => sql`${id}::uuid`), sql`, `)})`]),
+          ],
+          sql` and `,
+        );
   const { rows } = await tx.execute(sql`
-    select l.id, l.branch_id, br.name as branch_name, l.account_id, a.name as account_name, l.amount::text as amount, l.way, l.kind,
+    select case when ${whose} then pe.id end as person_id, l.id, l.branch_id, br.name as branch_name, l.account_id, a.name as account_name, l.amount::text as amount, l.way, l.kind,
       l.on_date::text as on_date, ${utc(sql`l.created_at`)} as at, l.actor_name,
       -- An expense's lines carry no words of their own: the expense says what it was.
-      coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, s.name, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number, sp.number, sr.number) as ref,
-      l.bill_id, l.return_id, l.entry_id, e.customer_id, l.expense_id, l.supplier_payment_id, l.count_no, l.check_id, l.move_id, l.undoes, l.covers,
+      coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, s.name, case when ${whose} then pe.name end, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number, sp.number, sr.number, st.number) as ref,
+      l.bill_id, l.return_id, l.entry_id, e.customer_id, l.expense_id, l.supplier_payment_id, l.staff_payment_id, l.count_no, l.check_id, l.move_id, l.undoes, l.covers,
       exists (select 1 from cash_line u where u.shop_id = l.shop_id and u.undoes = l.id) as undone,
       -- The drawers a move touches: undoing it needs each of them.
       array(select m.branch_id from cash_line m where m.shop_id = l.shop_id and m.move_id = l.move_id and m.kind = 'move' and m.account_id is null) as move_drawers
@@ -112,6 +133,8 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     left join expense x on x.shop_id = l.shop_id and x.id = l.expense_id
     left join supplier_payment sp on sp.shop_id = l.shop_id and sp.id = l.supplier_payment_id
     left join supplier_return sr on sr.shop_id = l.shop_id and sr.id = l.supplier_return_id
+    left join staff_payment st on st.shop_id = l.shop_id and st.id = l.staff_payment_id
+    left join person pe on pe.shop_id = l.shop_id and pe.id = st.person_id
     left join purchase pu on pu.shop_id = sr.shop_id and pu.id = sr.purchase_id
     left join supplier s on s.shop_id = l.shop_id and s.id = coalesce(sp.supplier_id, pu.supplier_id)
     where l.shop_id = ${shopId}::uuid and ${where}
@@ -138,6 +161,8 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     customerId: r.customer_id,
     expenseId: r.expense_id,
     supplierPaymentId: r.supplier_payment_id,
+    staffPaymentId: r.staff_payment_id,
+    personId: r.person_id,
     countNo: r.count_no,
     checkId: r.check_id,
     moveId: r.move_id,
