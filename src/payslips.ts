@@ -494,17 +494,23 @@ export async function payMonth(tx: Tx, shopId: string, reader: Actor, month: str
     const slips = live(r).filter((s) => slipMonth(timezone, s.toDay, s.createdAt) === month);
     const monthly = slips.find((s) => s.kind === 'monthly');
     const { counted, unmarked } = unmarkedIn(f, month, today);
-    // Money or a payslip keeps them in the month, also without a counted day (the last pay, after they left).
-    if (slips.length === 0 && !paid.has(p.id) && counted.length === 0) return [];
+    const next = nextPeriod(f, periodsOf(r), today);
+    const differences = differencesOf(f, r);
+    const figure = figures.get(p.id)!;
+    const left = f.stretches.every((s) => s.to !== null) && f.stretches.some((s) => s.from <= lastOfMonth(month));
+    const open =
+      left && (differences.length > 0 || figure.due !== 0n || figure.advance !== 0n || (next !== null && (next.kind === 'monthly' ? next.month : next.from.slice(0, 7)) <= month));
+    // Money or a payslip keeps them in the month, also without a counted day (the last pay, after they left), and so
+    // does what is still open with someone who left.
+    if (slips.length === 0 && !paid.has(p.id) && counted.length === 0 && !open) return [];
     const rate = rateOn(f.rates, counted.at(-1) ?? lastOfMonth(month));
     const kind = monthly || rate?.kind !== 'daily' ? ('monthly' as const) : ('daily' as const);
-    const next = nextPeriod(f, periodsOf(r), today);
     const own = {
       earned: monthly ? paise(monthly.earned) : (kind === 'monthly' ? monthEarns(f, month) : daysEarn(f, `${month}-01`, lastOfMonth(month))).earned,
       takenBack: sum(slips.map((s) => paise(s.takenBack))),
       paid: paid.get(p.id) ?? 0n,
-      ...figures.get(p.id)!,
-      difference: sum(differencesOf(f, r).map((d) => d.amount)),
+      ...figure,
+      difference: sum(differences.map((d) => d.amount)),
     };
     for (const k of Object.keys(totals) as (keyof typeof totals)[]) totals[k] += own[k];
     return [
@@ -515,6 +521,8 @@ export async function payMonth(tx: Tx, shopId: string, reader: Actor, month: str
         phone: p.phone,
         kind,
         unmarked,
+        left,
+        differences: differences.length,
         mayTouchPay: mayTouchPay(reader, p),
         payslips: slips.map((s) => ({ id: s.id, number: s.number, from: s.fromDay, to: s.toDay })),
         next,

@@ -167,7 +167,7 @@ export const PERMISSION_CATALOG: PermissionGroup[] = [
     title: "Attendance",
     perms: [
       { key: "attendance.view", label: "View attendance", hint: "See who was present, on a day off or on holiday, and days off used" },
-      { key: "attendance.edit", label: "Record & edit attendance", hint: "Mark the day, and change or clear marks" },
+      { key: "attendance.edit", label: "Record & edit attendance", hint: "Mark the day, and change or clear marks; also needs View attendance" },
     ],
   },
   {

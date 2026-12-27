@@ -135,6 +135,7 @@ async function myPay(tx: Tx, shopId: string, user: ShopSession['user'], p: Perso
   const covered = paid.payslips
     .filter((s) => !s.undone && s.from !== null)
     .map((s) => ({ kind: s.kind as 'monthly' | 'daily', from: s.from!, to: s.to! }));
+  const earnedSoFar = unconfirmed(facts, covered, today);
   return {
     marks: Object.fromEntries(attended.days.map((d) => [d.date, d.mark])),
     daysOff: attended.daysOff,
@@ -143,7 +144,7 @@ async function myPay(tx: Tx, shopId: string, user: ShopSession['user'], p: Perso
     payments: paid.payments.filter((x) => x.paidOn.startsWith(month)),
     due: formatSignedMoney(figures.due),
     advance: formatSignedMoney(figures.advance),
-    ...(daily && { earnedSoFar: formatSignedMoney(unconfirmed(facts, covered, today)) }),
+    ...((daily || earnedSoFar > 0n) && { earnedSoFar: formatSignedMoney(earnedSoFar) }),
   };
 }
 

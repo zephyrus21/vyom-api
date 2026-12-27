@@ -199,7 +199,7 @@ export const myPayResponse = z.object({
   payments: z.array(z.object({ id: z.uuid(), number: z.string(), kind: z.enum(["pay", "advance", "back"]), paidOn: z.string(), amount: z.string(), toAdvance: z.string(), ways: z.array(z.enum(["cash", "upi", "card", "transfer", "cheque"])), undone: z.boolean() })),
   due: z.string(), // still to pay, today
   advance: z.string(), // to get back, today
-  earnedSoFar: z.string().optional(), // daily pay only: earned and not yet on a payslip
+  earnedSoFar: z.string().optional(), // daily pay, or daily days still open: earned and not yet on a payslip
 });
 export const payDifferenceResponse = z.object({ settledId: z.uuid() });
 // Confirming: `payment` only when it was paid with it.
@@ -241,6 +241,8 @@ export const payMonthResponse = z.object({
       phone: z.string(), // '' when none
       kind: z.enum(["monthly", "daily"]),
       unmarked: z.int(),
+      left: z.boolean(), // no longer on the staff
+      differences: z.int(), // open ones; `difference` is their sum, which may be zero
       mayTouchPay: z.boolean(),
       payslips: z.array(z.object({ id: z.uuid(), number: z.string(), from: z.string().nullable(), to: z.string().nullable() })),
       next: z
