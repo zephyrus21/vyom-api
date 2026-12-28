@@ -422,7 +422,8 @@ export async function usesOf(tx: Tx, shopId: string, of: { billId: string; lineN
   const whose: SQL =
     'billId' in of
       ? and(eq(deliveryUse.billId, of.billId), of.lineNo === undefined ? undefined : eq(deliveryUse.lineNo, of.lineNo))!
-      : inArray(deliveryUse.movementId, of.movementIds);
+      : // One parameter however many there are: a year of losses is thousands.
+        sql`${deliveryUse.movementId} = any(${sql.param(of.movementIds)}::uuid[])`;
   const u = deliveryUse;
   const rows = await tx
     .select({
@@ -457,6 +458,17 @@ export async function usesOf(tx: Tx, shopId: string, of: { billId: string; lineN
   }));
 }
 
+/** Uses of movements, by movement. */
+export function byMovement(uses: Use[]): Map<string, Use[]> {
+  const out = new Map<string, Use[]>();
+  for (const u of uses) {
+    const list = out.get(u.movementId!);
+    if (list) list.push(u);
+    else out.set(u.movementId!, [u]);
+  }
+  return out;
+}
+
 /**
  * What losses are worth now: what their deliveries cost, and `lossEach` (of one pack or unit) for what has no price or no
  * delivery. Not for rows with lossSaved. null: unknown.
@@ -466,10 +478,10 @@ export async function lossValues(
   shopId: string,
   losses: { id: string; qty: string; inPieces: boolean; lossEach: string | null; packSize?: string | null }[],
 ): Promise<Map<string, bigint | null>> {
-  const uses = await usesOf(tx, shopId, { movementIds: losses.map((m) => m.id) });
+  const uses = byMovement(await usesOf(tx, shopId, { movementIds: losses.map((m) => m.id) }));
   return new Map(
     losses.map((m) => {
-      const own = uses.filter((u) => u.movementId === m.id);
+      const own = uses.get(m.id) ?? [];
       // The pack as it was: from a delivery it took from, else the product's now.
       // ponytail: a loss in pieces that never met a delivery is valued with today's pack size; a column would keep it.
       const size = own.find((u) => u.delivery)?.delivery!.packSize ?? (m.packSize ? parseQty(m.packSize) : null);

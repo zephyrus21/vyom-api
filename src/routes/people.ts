@@ -50,7 +50,8 @@ type Opening = { due: string; advance: string; onDate: string };
 const refuse = (message: string) => new AppError('VALIDATION', message);
 const forbid = (message: string) => new AppError('FORBIDDEN', message);
 const mine = (shopId: string, id: string) => and(eq(person.shopId, shopId), eq(person.id, id));
-const log = (tx: Tx, w: Who, notes: string) => logActivity(tx, { shopId: w.shopId, actor: w.actor.id, type: 'staff', notes });
+// 'pay': entries about pay, which the activity log shows only to those who may see it.
+const log = (tx: Tx, w: Who, notes: string, type: 'staff' | 'pay' = 'staff') => logActivity(tx, { shopId: w.shopId, actor: w.actor.id, type, notes });
 const say = (day: string) =>
   new Date(`${day}T00:00:00Z`).toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' });
 const plusDays = (day: string, days: number) => new Date(Date.parse(day) + days * 86_400_000).toISOString().slice(0, 10);
@@ -303,7 +304,7 @@ export function peopleRoutes(app: App): void {
           await tx.insert(personStint).values({ shopId, personId: row!.id, fromDay: firstDay });
           if (rate) await saveRate(tx, w, row!.id, rate.from ?? firstDay, rate);
           if (opening) await typeOpening(tx, w, row!, opening);
-          await log(tx, w, `Added ${details.name} to the staff${paid ? ', with pay' : ''}.`);
+          await log(tx, w, `Added ${details.name} to the staff${paid ? ', with pay' : ''}.`, paid ? 'pay' : 'staff');
           return { id: row!.id };
         });
         return { id, ...(await sameName(tx, shopId, { id, ...details })) };
@@ -472,7 +473,7 @@ export function peopleRoutes(app: App): void {
       const added: Rate = { from, kind: terms.kind, amount: parseMoney(terms.amount), daysOff: parseQty(terms.daysOff) / 500n, holidaysPaid: terms.holidaysPaid };
       await checkRates(tx, shopId, id, [...rates.filter((r) => r.from !== from), added]);
       await saveRate(tx, { shopId, actor }, id, from, terms);
-      await log(tx, { shopId, actor }, `Set the pay of ${current.name} from ${say(from)}.`);
+      await log(tx, { shopId, actor }, `Set the pay of ${current.name} from ${say(from)}.`, 'pay');
     });
     return reply.code(204).send();
   });
@@ -493,7 +494,7 @@ export function peopleRoutes(app: App): void {
       }
       await checkRates(tx, shopId, id, next);
       await tx.delete(payRate).where(and(eq(payRate.shopId, shopId), eq(payRate.personId, id), eq(payRate.fromDay, from)));
-      await log(tx, { shopId, actor }, `Removed the pay of ${current.name} from ${say(from)}.`);
+      await log(tx, { shopId, actor }, `Removed the pay of ${current.name} from ${say(from)}.`, 'pay');
     });
     return reply.code(204).send();
   });
@@ -514,7 +515,7 @@ export function peopleRoutes(app: App): void {
         if (opening.onDate !== was.onDate) throw refuse('The date changes only together with a figure.');
         return;
       }
-      await log(tx, { shopId, actor }, `${was === null ? 'Typed' : 'Corrected'} what was open before Vyom for ${current.name}.`);
+      await log(tx, { shopId, actor }, `${was === null ? 'Typed' : 'Corrected'} what was open before Vyom for ${current.name}.`, 'pay');
     });
     return reply.code(204).send();
   });

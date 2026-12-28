@@ -99,14 +99,18 @@ export const isBusy = (error: unknown): boolean => busyReason(error) !== undefin
 const shopLimit = createShopLimit(config.SHOP_POOL_MAX, SHOP_WAIT_MS);
 
 // Pooled connections are reused, so the setting is transaction-local (true) and cannot leak.
-export function withShop<T>(shopId: string, fn: (tx: Tx) => Promise<T>): Promise<T> {
+export function withShop<T>(shopId: string, fn: (tx: Tx) => Promise<T>, txConfig?: PgTransactionConfig): Promise<T> {
   return shopLimit(shopId, () =>
     appDb.transaction(async (tx) => {
       await tx.execute(sql`select set_config('app.shop_id', ${shopId}, true)`);
       return fn(tx);
-    }),
+    }, txConfig),
   );
 }
+
+// Dashboards and reports read for long, many at once. Two places at most, so that bills always find one of the others.
+const readLimit = createShopLimit(2, 15_000);
+export const readShop: typeof withShop = (shopId, fn, txConfig) => readLimit(shopId, () => withShop(shopId, fn, txConfig));
 
 export function withPlatform<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
   return platformDb.transaction(fn);

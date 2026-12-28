@@ -100,8 +100,11 @@ const idOr404 = (raw: string): string => {
 
 // ─── Reading lines ──────────────────────────────────────────────────────────
 
-// `where` is a condition on the cash_line `l`. Newest day first.
-async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: number): Promise<CashLineRow[]> {
+/**
+ * The lines with what each belongs to, as this person may see them: `where` is a condition on the cash_line `l`. The
+ * reports read it too, so that whose pay a line is is decided in one place.
+ */
+export function lineQuery(user: Actor, shopId: string, where: SQL, order: SQL): SQL {
   // Whose pay a line is: with salary.view, an advance's also with advance.view, and only of one's own branches' people.
   const named = (['salary.view', 'advance.view'] as const).filter((key) => hasPermission(user, key));
   const reached = [...user.branchIds, ...user.archivedBranchIds];
@@ -115,8 +118,8 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
           ],
           sql` and `,
         );
-  const { rows } = await tx.execute(sql`
-    select case when ${whose} then pe.id end as person_id, l.id, l.branch_id, br.name as branch_name, l.account_id, a.name as account_name, l.amount::text as amount, l.way, l.kind,
+  return sql`
+    select l.seq, case when ${whose} then pe.id end as person_id, l.id, l.branch_id, br.name as branch_name, l.account_id, a.name as account_name, l.amount::text as amount, l.way, l.kind,
       l.on_date::text as on_date, ${utc(sql`l.created_at`)} as at, l.actor_name,
       -- An expense's lines carry no words of their own: the expense says what it was.
       coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, s.name, case when ${whose} then pe.name end, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number, sp.number, sr.number, st.number) as ref,
@@ -138,7 +141,12 @@ async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: 
     left join purchase pu on pu.shop_id = sr.shop_id and pu.id = sr.purchase_id
     left join supplier s on s.shop_id = l.shop_id and s.id = coalesce(sp.supplier_id, pu.supplier_id)
     where l.shop_id = ${shopId}::uuid and ${where}
-    order by l.on_date desc, l.seq desc limit ${limit}`);
+    order by ${order}`;
+}
+
+// Newest day first.
+async function lineRows(tx: Tx, user: Actor, shopId: string, where: SQL, limit: number): Promise<CashLineRow[]> {
+  const { rows } = await tx.execute(sql`${lineQuery(user, shopId, where, sql`l.on_date desc, l.seq desc`)} limit ${limit}`);
   const mayUndo = hasPermission(user, 'cashbook.entry');
   const theirs = new Set([...user.branchIds, ...user.archivedBranchIds]);
   return (rows as Record<string, any>[]).map((r) => ({

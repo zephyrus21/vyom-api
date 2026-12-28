@@ -53,7 +53,7 @@ async function payslip(id: string, from: string, to: string, kind = 'monthly', s
     [shop.shopId, shop.branchId, id, kind, from, to, JSON.stringify({ stretches })],
   );
 }
-const logs = async () => (await asSuperuser("select notes from activity_log where shop_id = $1 and type = 'staff' order by created_at", [shop.shopId])).map((r) => r.notes as string);
+const logs = async () => (await asSuperuser("select notes from activity_log where shop_id = $1 and type in ('staff', 'pay') order by created_at", [shop.shopId])).map((r) => r.notes as string);
 
 const seedPerson = async (name = 'Asha') =>
   (await asSuperuser('insert into person (shop_id, branch_id, name) values ($1, $2, $3) returning id', [shop.shopId, shop.branchId, name]))[0]!.id as string;

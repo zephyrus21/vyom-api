@@ -34,7 +34,7 @@ const CLOSED = 'This branch is closed. Ask the owner to cancel the bill, or to o
 const params = z.object({ id: z.string() });
 
 // A page of bills, newest first. `branches` are the ones the person may see here.
-async function searchBills(tx: Tx, shopId: string, branches: string[], q: BillSearchBody) {
+export async function searchBills(tx: Tx, shopId: string, branches: string[], q: BillSearchBody) {
   const inBranches = sql`b.branch_id in (${sql.join(branches.map((id) => sql`${id}::uuid`), sql`, `)})`;
   const onUdhaar = sql`exists (select 1 from bill_payment p where p.shop_id = b.shop_id and p.bill_id = b.id and p.method = 'udhaar')`;
   const conds: SQL[] = [sql`b.shop_id = ${shopId}::uuid`, inBranches];

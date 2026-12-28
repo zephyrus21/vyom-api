@@ -830,7 +830,7 @@ async function countMatching(tx: Tx, ctes: SQL): Promise<number> {
   return rows[0]!.total as number;
 }
 
-async function summaryOf(tx: Tx, shopId: string, branchId: string) {
+export async function summaryOf(tx: Tx, shopId: string, branchId: string) {
   await planWholeShop(tx);
   const ctx = await listContext(tx, shopId);
   const { rows } = await tx.execute(sql`

@@ -62,6 +62,7 @@ describe("catalogue", () => {
         "cashbook.view", "cashbook.entry", "cashbook.close", "cashbook.bank", "expense.view", "expense.create", "expense.pay", "expense.cancel",
         "suppliers.view", "suppliers.create", "suppliers.edit", "suppliers.status", "purchases.create", "purchases.pay", "purchases.return", "suppliers.financial",
         "attendance.view", "attendance.edit", "salary.view", "salary.edit", "salary.pay", "advance.view", "advance.approve",
+        "dashboard.view", "dashboard.profit", "reports.view", "reports.export", "suppliers.reports", "cashbook.reports",
       ]),
     );
     for (const key of AVAILABLE_PERMISSIONS) expect(ALL_PERMISSIONS).toContain(key);

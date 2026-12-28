@@ -169,6 +169,14 @@ describe('shop isolation in the database', () => {
     expect(row.archivedAt).toBeInstanceOf(Date);
   });
 
+  it("can write a user's dashboard cards, only in its own shop", async () => {
+    const cards = { hidden: ['bills'], order: ['sales', 'bills'] };
+    const set = (ownerId: string) =>
+      withShop(a.shopId, (tx) => tx.update(appUser).set({ dashboard: cards }).where(eq(appUser.id, ownerId)).returning());
+    expect((await set(a.ownerId)).map((r) => r.dashboard)).toEqual([cards]);
+    expect(await set(b.ownerId)).toEqual([]);
+  });
+
   it('still lets the shop role lock an app_user row for update', async () => {
     const [row] = await withShop(a.shopId, (tx) =>
       tx.select({ id: appUser.id }).from(appUser).where(eq(appUser.id, a.ownerId)).for(ROW_LOCK),

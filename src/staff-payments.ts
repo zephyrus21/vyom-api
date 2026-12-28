@@ -23,7 +23,7 @@ export type StaffPaymentKind = 'pay' | 'advance' | 'back';
 const refuse = (message: string) => new AppError('VALIDATION', message);
 const money = (text: string) => formatMoney(parseMoney(text));
 const log = (tx: Tx, who: { shopId: string; actor: Actor }, branchId: string, notes: string) =>
-  logActivity(tx, { shopId: who.shopId, branchId, actor: who.actor.id, type: 'staff', notes });
+  logActivity(tx, { shopId: who.shopId, branchId, actor: who.actor.id, type: 'pay', notes });
 const mine = (shopId: string, id: string) => and(eq(staffPayment.shopId, shopId), eq(staffPayment.id, id));
 
 // Paying needs salary.pay and salary.view; an advance, and money back, advance.approve and a right to see advances.

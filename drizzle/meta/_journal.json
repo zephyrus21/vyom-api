@@ -169,6 +169,13 @@
       "when": 1798306811151,
       "tag": "0023_pay_settled_undone_reason",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798435725390,
+      "tag": "0024_profit_columns",
+      "breakpoints": true
     }
   ]
 }

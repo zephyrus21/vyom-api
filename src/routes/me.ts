@@ -8,11 +8,12 @@ import { ROW_LOCK, hashPassword, passwordMatches, setPassword } from '../auth/cr
 import { shopToday } from '../cashbook.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { appUser, payslip, person, shop, shopSettings } from '../db/schema.ts';
-import { branchesFor, type ShopSession } from '../auth/guard.ts';
+import { branchesFor, requirePermission, type ShopSession } from '../auth/guard.ts';
 import { payslipOf, slipMonth } from '../payslips.ts';
 import { factsOf, figuresOf, type Person } from '../people.ts';
 import { paidTo } from '../staff-payments.ts';
 import { formatSignedMoney } from '../shared/decimal.ts';
+import { cardPrefs, dashboardPrefs, dashboardPrefsBody, type CardPrefs } from '../shared/dashboard-schemas.ts';
 import { AppError } from '../shared/errors.ts';
 import { daysEarn, nextPeriod, rateOn, type Facts } from '../shared/pay.ts';
 import { changePasswordBody, meResponse, type Me } from '../shared/schemas.ts';
@@ -72,11 +73,15 @@ async function shopRead(tx: Tx, shopId: string, ownPay: SQL<boolean>) {
   return { view, ownPay: s.ownPay };
 }
 
+// Row security keeps to the shop, not the person: every read and write of the cards names the person too.
+const ownRow = (shopId: string, userId: string) => and(eq(appUser.shopId, shopId), eq(appUser.id, userId));
+
 // The one place that builds Me, so login and GET /me cannot disagree.
 export async function loadMe(shopId: string, user: MeUser): Promise<Me> {
   return withShop(shopId, async (tx: Tx) => {
     const { view: shopInfo, ownPay } = await shopRead(tx, shopId, user.role === 'Owner' ? sql<boolean>`false` : linkedAndShown(user.id));
     const branches = await branchesFor(tx, user);
+    const [{ dashboard }] = (await tx.select({ dashboard: appUser.dashboard }).from(appUser).where(ownRow(shopId, user.id))) as [{ dashboard: CardPrefs | null }];
     return {
       user: {
         id: user.id,
@@ -91,6 +96,7 @@ export async function loadMe(shopId: string, user: MeUser): Promise<Me> {
         .filter((b) => b.archivedAt === null)
         .map(({ id, name, code, isOpen }) => ({ id, name, code, isOpen })),
       ownPay,
+      dashboard: dashboard && cardPrefs(dashboard),
     };
   });
 }
@@ -155,6 +161,14 @@ export function meRoutes(app: App, accountLimit: AccountLimit): void {
     { config: { access: 'shop', allowDuringPasswordChange: true }, schema: { response: { 200: meResponse } } },
     async (req) => loadMe(req.shop.shopId, req.shop.user),
   );
+
+  app.put('/me/dashboard', { config: { access: 'shop' }, schema: { body: dashboardPrefsBody, response: { 200: dashboardPrefs } } }, async (req) => {
+    requirePermission(req, 'dashboard.view');
+    const { shopId, user } = req.shop;
+    const prefs = cardPrefs(req.body);
+    await withShop(shopId, (tx) => tx.update(appUser).set({ dashboard: prefs }).where(ownRow(shopId, user.id)));
+    return prefs;
+  });
 
   app.get('/me/pay', { config: { access: 'shop' }, schema: { querystring: payMonthQuery, response: { 200: myPayResponse } } }, async (req) => {
     const { shopId, user } = req.shop;

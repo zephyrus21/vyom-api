@@ -40,7 +40,7 @@ export const slipMonth = (timezone: string, toDay: string | null, madeAt: Date) 
 const periodText = (p: { kind: string; fromDay: string | null; toDay: string | null }) =>
   p.fromDay === null ? 'corrections' : p.kind === 'monthly' ? say(p.fromDay, { month: 'long', year: 'numeric' }) : `${say(p.fromDay)} to ${say(p.toDay!)}`;
 const log = (tx: Tx, who: Who, branchId: string, notes: string) =>
-  logActivity(tx, { shopId: who.shopId, branchId, actor: who.actor.id, type: 'staff', notes });
+  logActivity(tx, { shopId: who.shopId, branchId, actor: who.actor.id, type: 'pay', notes });
 const entryBy = (who: Who) => ({ id: who.actor.id, name: who.actor.name });
 
 const halves = (n: bigint) => formatQty(n * 500n);

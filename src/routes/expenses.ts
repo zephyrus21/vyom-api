@@ -22,6 +22,7 @@ import {
   refuseExpense,
   savedExpense,
   searchExpenses,
+  setMonths,
   type Reader,
   type Who,
 } from '../expenses.ts';
@@ -35,6 +36,7 @@ import {
   expenseCategoryPatchBody,
   expenseCreated,
   expenseDetail,
+  expenseMonthsBody,
   expensePaid,
   expensePatchBody,
   expensePayBody,
@@ -155,6 +157,18 @@ export function expenseRoutes(app: App): void {
       return inBranch(req, changeRight(req), async (tx, who) => {
         await patchExpense(tx, who, id, req.body);
         return savedExpense(tx, who, id);
+      });
+    },
+  );
+
+  app.patch(
+    '/expenses/:id/months',
+    { config: { access: 'shop', branch: true }, schema: { params, body: expenseMonthsBody, response: { 200: expenseDetail } } },
+    async (req) => {
+      const id = idParam(req.params.id);
+      return inBranch(req, 'expense.pay', async (tx, who) => {
+        await setMonths(tx, who, id, req.body);
+        return expenseDetailOf(tx, who.shopId, id, who.actor.id);
       });
     },
   );

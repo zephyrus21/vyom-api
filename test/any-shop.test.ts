@@ -1245,6 +1245,7 @@ const CALLED_ROUTES = [
   'GET /expenses/payees',
   'GET /expenses/:id',
   'PATCH /expenses/:id',
+  'PATCH /expenses/:id/months',
   'POST /expenses/:id/pay',
   'POST /expenses/:id/refuse',
   'POST /expenses/:id/cancel',
@@ -1270,7 +1271,11 @@ const EXEMPT_ROUTES: { why: string; routes: string[] }[] = [
     why: 'units, categories and reasons: names only',
     routes: ['GET /lists', 'POST /lists/:kind', 'PATCH /lists/:kind/:id', 'DELETE /lists/:kind/:id', 'PUT /lists/:kind/order'],
   },
-  { why: 'the signed-in person, their password and their own page', routes: ['GET /me', 'POST /me/password', 'GET /me/pay', 'GET /me/payslips/:id'] },
+  { why: 'the signed-in person, their password and their own page', routes: ['GET /me', 'POST /me/password', 'GET /me/pay', 'GET /me/payslips/:id', 'PUT /me/dashboard'] },
+  {
+    why: 'report-leaks.test.ts looks for cost and pay in every card, every report, its file and the log',
+    routes: ['GET /dashboard/:card', 'GET /reports', 'GET /reports/:key', 'GET /reports/:key/file', 'GET /activity'],
+  },
   {
     why: 'staff, attendance and pay: no product behind them, and pay has its own leak test below',
     routes: [
@@ -1539,6 +1544,7 @@ describe('cost never reaches a person without items.cost', () => {
     expect((await call(clerk, 'GET', '/expenses/:id/photos/:no', `${one}/photos/1?v=${version}`)).rawPayload.equals(PNG)).toBe(true);
     await money('DELETE', '/expenses/:id/photos/:no', `${one}/photos/1`, 204);
     expense = await money('PATCH', '/expenses/:id', one, 200, { version: (await read('/expenses/:id', one)).version, note: 'Tea for staff' });
+    expense = await money('PATCH', '/expenses/:id/months', `${one}/months`, 200, { version: expense.version, months: 3 });
     expense = await write('/expenses/:id/pay', `${one}/pay`, 200, { version: expense.version, pay });
     await write('/expenses/:id/cancel', `${one}/cancel`, 200, { version: expense.version, reason: 'Twice' });
     const waiting = await write('/expenses', '/expenses', 201, spend);

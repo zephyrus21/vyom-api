@@ -225,6 +225,7 @@ const ADDED: Record<string, Record<string, unknown>> = {
   stock_batch: { delivery_id: expect.any(String) },
 };
 const OLD_TABLES = [...Object.keys(ADDED), 'shop', 'app_user'];
+ADDED.app_user = { dashboard: null };
 
 const part1Data = `
   insert into branch (shop_id, name, code, gstin, gst_state_code) select id, 'Main', 'MN', '27AAAAA0000A1Z5', '27' from shop;
@@ -369,6 +370,7 @@ describe('returns on a database with part 2a data', () => {
       variant: () => ({ cost_from: null }),
       stock_batch: () => ({ delivery_id: expect.any(String) }),
       customer_entry: () => ({ return_id: null }),
+      app_user: () => ({ dashboard: null }),
     };
     const after = await all();
     for (const table of PART_2A) {
@@ -619,6 +621,7 @@ describe('the cash book on a database with part 2b data', () => {
       const expected = before[table]!.map((row) => {
         if (table === 'branch') return { ...row, upi_account_id: bankOf.get(row.shop_id), card_account_id: bankOf.get(row.shop_id) };
         if (table === 'bill_line') return { ...row, cost_saved: true };
+        if (table === 'app_user') row = { ...row, dashboard: null };
         if (table === 'app_user' && ['one', 'two', 'three'].includes(row.user_id as string)) {
           return { ...row, perms: (row.perms as string[]).filter((p) => p !== 'cashbook.view') };
         }
@@ -732,6 +735,7 @@ describe('deliveries on a database with part 3a data', () => {
         ...(table === 'bill_line' && { cost_saved: true }),
         ...(table === 'stock_movement' && { loss_each: null, loss_saved: row.is_loss }),
         ...(table === 'variant' && { cost_from: null }),
+        ...(table === 'app_user' && { dashboard: null }),
       }));
       const after = await rows(table);
       expect(after, table).toHaveLength(expected.length);
@@ -805,10 +809,75 @@ describe('staff on a database with data from before it', () => {
     const after = await all();
     expect(Object.keys(after).filter((t) => !(t in before)).sort()).toEqual([...STAFF_TABLES].sort());
     for (const table of STAFF_TABLES) expect(after[table], table).toEqual([]);
-    const added: Record<string, Record<string, unknown>> = { shop_settings: { staff_see_own: true }, cash_line: { staff_payment_id: null } };
+    const added: Record<string, Record<string, unknown>> = { shop_settings: { staff_see_own: true }, cash_line: { staff_payment_id: null }, app_user: { dashboard: null } };
     for (const [table, rows] of Object.entries(before)) {
       expect(after[table], table).toHaveLength(rows.length);
       expect(after[table], table).toEqual(expect.arrayContaining(rows.map((row) => ({ ...row, ...added[table] }))));
     }
+  });
+});
+
+// Stage 5a on a database that already holds expenses and a log.
+const BEFORE_PROFIT = TAGS.slice(0, 24); // 0000 to 0023
+
+// Every text stage 4 logs about pay, and every one about people, logins and attendance.
+const PAY_NOTES = [
+  'Added Asha to the staff, with pay.', 'Set the pay of Asha from 1 Dec 2026.', 'Removed the pay of Asha from 1 Dec 2026.',
+  'Typed what was open before Vyom for Asha.', 'Corrected what was open before Vyom for Asha.',
+  'Confirmed payslip MN/PS/1 of Asha for December 2026.', 'Undid payslip MN/PS/1 of Asha for corrections.',
+  'Turned a difference into an advance on payslip MN/PS/1 of Asha for December 2026.', 'Let go a difference on payslip MN/PS/1 of Asha for December 2026.',
+  'Undid turning a difference into an advance on payslip MN/PS/1 of Asha.', 'Undid letting a difference go on payslip MN/PS/1 of Asha.',
+  'Recorded staff payment MN/SP/1 as paid in cash before the last count.', 'Undid a payment to Asha.', 'Undid an advance to Asha. Its cash was entered wrong.',
+  'Undid money paid back by Asha.', 'Let go an advance of Asha.', 'Undid letting an advance of Asha go.',
+];
+const STAFF_NOTES = [
+  'Added Asha to the staff.', 'Added Asha (asha): +View salaries & payroll.', 'Updated Asha: +Record payments.', 'Changed Asha: name, first day.',
+  'Deleted Asha from the staff.', 'Deleted Asha (asha).', 'Archived Asha.', 'Restored Asha.', 'Marked Asha as left, last day 1 Dec 2026.',
+  'Took back Asha, from 2 Dec 2026.', 'Cleared Asha on 1 Dec 2026. It was present.', 'Changed Asha on 1 Dec 2026 from present to off.',
+];
+
+describe('profit and reports on a database with data from before them', () => {
+  const DB = `${BASE}_profit`;
+  const rows = async (table: string) => (await query(DB, `select to_jsonb(t) as row from ${table} t order by to_jsonb(t)::text`)).map((r) => r.row);
+
+  it('keeps every row, sorts out the pay entries, and marks expenses of GST branches', async () => {
+    await createDb(DB);
+    await migrateDb(DB, folderWith(BEFORE_PROFIT));
+    await addShops(DB);
+    // Alpha: one branch that charges GST and one that doesn't. Beta: composition.
+    await query(DB, "insert into money_account (shop_id, name) select id, 'Bank' from shop");
+    await query(DB, `insert into branch (shop_id, name, code, gstin, gst_state_code, gst_scheme, upi_account_id, card_account_id)
+      select s.id, v.code, v.code, v.gstin, v.state, v.scheme, m.id, m.id from shop s join money_account m on m.shop_id = s.id join (values
+        ('alpha', 'GS', '27AAAAA0000A1Z5', '27', 'regular'), ('alpha', 'NO', null, null, 'regular'), ('alpha', 'NS', '27AAAAA0000A1Z5', '', 'regular'),
+        ('beta', 'CO', '27AAAAA0000A1Z5', '27', 'composition')) v(slug, code, gstin, state, scheme) on v.slug = s.slug`);
+    await query(DB, "insert into expense_category (shop_id, name, sort_order) select id, 'Rent', 1 from shop");
+    await query(DB, `insert into expense (shop_id, branch_id, number, category_id, cost_date, amount, gst, state, actor_name)
+      select b.shop_id, b.id, b.code || '/E/1', c.id, '2026-12-01', 100, 5, 'waiting', 'Owner' from branch b join expense_category c on c.shop_id = b.shop_id`);
+    await query(DB, `insert into auth_user (name, email) values ('u', 'u@example.test')`);
+    await query(DB, `insert into app_user (shop_id, auth_user_id, user_id, name, role) select s.id, u.id, 'u', 'u', 'Owner' from shop s, auth_user u where s.slug = 'alpha'`);
+    const texts = [...PAY_NOTES, ...STAFF_NOTES].map((n) => `('${n.replaceAll("'", "''")}')`).join(', ');
+    await query(DB, `insert into activity_log (shop_id, type, notes) select s.id, 'staff', v.n from shop s, (values ${texts}) v(n) where s.slug = 'alpha'`);
+    // The same words under another kind stay what they are.
+    await query(DB, "insert into activity_log (shop_id, type, notes) select id, 'shop', 'Let go an advance of Asha.' from shop where slug = 'beta'");
+    const tables = ['shop', 'branch', 'app_user', 'expense', 'expense_category', 'activity_log'];
+    const before: Record<string, Record<string, unknown>[]> = {};
+    for (const table of tables) before[table] = await rows(table);
+
+    await migrateDb(DB, DRIZZLE);
+
+    const branchCode = new Map(before.branch!.map((b) => [b.id, b.code]));
+    for (const table of tables) {
+      const after = await rows(table);
+      const expected = before[table]!.map((row) => {
+        if (table === 'app_user') return { ...row, dashboard: null };
+        if (table === 'expense') return { ...row, months: null, gst_claimed: branchCode.get(row.branch_id) === 'GS' };
+        if (table === 'activity_log' && row.type === 'staff' && PAY_NOTES.includes(row.notes as string)) return { ...row, type: 'pay' };
+        return row;
+      });
+      expect(after, table).toHaveLength(expected.length);
+      expect(after, table).toEqual(expect.arrayContaining(expected));
+    }
+    const forced = await query(DB, "select relname from pg_class where relname in ('shop', 'branch', 'app_user', 'expense', 'activity_log') and relrowsecurity and relforcerowsecurity");
+    expect(forced).toHaveLength(5);
   });
 });

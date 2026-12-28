@@ -128,7 +128,7 @@ describe('confirming a payslip', () => {
     body(await owner.patch(`/people/${id}`, { version: 1, name: 'Ravi K' }), 200);
     expect(await read()).toBe(first);
 
-    const notes = (await asSuperuser("select notes from activity_log where type = 'staff' and notes like '%payslip%'")).map((r) => r.notes);
+    const notes = (await asSuperuser("select notes from activity_log where type = 'pay' and notes like '%payslip%'")).map((r) => r.notes);
     expect(notes).toContain(`Confirmed payslip ${slip.number} of Ravi Kumar for December 2025.`);
     expect(notes.join(' ')).not.toMatch(/\d\.\d\d|10019|12019/);
   });

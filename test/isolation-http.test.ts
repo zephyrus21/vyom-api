@@ -6,6 +6,7 @@ import { buildApp, type App } from '../src/app.ts';
 import { closeDb, withPlatform, withShop } from '../src/db/client.ts';
 import { activityLog, branch } from '../src/db/schema.ts';
 import { parseMoney } from '../src/shared/decimal.ts';
+import { CARDS } from '../src/shared/dashboard-schemas.ts';
 import type { ErrorCode } from '../src/shared/errors.ts';
 import type { PermissionKey } from '../src/shared/permissions.ts';
 import {
@@ -42,6 +43,8 @@ const BOTH: Run[] = ['owner', 'manager'];
 const NAMES_NO_RECORD = ['POST /lists/:kind', 'GET /cashbook/counts/:no', 'POST /cashbook/counts/:no/note'];
 const OWNER_ONLY: Run[] = ['owner'];
 const MANAGER_PERMISSIONS: PermissionKey[] = [
+  'reports.view',
+  'reports.export',
   'store.settings',
   'store.status',
   'staff.manage',
@@ -84,6 +87,7 @@ const MANAGER_PERMISSIONS: PermissionKey[] = [
   'advance.approve',
   'attendance.view',
   'attendance.edit',
+  'dashboard.view',
 ];
 const LOGO = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -201,9 +205,23 @@ const countFor = () => ({ requestKey: randomUUID(), counted: '1', openedAt: new 
 const personFor = (extra: Record<string, unknown>) => ({ requestKey: randomUUID(), name: 'Hand', branchId: aBranchId, firstDay: '2026-01-01', ...extra });
 const attendanceFor = (personId: string) => ({ date: '2026-01-05', marks: [{ personId, mark: 'off', was: null }] });
 
+// A year up to today, so that whatever shop B has would be in it.
+const PERIOD = () => `from=${new Date(Date.now() - 364 * 86_400_000).toISOString().slice(0, 10)}&to=${aDay()}`;
+
 // Every route with access "shop" needs at least one case here. A missing route fails the coverage test, and so does a case with no route.
 const CASES: Case[] = [
   { route: 'GET /me', runs: BOTH, status: 200, send: (c) => c.get('/me') },
+  { route: 'PUT /me/dashboard', runs: BOTH, status: 200, send: (c) => c.put('/me/dashboard', { hidden: ['days'], order: ['dues'] }) },
+  ...CARDS.map((card): Case => ({ route: 'GET /dashboard/:card', label: card, runs: card === 'earned' ? OWNER_ONLY : BOTH, status: 200, send: (c) => c.get(`/dashboard/${card}?${PERIOD()}`) })),
+  { route: 'GET /dashboard/:card', label: 'B branch', runs: BOTH, victim: 'branch', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/dashboard/figures?${PERIOD()}&branch=${id}`) },
+  { route: 'GET /reports', runs: BOTH, status: 200, send: (c) => c.get('/reports') },
+  { route: 'GET /reports/:key', runs: BOTH, status: 200, send: (c) => c.get('/reports/sales-bills') },
+  { route: 'GET /reports/:key', label: 'B branch', runs: BOTH, victim: 'branch', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/reports/sales-bills?branch=${id}`) },
+  { route: 'GET /reports/:key/file', runs: BOTH, status: 200, send: (c) => c.get('/reports/sales-bills/file') },
+  { route: 'GET /reports/:key/file', label: 'B branch', runs: BOTH, victim: 'branch', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/reports/sales-bills/file?branch=${id}`) },
+  { route: 'GET /activity', runs: BOTH, status: 200, send: (c) => c.get('/activity') },
+  { route: 'GET /activity', label: 'B person', runs: BOTH, status: 200, send: (c) => c.get(`/activity?person=${victimIds.staff}`) },
+  { route: 'GET /activity', label: 'B branch', runs: BOTH, victim: 'branch', status: 403, code: 'BRANCH_NOT_ALLOWED', send: (c, _run, id) => c.get(`/activity?branch=${id}`) },
   {
     route: 'POST /me/password',
     runs: BOTH,
@@ -820,6 +838,7 @@ const CASES: Case[] = [
   ...(
     [
       ['GET /expenses/:id', (c, id) => c.get(`/expenses/${id}`)],
+      ['PATCH /expenses/:id/months', (c, id) => c.patch(`/expenses/${id}/months`, { version: 1, months: 12 }, { 'x-branch-id': aBranchId })],
       ['PATCH /expenses/:id', (c, id) => c.patch(`/expenses/${id}`, { version: 1, note: 'Hijacked' }, { 'x-branch-id': aBranchId })],
       ['POST /expenses/:id/pay', (c, id) => c.post(`/expenses/${id}/pay`, { requestKey: randomUUID(), version: 1, pay: null }, { 'x-branch-id': aBranchId })],
       ['POST /expenses/:id/refuse', (c, id) => c.post(`/expenses/${id}/refuse`, expenseUndo(), { 'x-branch-id': aBranchId })],
@@ -1475,6 +1494,7 @@ const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply
   'POST /expenses': (client, id) => client.post('/expenses', expenseFor(randomUUID()), { 'x-branch-id': id }),
   'POST /expenses/search': (client, id) => client.post('/expenses/search', {}, { 'x-branch-id': id }),
   'GET /expenses/payees': (client, id) => client.get('/expenses/payees', { 'x-branch-id': id }),
+  'PATCH /expenses/:id/months': (client, id) => client.patch(`/expenses/${randomUUID()}/months`, { version: 1, months: 12 }, { 'x-branch-id': id }),
   'PATCH /expenses/:id': (client, id) => client.patch(`/expenses/${randomUUID()}`, { version: 1 }, { 'x-branch-id': id }),
   'POST /expenses/:id/pay': (client, id) => client.post(`/expenses/${randomUUID()}/pay`, { requestKey: randomUUID(), version: 1, pay: null }, { 'x-branch-id': id }),
   'POST /expenses/:id/refuse': (client, id) => client.post(`/expenses/${randomUUID()}/refuse`, expenseUndo(), { 'x-branch-id': id }),

@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Tx } from './db/client.ts';
 import { customer, customerEntry } from './db/schema.ts';
 import { formatSignedMoney, parseMoney } from './shared/decimal.ts';
@@ -51,10 +51,13 @@ export const entryAt = sql<string>`to_char(${customerEntry.createdAt} at time zo
 /** The balance of a customer's entries: the sum. Below zero the shop holds the customer's money. */
 export const balanceOf = (entries: Entry[]): bigint => entries.reduce((s, e) => s + e.amount, 0n);
 
-/** The customer's whole account, as shared/udhaar.ts takes it. */
-export async function entriesOf(tx: Tx, shopId: string, customerId: string): Promise<Entry[]> {
+/** The whole accounts of these customers, as shared/udhaar.ts takes them. */
+export async function accountsOf(tx: Tx, shopId: string, customerIds: string[]): Promise<Map<string, Entry[]>> {
+  const out = new Map<string, Entry[]>(customerIds.map((id) => [id, []]));
+  if (customerIds.length === 0) return out;
   const rows = await tx
     .select({
+      customerId: customerEntry.customerId,
       id: customerEntry.id,
       type: customerEntry.type,
       amount: customerEntry.amount,
@@ -65,8 +68,14 @@ export async function entriesOf(tx: Tx, shopId: string, customerId: string): Pro
       at: entryAt,
     })
     .from(customerEntry)
-    .where(and(eq(customerEntry.shopId, shopId), eq(customerEntry.customerId, customerId)));
-  return rows.map((r) => ({ ...r, type: r.type as EntryType, amount: paise(r.amount) }));
+    .where(and(eq(customerEntry.shopId, shopId), inArray(customerEntry.customerId, customerIds)));
+  for (const { customerId, ...r } of rows) out.get(customerId)!.push({ ...r, type: r.type as EntryType, amount: paise(r.amount) });
+  return out;
+}
+
+/** The customer's whole account. */
+export async function entriesOf(tx: Tx, shopId: string, customerId: string): Promise<Entry[]> {
+  return (await accountsOf(tx, shopId, [customerId])).get(customerId)!;
 }
 
 export type NewEntry = {

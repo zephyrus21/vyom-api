@@ -7,9 +7,10 @@ import { belowZero, checkDay, checkSeenCount, coverOfUndo, isCovered, lockDrawer
 import { paise, searchPatterns } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { branch, expense, expenseCategory, expensePayment, moneyAccount } from './db/schema.ts';
+import { kindsFor } from './shared/bill-schemas.ts';
 import { formatMoney, formatSignedMoney, parseMoney } from './shared/decimal.ts';
 import { AppError } from './shared/errors.ts';
-import type { ExpenseBody, ExpensePatchBody, ExpensePayBody, ExpensePaymentBody, ExpenseSearchBody, ExpenseState, ExpenseUndoBody, ExpenseWay } from './shared/expense-schemas.ts';
+import type { ExpenseBody, ExpenseMonthsBody, ExpensePatchBody, ExpensePayBody, ExpensePaymentBody, ExpenseSearchBody, ExpenseState, ExpenseUndoBody, ExpenseWay } from './shared/expense-schemas.ts';
 import { hasPermission } from './shared/permissions.ts';
 import type { Actor } from './shared/staff-rules.ts';
 
@@ -31,6 +32,9 @@ function checkCostDate(date: string, today: string): void {
 function checkGst(gst: string | null, amount: string): void {
   if (gst !== null && parseMoney(gst) >= parseMoney(amount)) throw refuse('The GST must be less than the amount.');
 }
+
+// Whether the GST typed on an expense can be claimed: the branch charges GST.
+const claimsGst = (b: typeof branch.$inferSelect) => kindsFor(b).includes('gst');
 
 async function liveCategory(tx: Tx, shopId: string, id: string): Promise<string> {
   const [c] = await tx
@@ -113,7 +117,7 @@ export async function createExpense(tx: Tx, who: Who, b: ExpenseBody): Promise<s
   // A key share on the branch, also for a waiting one, so that archiving the branch can't miss it.
   const numbering = await numberBranch(tx, who.shopId, who.branchId);
   // Read after that lock: the branch may have been archived while this waited for it.
-  const [at] = await tx.select({ archivedAt: branch.archivedAt }).from(branch).where(and(eq(branch.shopId, who.shopId), eq(branch.id, who.branchId)));
+  const [at] = await tx.select().from(branch).where(and(eq(branch.shopId, who.shopId), eq(branch.id, who.branchId)));
   if (at!.archivedAt !== null) throw new AppError('BRANCH_NOT_ALLOWED');
   const today = await shopToday(tx, who.shopId);
   checkCostDate(b.costDate, today);
@@ -135,6 +139,8 @@ export async function createExpense(tx: Tx, who: Who, b: ExpenseBody): Promise<s
       paidDate: b.pay?.date ?? null,
       amount: b.amount,
       gst: b.gst,
+      months: b.months,
+      gstClaimed: claimsGst(at!),
       payee: b.payee,
       payeeBillNo: b.payeeBillNo,
       note: b.note,
@@ -199,7 +205,10 @@ export async function patchExpense(tx: Tx, who: Who, id: string, b: ExpensePatch
   if ('costDate' in changes) checkCostDate(next.costDate, await shopToday(tx, who.shopId));
   checkGst(next.gst, next.amount);
   const newCategory = 'categoryId' in changes ? await liveCategory(tx, who.shopId, next.categoryId) : null;
-  await change(tx, who, e, changes);
+  if ('amount' in changes || 'gst' in changes) {
+    const [at] = await tx.select().from(branch).where(and(eq(branch.shopId, who.shopId), eq(branch.id, e.branchId)));
+    await change(tx, who, e, { ...changes, gstClaimed: claimsGst(at!) });
+  } else await change(tx, who, e, changes);
   if (e.state !== 'paid') return;
   // What was there and what is there now.
   const [old] = await tx
@@ -214,6 +223,23 @@ export async function patchExpense(tx: Tx, who: Who, id: string, b: ExpensePatch
     (key) => `${FIELD_NAMES[key]} from ${shown(key, e, old!.name)} to ${shown(key, next, newCategory ?? old!.name)}`,
   );
   await logExpense(tx, who, `Changed paid expense ${e.number}: ${list.join(', ')}.`);
+}
+
+/** Over how many months its cost is spread, also once paid. No money moves. */
+export async function setMonths(tx: Tx, who: Who, id: string, b: ExpenseMonthsBody): Promise<void> {
+  const e = await lockExpense(tx, who, id);
+  checkMayChange(who, e);
+  if (e.version !== b.version) throw new AppError('EXPENSE_CHANGED');
+  if (e.months === b.months) return;
+  await change(tx, who, e, { months: b.months });
+  const over = (n: number | null) => `over ${n} months`;
+  await logExpense(
+    tx,
+    who,
+    e.months === null ? `Spread expense ${e.number} ${over(b.months)}.`
+      : b.months === null ? `Stopped spreading expense ${e.number} ${over(e.months)}.`
+        : `Changed expense ${e.number} from ${over(e.months)} to ${over(b.months)}.`,
+  );
 }
 
 /** Approves a waiting expense. One whose cash was already taken has its line and gets no second one. */
@@ -320,7 +346,7 @@ const rowOf = (r: Record<string, unknown>, userId: string) => ({
 
 export async function expenseDetailOf(tx: Tx, shopId: string, id: string, userId: string) {
   const { rows } = await tx.execute(sql`
-    select ${rowColumns}, br.name as branch_name, e.gst::text as gst, e.reason, e.decided_by_name, e.version,
+    select ${rowColumns}, br.name as branch_name, e.gst::text as gst, e.months, e.reason, e.decided_by_name, e.version,
       to_char(e.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as at
     from ${joined} join branch br on br.shop_id = e.shop_id and br.id = e.branch_id
     where e.shop_id = ${shopId}::uuid and e.id = ${id}::uuid`);
@@ -335,6 +361,7 @@ export async function expenseDetailOf(tx: Tx, shopId: string, id: string, userId
     ...rowOf(r, userId),
     branchName: r.branch_name as string,
     gst: r.gst === null ? null : money(r.gst as string),
+    months: r.months as number | null,
     reason: r.reason as string,
     decidedBy: r.decided_by_name as string | null,
     at: r.at as string,

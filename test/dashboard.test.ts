@@ -1,0 +1,275 @@
+// The dashboard's cards through the routes. Today is pinned to 28 December 2026.
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildApp, type App } from '../src/app.ts';
+import { closeDb, readShop } from '../src/db/client.ts';
+import { CARDS } from '../src/shared/dashboard-schemas.ts';
+import { ALL_PERMISSIONS, type PermissionKey } from '../src/shared/permissions.ts';
+import { billShop, ok, q, refused, type Body, type Kit } from './bill-kit.ts';
+import { exchangeForm } from './exchange-kit.ts';
+import type { Client } from './helpers.ts';
+
+let app: App;
+let k: Kit;
+const at = (day: string) => vi.setSystemTime(new Date(`${day}T06:00:00Z`));
+beforeAll(async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  at('2026-12-28');
+  app = await buildApp();
+});
+beforeEach(async () => {
+  at('2026-12-28');
+  k = await billShop(app);
+});
+afterAll(async () => {
+  vi.useRealTimers();
+  await app?.close();
+  await closeDb();
+});
+
+const TODAY = '?from=2026-12-28&to=2026-12-28';
+const DECEMBER = '?from=2026-12-01&to=2026-12-28';
+const card = async (name: string, query = DECEMBER, c: Client = k.owner) => ok(await c.get(`/dashboard/${name}${query}`));
+const post = async (url: string, body: Body, status = 201) => ok(await k.owner.post(url, { requestKey: randomUUID(), ...body }, k.at()), status);
+const without = (...keys: PermissionKey[]) => ALL_PERMISSIONS.filter((p) => !keys.includes(p));
+
+describe('rights and limits', () => {
+  it('refuses every card without its right, and everything without dashboard.view', async () => {
+    const none = await k.staff('none', without('dashboard.view'));
+    for (const name of CARDS) refused(await none.get(`/dashboard/${name}${TODAY}`), 'FORBIDDEN');
+    refused(await none.put('/me/dashboard', { hidden: [], order: [] }), 'FORBIDDEN');
+
+    const bare = await k.staff('bare', ['dashboard.view']);
+    for (const name of ['earned', 'bills', 'money', 'udhaar', 'dues', 'attendance']) refused(await bare.get(`/dashboard/${name}${TODAY}`), 'FORBIDDEN');
+    for (const name of ['figures', 'attention', 'days', 'best', 'categories']) await card(name, TODAY, bare);
+    for (const [i, right] of (['dashboard.profit', 'salary.view', 'expense.view'] as const).entries()) {
+      const c = await k.staff(`earn${i}`, without(right));
+      refused(await c.get(`/dashboard/earned${TODAY}`), 'FORBIDDEN');
+    }
+  });
+
+  it('leaves out profit and banks without their rights', async () => {
+    const i = await k.item('Tea', { variant: { costPrice: '60' } });
+    await k.make([k.line(i)]);
+    const c = await k.staff('plain', without('dashboard.profit', 'cashbook.bank'));
+    const figures = await card('figures', TODAY, c);
+    expect(figures.profit).toBeUndefined();
+    for (const name of ['best', 'categories']) {
+      const [row] = (await card(name, TODAY, c)).items;
+      expect(Object.keys(row)).not.toContain('profit');
+      expect(Object.keys(row)).not.toContain('unknownSales');
+    }
+    expect((await card('money', TODAY, c)).banks).toBeUndefined();
+    expect((await card('money', TODAY)).banks).toEqual(expect.any(Array));
+  });
+
+  it('takes only branches of the person, at most 366 days, and cards that exist', async () => {
+    const other = await k.secondBranch();
+    const c = await k.staff('one', ALL_PERMISSIONS);
+    refused(await c.get(`/dashboard/figures${TODAY}&branch=${other}`), 'NOT_FOUND');
+    refused(await c.get(`/dashboard/figures${TODAY}&branch=${randomUUID()}`), 'NOT_FOUND');
+    await card('figures', `${TODAY}&branch=${other}`);
+    await card('days', '?from=2025-12-28&to=2026-12-28');
+    for (const query of ['?from=2025-12-27&to=2026-12-28', '?from=2026-12-28&to=2026-12-27', '?from=2026-02-30&to=2026-03-01', '']) {
+      refused(await k.owner.get(`/dashboard/figures${query}`), 'VALIDATION');
+    }
+    refused(await k.owner.get(`/dashboard/nothing${TODAY}`), 'NOT_FOUND');
+    refused(await k.owner.get(`/dashboard/toString${TODAY}`), 'NOT_FOUND');
+  });
+});
+
+describe('sales', () => {
+  it('equals the Bills page day by day, with a cancelled bill out', async () => {
+    const tea = await k.item('Tea', { variant: { costPrice: '60' } });
+    at('2026-12-26');
+    const first = await k.make([k.line(tea, { qty: '2' })]);
+    const wrong = await k.make([k.line(tea)]);
+    ok(await k.owner.post(`/bills/${wrong.id}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'give_back', method: 'cash', seenGiveBack: '100.00' }, k.at()));
+    at('2026-12-28');
+    await k.make([k.line(tea, { qty: '3' })]);
+
+    const days = await card('days', '?from=2026-12-26&to=2026-12-28');
+    expect(days.unit).toBe('day');
+    const bills = [] as number[];
+    for (const d of days.items as { from: string; sales: string }[]) {
+      const list = ok(await k.owner.post('/bills/search', { from: d.from, to: d.from, cancelled: false }, k.at())).items as { total: string }[];
+      expect(Number(d.sales)).toBe(list.reduce((n, x) => n + Number(x.total), 0));
+      bills.push(Number((await card('figures', `?from=${d.from}&to=${d.from}`)).bills));
+    }
+    expect(days.items.map((d: Body) => d.sales)).toEqual(['200.00', '0.00', '300.00']);
+    expect(bills).toEqual([1, 0, 1]);
+    expect(first.id).toBeTruthy();
+
+    const figures = await card('figures', '?from=2026-12-26&to=2026-12-28');
+    expect(figures).toMatchObject({ sales: '500.00', bills: 2, items: '5' });
+    expect(figures.profit).toMatchObject({ profit: '200.00', knownSales: '500.00', cost: '300.00', unknownSales: '0.00' });
+  });
+
+  it('leaves the GST charged out of the sales', async () => {
+    await q("update branch set gstin = '27ABCDE1234F1Z5', gst_state_code = '27'");
+    const pot = await k.item('Pot', { price: '118', hsn: '1234', gstRate: '18', variant: { costPrice: '60' } });
+    await k.make([k.line(pot, { seen: { price: '118', gstRate: '18' } })], { kind: 'gst', customer: { ...k.person(), address: 'Pune' } });
+    expect((await card('figures', TODAY)).sales).toBe('100.00');
+    expect((await card('bills', TODAY)).items[0].total).toBe('118.00');
+  });
+
+  it('takes a return off on the day of the return', async () => {
+    const tea = await k.item('Tea', { variant: { costPrice: '60' } });
+    at('2026-12-26');
+    const bill = await k.make([k.line(tea, { qty: '2' })]);
+    at('2026-12-28');
+    const form = await exchangeForm(k, bill.id, [[1, '1']], []);
+    await post(`/bills/${bill.id}/returns`, { lines: form.back.lines, reason: '', outsideRules: false, give: 'money', method: 'cash', seen: { value: '100.00', lowered: '0.00', give: '100.00', returns: 0 } });
+    const days = await card('days', '?from=2026-12-26&to=2026-12-28');
+    expect(days.items.map((d: Body) => d.sales)).toEqual(['200.00', '0.00', '-100.00']);
+  });
+
+  it('compares with the days just before, or the same days of the month before, or says there is none', async () => {
+    const tea = await k.item('Tea', { variant: { costPrice: '60' } });
+    await k.make([k.line(tea)]);
+    expect((await card('figures', TODAY)).before).toBeNull();
+    at('2026-12-27');
+    await k.make([k.line(tea, { qty: '2' })]);
+    at('2026-11-28');
+    await k.make([k.line(tea, { qty: '4' })]);
+    at('2026-12-28');
+    expect((await card('figures', TODAY)).before).toEqual({ sales: '200.00', bills: 1, items: '2', profit: '80.00' });
+    expect((await card('figures', `${DECEMBER}&compare=month`)).before).toMatchObject({ sales: '400.00', bills: 1 });
+    expect((await card('figures', DECEMBER)).before).toMatchObject({ sales: '400.00' }); // the 28 days before
+    expect((await card('figures', '?from=2026-12-22&to=2026-12-28')).before).toBeNull();
+  });
+
+  it('groups by week over 31 days and by month over 92', async () => {
+    const d = (from: string) => card('days', `?from=${from}&to=2026-12-28`);
+    expect(await d('2026-11-28')).toMatchObject({ unit: 'day' });
+    const weeks = await d('2026-11-27');
+    expect(weeks.unit).toBe('week');
+    expect(weeks.items[0]).toMatchObject({ from: '2026-11-27', to: '2026-12-03' });
+    expect(weeks.items.at(-1).to).toBe('2026-12-28');
+    expect((await d('2026-09-28')).unit).toBe('week');
+    const months = await d('2026-09-27');
+    expect(months.unit).toBe('month');
+    expect(months.items.map((m: Body) => [m.from, m.to])).toEqual([
+      ['2026-09-27', '2026-09-30'], ['2026-10-01', '2026-10-31'], ['2026-11-01', '2026-11-30'], ['2026-12-01', '2026-12-28'],
+    ]);
+  });
+
+  it('lists best sellers and categories, without calling an unknown cost profit', async () => {
+    const tea = await k.item('Tea', { variant: { costPrice: '60' } });
+    const loose = await k.item('Loose', { price: '500' });
+    await k.make([k.line(tea, { qty: '2' }), k.line(loose)]);
+    expect((await card('best', TODAY)).items).toEqual([
+      { productId: loose.product, name: 'Loose', unit: 'pcs', qty: '1', sales: '500.00', profit: null, unknownSales: '500.00' },
+      { productId: tea.product, name: 'Tea', unit: 'pcs', qty: '2', sales: '200.00', profit: '80.00', unknownSales: '0.00' },
+    ]);
+    expect((await card('categories', TODAY)).items).toEqual([{ categoryId: null, name: 'No category', sales: '700.00', profit: '80.00', unknownSales: '500.00' }]);
+    expect((await card('bills', TODAY)).items).toMatchObject([{ total: '700.00' }]);
+    // Archived since: it was sold all the same.
+    const before = (await card('best', TODAY)).items;
+    const [left] = await q('select sum(qty)::int::text as n from stock_batch where variant_id = $1', [tea.variant]);
+    const [reason] = await q('select id from stock_reason where shop_id = $1 limit 1', [k.shop.shopId]);
+    ok(await k.owner.post('/stock/out', { requestKey: randomUUID(), variantId: tea.variant, qty: left!.n, inPieces: false, reasonId: reason!.id, isLoss: false, notes: '' }, k.at()));
+    ok(await k.owner.del(`/products/${tea.product}`, k.at()), 204);
+    expect((await q('select archived_at is not null as gone from product where id = $1', [tea.product]))[0]).toEqual({ gone: true });
+    expect((await card('best', TODAY)).items.map((i: Body) => [i.name, i.sales])).toEqual(before.map((i: Body) => [i.name, i.sales]));
+  });
+});
+
+describe('an empty shop', () => {
+  it('answers every card with something true and nothing to do', async () => {
+    const got = Object.fromEntries(await Promise.all(CARDS.map(async (name) => [name, await card(name, TODAY)] as const)));
+    expect(got.figures).toMatchObject({ sales: '0.00', bills: 0, items: '0', before: null });
+    expect(got.figures.profit).toEqual({ profit: '0.00', knownSales: '0.00', cost: '0.00', unknownSales: '0.00', notFinal: '0.00' });
+    expect(got.earned).toMatchObject({ month: '2026-12', earned: '0.00', open: { monthOver: false, unpaidPeople: 0 } });
+    expect(got.attention).toEqual({ lines: [] });
+    expect(got.days.items).toEqual([{ from: '2026-12-28', to: '2026-12-28', sales: '0.00' }]);
+    expect([got.best.items, got.categories.items, got.bills.items]).toEqual([[], [], []]);
+    expect(got.money).toEqual({ drawers: [{ branchId: k.shop.branchId, branchName: 'Main', balance: null }], banks: expect.any(Array) });
+    expect(got.udhaar).toEqual({ customers: 0, owed: '0.00' });
+    expect(got.dues).toEqual({ suppliers: 0, owed: '0.00', overdue: '0.00', final: true });
+    expect(got.attendance).toEqual({ date: '2026-12-28', present: 0, half: 0, off: 0, holiday: 0, notMarked: 0 });
+  });
+});
+
+describe('what is now', () => {
+  it('shows each attention line for exactly one thing, only to who has its right', async () => {
+    await k.item('Low', { stock: '1', lowStockLevel: '5' });
+    await k.item('Old', { stock: '50', tracksExpiry: true, variant: { openingExpiry: '2026-12-30' } });
+    const [{ id: categoryId }] = (await q('select id from expense_category where shop_id = $1 limit 1', [k.shop.shopId])) as [{ id: string }];
+    await post('/expenses', { categoryId, costDate: '2026-12-01', amount: '10', gst: null, payee: '', payeeBillNo: '', note: '', months: null, pay: null });
+    const beans = await k.item('Beans', { stock: '50' });
+    const supplier = (await post('/suppliers', { name: 'S', contact: '', phone: '', gstin: '', stateCode: '', address: '', daysToPay: 0, note: '' })).id;
+    const purchase = (price: string | null) =>
+      post('/purchases', { kind: 'purchase', supplierId: supplier, billNo: '', billState: 'none', billDate: '2026-12-05', pricesWithGst: false, typedAnyway: true, lines: [{ variantId: beans.variant, qty: '1', inPieces: false, price }], note: '' });
+    await purchase(null);
+    await purchase('40');
+    await post('/people', { name: 'Ravi', branchId: k.shop.branchId, firstDay: '2026-12-01', rate: { kind: 'monthly', amount: '12000', daysOff: '0', holidaysPaid: true } });
+    await post('/cashbook/counts', { counted: '100', note: '', openedAt: new Date().toISOString() });
+    await q("update cash_count set created_at = now() - interval '2 days'");
+
+    const { lines } = await card('attention', TODAY);
+    const mine = { count: 1, branchId: k.shop.branchId, branchName: 'Main' };
+    expect(lines).toEqual([
+      { kind: 'low_stock', ...mine },
+      { kind: 'expiry', ...mine },
+      { kind: 'expenses_waiting', ...mine },
+      { kind: 'purchases_unpriced', ...mine },
+      { kind: 'attendance', ...mine },
+      { kind: 'drawer', ...mine },
+      { kind: 'supplier_overdue', count: 1, branchId: null, branchName: null },
+    ]);
+    const bare = await k.staff('bare', ['dashboard.view']);
+    expect(await card('attention', TODAY, bare)).toEqual({ lines: [] });
+    const stock = await k.staff('stock', ['dashboard.view', 'stock.view']);
+    expect((await card('attention', TODAY, stock)).lines.map((l: Body) => l.kind)).toEqual(['low_stock', 'expiry']);
+
+    const dues = await card('dues', TODAY);
+    expect(dues).toEqual({ suppliers: 1, owed: '40.00', overdue: '40.00', final: false });
+    expect(await card('attendance', TODAY)).toMatchObject({ notMarked: 1, present: 0 });
+    const money = await card('money', TODAY);
+    expect(money.drawers[0].balance).toBe(ok(await k.owner.get('/cashbook/drawer', k.at())).balance);
+  });
+
+  it('counts udhaar as the udhaar list does', async () => {
+    const tea = await k.item('Tea');
+    await k.make([k.line(tea)], { customer: k.person(), pay: { udhaar: '100' } });
+    const list = ok(await k.owner.get('/customers/owing?sort=amount&offset=0'));
+    expect(await card('udhaar', TODAY)).toEqual({ customers: list.total, owed: list.owed });
+    expect(list.owed).toBe('100.00');
+  });
+});
+
+describe('my cards', () => {
+  it('keeps each person their own, drops unknown names and puts new cards at the end', async () => {
+    const c = await k.staff('sita', ['dashboard.view']);
+    expect(ok(await c.get('/me')).dashboard).toBeNull();
+    const saved = ok(await c.put('/me/dashboard', { hidden: ['days', 'gone'], order: ['money', 'gone', 'figures', 'money'] }));
+    const rest = CARDS.filter((n) => n !== 'money' && n !== 'figures');
+    expect(saved).toEqual({ hidden: ['days'], order: ['money', 'figures', ...rest] });
+    expect(ok(await c.get('/me')).dashboard).toEqual(saved);
+    expect(ok(await k.owner.get('/me')).dashboard).toBeNull();
+    ok(await k.owner.put('/me/dashboard', { hidden: ['money'], order: [] }));
+    expect(ok(await c.get('/me')).dashboard).toEqual(saved);
+    const rows = await q('select user_id, dashboard from app_user where dashboard is not null order by user_id');
+    expect(rows.map((r) => [r.user_id, r.dashboard.hidden])).toEqual([['owner', ['money']], ['sita', ['days']]]);
+
+    await q(`update app_user set dashboard = '{"hidden":["old"],"order":["old","dues"]}' where user_id = 'sita'`);
+    expect(ok(await c.get('/me')).dashboard).toEqual({ hidden: [], order: ['dues', ...CARDS.filter((n) => n !== 'dues')] });
+    refused(await c.put('/me/dashboard', { hidden: [] }), 'VALIDATION');
+  });
+});
+
+describe('reading beside selling', () => {
+  it('runs two at a time for a shop, so that a bill always finds a place', async () => {
+    let end!: () => void;
+    const held = new Promise<void>((resolve) => (end = resolve));
+    let running = 0;
+    const reads = Array.from({ length: 11 }, () => readShop(k.shop.shopId, async () => { running++; await held; }));
+    const tea = await k.item('Tea');
+    await k.make([k.line(tea)]);
+    expect(running).toBe(2);
+    end();
+    await Promise.all(reads);
+    expect(running).toBe(11);
+  });
+});

@@ -363,3 +363,67 @@ describe('after the final review', () => {
     expect(await q("select 1 from activity_log where type = 'expense'")).toEqual([]);
   });
 });
+
+describe('spread over months, and whether its GST is claimed', () => {
+  const months = (e: Body, o: Body, who = k.owner) => who.patch(`/expenses/${e.id}/months`, { version: e.version, ...o }, k.at());
+  const lastLog = async () => (await q("select notes from activity_log where type = 'expense' order by created_at desc limit 1"))[0]?.notes;
+
+  it('refuses months other than a whole number from 2 to 120, when recording and later', async () => {
+    const e = await record();
+    for (const n of [1, 0, 121, 2.5]) {
+      refused(await k.owner.post('/expenses', await form('50', { months: n }), k.at()), 'VALIDATION');
+      refused(await months(e, { months: n }), 'VALIDATION');
+    }
+    expect((await record({ months: 2 })).months).toBe(2);
+    expect((await record({ months: 120 })).months).toBe(120);
+    expect(e.months).toBeNull();
+  });
+
+  it.each(['waiting', 'paid'])('sets, changes and removes them on a %s expense, logged, the cash book unchanged', async (state) => {
+    const e = await record(state === 'paid' ? { pay: await paid('50') } : {});
+    const lines = await linesOf(e);
+    const set = ok(await months(e, { months: 12 }));
+    expect([set.months, set.version, set.state]).toEqual([12, 2, state]);
+    expect(await lastLog()).toBe(`Spread expense ${e.number} over 12 months.`);
+    refused(await months(e, { months: 6 }), 'EXPENSE_CHANGED');
+    const changed = ok(await months(set, { months: 6 }));
+    expect(await lastLog()).toBe(`Changed expense ${e.number} from over 12 months to over 6 months.`);
+    expect(ok(await months(changed, { months: 6 })).version).toBe(changed.version);
+    const none = ok(await months(changed, { months: null }));
+    expect(none.months).toBeNull();
+    expect(await lastLog()).toBe(`Stopped spreading expense ${e.number} over 6 months.`);
+    expect(await linesOf(e)).toEqual(lines);
+  });
+
+  it('needs expense.pay, and takes none for a refused or cancelled one', async () => {
+    const e = await record({}, cashier);
+    refused(await months(e, { months: 3 }, cashier), 'FORBIDDEN');
+    refused(await months(e, { months: 3 }, clerk), 'FORBIDDEN');
+    // Not through the recorder's own change either.
+    refused(await patch(e, { months: 3 }, cashier), 'VALIDATION');
+    refused(await months(ok(await send(e, 'refuse')), { months: 3 }), 'VALIDATION');
+    const off = ok(await send(await record({ pay: await paid('50') }), 'cancel'));
+    refused(await months(off, { months: 3 }), 'VALIDATION');
+  });
+
+  it('remembers whether the branch charged GST when the expense was saved, its amount or GST too', async () => {
+    const claimed = async (e: Body) => (await q('select gst_claimed from expense where id = $1', [e.id]))[0]!.gst_claimed;
+    const branchGst = (gstin: string | null, scheme = 'regular') =>
+      q("update branch set gstin = $1, gst_state_code = $2, gst_scheme = $3 where id = $4", [gstin, gstin ? '27' : null, scheme, main()]);
+    await branchGst(null);
+    const plain = await record({ gst: '5' });
+    expect(await claimed(plain)).toBe(false);
+    await branchGst('27AAAAA0000A1Z5');
+    const taxed = await record({ gst: '5' });
+    expect(await claimed(taxed)).toBe(true);
+    // Words only: as it was. The amount or the GST: as the branch is now.
+    const worded = ok(await patch(plain, { note: 'x' }));
+    expect(await claimed(worded)).toBe(false);
+    ok(await patch(worded, { gst: '6' }));
+    expect(await claimed(plain)).toBe(true);
+    await branchGst('27AAAAA0000A1Z5', 'composition');
+    expect(await claimed(await record({ gst: '5' }))).toBe(false);
+    ok(await patch(taxed, { amount: '60' }));
+    expect(await claimed(taxed)).toBe(false);
+  });
+});

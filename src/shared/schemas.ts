@@ -207,6 +207,7 @@ export const meResponse = z.object({
   shop: shopResponse,
   branches: z.array(z.object({ id: z.uuid(), name: z.string(), code: z.string(), isOpen: z.boolean() })),
   ownPay: z.boolean(), // whether "My attendance and pay" is there for them
+  dashboard: z.object({ hidden: z.array(z.string()), order: z.array(z.string()) }).nullable(), // their cards, see cardPrefs; null: as they come
 });
 
 export const branchRow = z.object({

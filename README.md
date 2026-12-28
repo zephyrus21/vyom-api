@@ -210,7 +210,34 @@ Then, the Owner, or someone given these rights:
 
 **Don't enter the same pay twice.** Paying someone in Staff writes the cash book line by itself. The expense category "Salaries and wages" stays for shops that don't use this part.
 
-Not covered: hourly pay, shifts and clocking in, yearly leave balances, PF, ESI and tax worked out by Vyom (enter them as deductions), exports and dashboards.
+Not covered: hourly pay, shifts and clocking in, yearly leave balances, PF, ESI and tax worked out by Vyom (enter them as deductions).
+
+### Updating to part 5a: profit, dashboard and reports
+
+Part 5a adds the Dashboard, the Reports with Excel files, the GST set for the accountant and the activity log (Settings, Activity). Its migration is `0024`, which follows `0023`. The same steps apply: stop the API and the UI, **back up the database first**, run `pnpm db:migrate`, start the new API, then build and start the new UI. The new API doesn't work on a database without `0024`.
+
+The update changes no stored amount. It notes on each expense whether its branch charges GST now, and gives the log entries about pay a kind of their own, so that only people who may see pay read them.
+
+Then, the Owner:
+
+- checks what everyone holds, in Settings, Logins and roles. Rights to the dashboard, profit, reports, Excel files and the activity log that people already have count from now on. A ready-made Manager can open the sales, stock, customer, supplier, cash book and GST reports, download them and read the log, but doesn't see the Dashboard or profit;
+- knows what some rights give away. Who sees profit, or what is owed to suppliers, can work out cost prices. Who sees the cash book or its reports sees what staff were paid from the drawer, without a name;
+- sets "Covers __ months" on expenses such as insurance, so that their cost is spread;
+- asks the accountant the questions below.
+
+A figure of a past month can change: when a bill is cancelled, a purchase price is corrected, or a supplier doesn't give back all that returned goods were worth.
+
+**What to ask the accountant** about the GST set (Reports, GST):
+
+1. Are the layout of the eleven sheets and the limit of 1,00,000 right?
+2. Which GST on purchases and expenses can be claimed? In a branch that charges GST, Vyom doesn't count the GST typed on an expense as a cost.
+3. Sales above the limit to another state, to customers without a GSTIN, are in the grouped rows and also one by one. Should they be in one place only?
+4. Purchases and expenses go by the GSTIN the branch has today, also from before it had one. Do those count? Do purchases without a bill, or from a supplier without a GSTIN?
+5. Goods returned to a supplier are listed at their full worth, also when they were replaced or less was given back. Is that right?
+6. A purchase cancelled, or a supplier return undone, after its month disappears from that month. Is that acceptable?
+7. Does a customer's return after 30 November of the following year still lower the tax? Vyom takes it off.
+
+Not covered: files for the GST portal, budgets, reports by email, consumables and assets.
 
 ## Shop settings and limits
 

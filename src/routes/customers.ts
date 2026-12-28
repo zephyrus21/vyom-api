@@ -61,7 +61,7 @@ const unreversed = (entries: Entry[], e: Entry): bigint =>
   entries.reduce((s, r) => (r.reverses === e.id ? s + r.amount : s), e.amount);
 
 // Each live customer of the shop with balance, spend and visits. Bills count only while not cancelled.
-const customerStats = (shopId: string): SQL => sql`
+export const customerStats = (shopId: string): SQL => sql`
   select c.id, c.name, c.phone, c.gstin, c.state_code, c.address, c.note, c.credit_limit::text as credit_limit, c.version,
     c.birthday, c.anniversary,
     c.birthday_set_on::text as birthday_set_on, c.anniversary_set_on::text as anniversary_set_on, coalesce(pt.points, 0)::int as points, coalesce(e.balance, 0.00) as balance, coalesce(b.spend, 0.00) - coalesce(x.value, 0.00) as spend, coalesce(b.visits, 0)::int as visits, b.last_visit

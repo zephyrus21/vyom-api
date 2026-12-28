@@ -326,6 +326,12 @@ export const AVAILABLE_PERMISSIONS: PermissionKey[] = [
   "salary.pay",
   "advance.view",
   "advance.approve",
+  "dashboard.view",
+  "dashboard.profit",
+  "reports.view",
+  "reports.export",
+  "suppliers.reports",
+  "cashbook.reports",
 ];
 
 export type PresetRole = "Admin" | "Manager" | "Cashier" | "Storekeeper";

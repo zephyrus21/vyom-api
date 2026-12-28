@@ -100,6 +100,7 @@ export const appUser = pgTable(
     mustChangePassword: boolean('must_change_password').notNull().default(false),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     archivedBy: uuid('archived_by'),
+    dashboard: jsonb('dashboard').$type<{ hidden: string[]; order: string[] }>(), // their cards; null: as they come
     createdAt: now(),
   },
   (t) => [
@@ -1076,6 +1077,8 @@ export const expense = pgTable(
     paidDate: date('paid_date', { mode: 'string' }),
     amount: money('amount').notNull(),
     gst: money('gst'), // inside the amount
+    months: integer('months'), // spread over this many; null: the month of cost_date only
+    gstClaimed: boolean('gst_claimed').notNull().default(false), // the branch charged GST when this was saved
     payee: text('payee').notNull().default(''),
     payeeBillNo: text('payee_bill_no').notNull().default(''),
     note: text('note').notNull().default(''),
@@ -1098,6 +1101,7 @@ export const expense = pgTable(
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
     foreignKey({ columns: [t.shopId, t.categoryId], foreignColumns: [expenseCategory.shopId, expenseCategory.id] }),
     check('expense_state_check', sql`${t.state} in ('waiting', 'paid', 'refused', 'cancelled')`),
+    check('expense_months_check', sql`${t.months} between 2 and 120`),
     check('expense_money_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric and ${t.gst} >= 0 and ${t.gst} < ${t.amount}`),
   ],
 );

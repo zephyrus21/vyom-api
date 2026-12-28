@@ -69,6 +69,7 @@ export const ERROR_STATUS = {
   RATE_LIMITED: 429,
   INTERNAL: 500,
   BUSY: 503,
+  REPORT_TOO_LONG: 400,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
@@ -141,6 +142,7 @@ export const ERROR_MESSAGES: Record<ErrorCode, string> = {
   RATE_LIMITED: "Too many attempts. Please wait a few minutes and try again.",
   INTERNAL: "Something went wrong. Please try again.",
   BUSY: "Vyom is busy right now. Please try again in a moment.",
+  REPORT_TOO_LONG: "This is more than 50,000 rows, the most one file can hold. Where you can, choose fewer days or one branch.",
 };
 
 // Carries a stable code. Routes and the guard throw it; the app's error handler turns it into the standard body.

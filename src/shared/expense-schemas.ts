@@ -15,6 +15,8 @@ export const MAX_EXPENSE_PHOTOS = 3;
 
 const upTo = (max: number, what: string) => z.string().trim().max(max, `Use up to ${max} characters for the ${what}.`);
 const reason = upTo(200, "reason").min(1, "Say why.");
+export const MONTHS_PROBLEM = "Enter a number of months from 2 to 120.";
+export const spreadMonths = z.int(MONTHS_PROBLEM).min(2, MONTHS_PROBLEM).max(120, MONTHS_PROBLEM);
 
 // ─── Requests ───────────────────────────────────────────────────────────────
 
@@ -55,6 +57,8 @@ export const expenseBody = z.strictObject({
   payee: fields.payee.default(""),
   payeeBillNo: fields.payeeBillNo.default(""),
   note: fields.note.default(""),
+  // Spread over this many months from that of the cost; null: not spread. Changed later only by its own route.
+  months: spreadMonths.nullable().default(null),
   // null: record it and leave it waiting.
   pay: expensePayment.nullable(),
 });
@@ -63,6 +67,9 @@ export type ExpenseBody = z.infer<typeof expenseBody>;
 // Only the fields sent are changed. On a paid expense the amount and the day can't change.
 export const expensePatchBody = z.strictObject({ version: z.int().min(1), ...fields }).partial().required({ version: true });
 export type ExpensePatchBody = z.infer<typeof expensePatchBody>;
+
+export const expenseMonthsBody = z.strictObject({ version: z.int().min(1), months: spreadMonths.nullable() });
+export type ExpenseMonthsBody = z.infer<typeof expenseMonthsBody>;
 
 // pay is null for an expense whose cash was already taken from the drawer, and only for that one.
 export const expensePayBody = z.strictObject({ requestKey: requestId, version: z.int().min(1), pay: expensePayment.nullable() });
@@ -112,6 +119,7 @@ const expenseRow = z.object({
 export const expenseDetail = expenseRow.extend({
   branchName: z.string(),
   gst: z.string().nullable(),
+  months: z.int().nullable(), // spread over this many; null: not spread
   reason: z.string(), // of a refusal or cancellation
   decidedBy: z.string().nullable(), // who paid, refused or cancelled it
   at: z.string(), // when it was recorded

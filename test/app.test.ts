@@ -475,7 +475,7 @@ describe('database pools', () => {
 describe('audit helpers', () => {
   it('logActivity inserts inside the given transaction and disappears with it', async () => {
     const { shopId, branchId, ownerId } = await seedShop('audit-shop');
-    const entry = { shopId, branchId, actor: ownerId, type: 'branch.created', notes: 'Main' };
+    const entry = { shopId, branchId, actor: ownerId, type: 'branch' as const, notes: 'Main' };
 
     await expect(
       withShop(shopId, async (tx) => {
@@ -488,7 +488,7 @@ describe('audit helpers', () => {
     await withShop(shopId, (tx) => logActivity(tx, entry));
     const rows = await withShop(shopId, (tx) => tx.select().from(activityLog));
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ type: 'branch.created', notes: 'Main', actor: ownerId });
+    expect(rows[0]).toMatchObject({ type: 'branch', notes: 'Main', actor: ownerId });
   });
 
   it('logPlatform inserts inside the given transaction and disappears with it', async () => {

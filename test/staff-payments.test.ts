@@ -103,7 +103,7 @@ describe('paying', () => {
     refused(await undo(p, { cashBack: 'now' }), 'VALIDATION');
     expect(await figures()).toEqual(['100.00', '0.00']);
     expect((await linesOf(p)).slice(2)).toEqual([['staff_pay_undone', '50.00', 'drawer'], ['staff_pay_undone', '30.00', 'bank']]);
-    const log = (await q("select notes from activity_log where type = 'staff' and notes like 'Undid%'"))[0]!.notes as string;
+    const log = (await q("select notes from activity_log where type = 'pay' and notes like 'Undid%'"))[0]!.notes as string;
     expect(log).toContain('Ravi Kumar');
     expect(log).not.toMatch(/80|50|30|SP/);
   });
@@ -214,7 +214,7 @@ describe('advances', () => {
     ok(await undo(a));
     expect(await figures()).toEqual(['0.00', '0.00']);
     expect((await entries()).map((e) => e[0])).toEqual(['advance', 'back', 'let_go', 'let_go_undone', 'back_undone', 'advance_undone']);
-    const notes = (await q("select notes from activity_log where type = 'staff' and notes not like 'Added%'")).map((r) => r.notes).join(' ');
+    const notes = (await q("select notes from activity_log where type = 'pay'")).map((r) => r.notes).join(' ');
     expect(notes).toContain('Ravi Kumar');
     expect(notes).not.toMatch(/500|300|200/);
   });
