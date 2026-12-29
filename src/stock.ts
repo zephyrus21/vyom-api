@@ -275,10 +275,12 @@ export async function writeShort(tx: Tx, t: StockTarget, v: LockedVariant, s: Sh
   await tx.update(stock).set({ shortQty: formatQty(s.packs), shortLoose: formatQty(s.loose) }).where(stockRow(t, v));
 }
 
-// What a loss keeps: the figure of one pack or unit, cost or, without one, price. Its worth is worked out from the
+// What a loss keeps: the figure of one pack or unit, cost or, without one, price. What is for own use has no price that
+// counts, so without a cost its worth is unknown. Its worth is worked out from the
 // deliveries whenever it is shown (deliveries.ts). Refused where that could never be written out: numeric(20,2) holds at
 // most 10^20 paise.
-function lossEach(v: LockedVariant, qty: bigint, inPieces: boolean): string {
+function lossEach(v: LockedVariant, qty: bigint, inPieces: boolean): string | null {
+  if (v.ownUse && v.costPrice === null) return null;
   const figure = v.costPrice ?? v.price;
   const paise = inPieces ? divideRound(figure * qty, v.packSize!) : lineValue(figure, qty);
   if (paise >= 10n ** 20n) throw new AppError('VALIDATION', 'That loss is too large to record. Enter a smaller amount.');

@@ -34,5 +34,5 @@ export function seesProduct(who: Access): SQL {
 }
 
 export function refuseSale(name: string, ownUse: boolean): void {
-  if (ownUse) throw new AppError('VALIDATION', `${name} is for own use and can't be sold.`);
+  if (ownUse) throw new AppError('VALIDATION', `${name} is for own use and can't be sold.`, { ownUse: true });
 }

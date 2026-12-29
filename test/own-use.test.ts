@@ -73,7 +73,8 @@ describe('billing', () => {
   it('never offers, scans or sells it', async () => {
     expect(await names(k.owner, '/billing/products?offset=0')).toEqual(['Soap']);
     expect(await names(k.owner, '/billing/products?offset=0&search=ROLL1')).toEqual([]);
-    expect(refused(await get(k.owner, '/billing/scan?barcode=ROLL1'), 'VALIDATION').message).toBe(CANT_SELL);
+    const scan = refused(await get(k.owner, '/billing/scan?barcode=ROLL1'), 'VALIDATION');
+    expect(scan).toMatchObject({ message: CANT_SELL, details: { ownUse: true } }); // Billing shows this text by that mark
     expect(ok(await get(k.owner, '/billing/scan?barcode=SOAP1')).variantId).toBe(soap.variant);
     const r = await k.owner.post('/bills', k.billBody([k.line(soap), k.line(roll)]), k.at());
     expect(refused(r, 'VALIDATION').message).toBe(CANT_SELL);

@@ -6,7 +6,7 @@ import { stock, stockMovement } from './db/schema.ts';
 import { arrive, baseOf, comeIn, countedAsNow, refuseRecounted, writeUses } from './deliveries.ts';
 import { divideRound, formatQty, parseQty } from './shared/decimal.ts';
 import { AppError } from './shared/errors.ts';
-import { applyBatches, checkAmount, min, readBatches, recordNow, take, today, usedFrom, useStock, type LockedVariant, type StockTarget } from './stock.ts';
+import { applyBatches, checkAmount, clearShortage, min, readBatches, recordNow, take, today, usedFrom, useStock, type LockedVariant, type StockTarget } from './stock.ts';
 
 /** Packs (or units) and loose pieces, in thousandths. */
 export type Amount = { packs: bigint; loose: bigint };
@@ -151,11 +151,14 @@ async function holdAsPacks(tx: Tx, t: StockTarget, v: LockedVariant, packs: bigi
  */
 export async function countStock(tx: Tx, t: StockTarget, v: LockedVariant, o: { seen: Amount; found: Amount }): Promise<'saved' | 'same' | 'changed'> {
   if (!v.countsStock) throw new AppError('VALIDATION', "Stock isn't counted for this product.");
-  if (o.found.packs > 0n) checkAmount(v, o.found.packs, false);
-  if (o.found.loose > 0n) checkAmount(v, o.found.loose, true);
   const batches = await readBatches(tx, t, v);
   const now = { packs: batches.reduce((n, b) => n + b.packs, 0n), loose: batches.reduce((n, b) => n + b.loose, 0n) };
   if (now.packs !== o.seen.packs || now.loose !== o.seen.loose) return 'changed';
+  // After the line is known to stand: what was typed for another unit must not refuse the whole count.
+  if (o.found.packs > 0n) checkAmount(v, o.found.packs, false);
+  if (o.found.loose > 0n) checkAmount(v, o.found.loose, true);
+  // Sales can wait for stock again (their purchase cancelled or lowered). What is found would go to them first.
+  await clearShortage(tx, t, v, 'Corrected by a count');
 
   // Every counted line is noted, also one that agrees. The time is taken before this count writes, so that what it uses up
   // comes after it, and counting again can put that back.

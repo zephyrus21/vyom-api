@@ -237,13 +237,13 @@ A figure of a past month can change: when a bill is cancelled, a purchase price 
 6. A purchase cancelled, or a supplier return undone, after its month disappears from that month. Is that acceptable?
 7. Does a customer's return after 30 November of the following year still lower the tax? Vyom takes it off.
 
-Not covered: files for the GST portal, budgets, reports by email, consumables and assets.
+Not covered: files for the GST portal, budgets and reports by email.
 
 ### Updating to part 5b: consumables and assets
 
 Part 5b adds **Consumables** (products marked "For own use, not for sale") and **Assets** (the things the shop keeps). Its migrations are `0025` and `0026`, which follow `0024`.
 
-In this order:
+The shop can't be used from step 1 until step 5 is done. The migration itself is short: about 1 second on a developer's machine with 164,000 test bills. If a step fails, or to go back, see "Updating an installation" above. In this order:
 
 1. Stop the running API and the running UI. Before that, note last month's figures on the Dashboard, to compare afterwards.
 2. **Back up the database**:
@@ -258,17 +258,17 @@ In this order:
 
 To check that it worked: the health check answers `{"status":"ok"}`, the menu has **Consumables** and **Assets** (on a phone, under More), and earlier months show the figures you noted.
 
-What the update does to data you already have: the ready-made reason **Used in the shop** becomes a use, if it still has that name and isn't a loss. **From now on, stock taken out with it lowers profit** and can be put back. What was taken out before the update stays as it was. A renamed one stays not counted; to change that, edit it in Settings, Lists, and choose Used in the shop. The shop also gets a list of asset categories. No stored amount changes.
+What the update does to data you already have: the ready-made reason **Used in the shop** becomes a use, if it still has that name and isn't a loss. **From now on, stock taken out with it lowers profit** and can be put back. What was taken out before the update stays as it was. A renamed one stays not counted; to change that, edit it in Settings, Products, under the reasons, and choose Used in the shop. The shop also gets a list of asset categories. No stored amount changes.
 
 Then, the Owner:
 
 - checks what everyone holds, in Settings, Logins and roles. Consumables and assets rights that people already have count from now on: a ready-made Admin gets all of them, a Manager all but removing, and a Storekeeper can see assets, and see, use, put back and count consumables. Nobody gains or loses a right by the update;
-- knows that someone who may see Stock but not Consumables **doesn't see a product once it is marked for own use**. For such products the Consumables rights replace the Stock and Items rights everywhere, also in reports, on the Dashboard and in the activity log;
+- knows that someone who may see Stock but not Consumables **doesn't see a product once it is marked for own use**. For such products the Consumables rights replace the Stock and Items rights, also in reports, on the Dashboard and in the activity log. One exception: a saved purchase names all its lines to whoever may open it;
 - asks the accountant: a shop with a GSTIN may owe GST when it sells an asset. Vyom makes no tax invoice for it. How should it be billed and declared? The GST set has a new sheet, "Assets sold".
 
-**A count typed wrong.** On the same day, count again with the right number. From the next day on, a count that was too low is still put right by counting again. A count that was too high is different: counting again books the difference as used, which lowers profit although those goods never existed. Open the item, **Put back** that use, then **Take out** the same amount with a reason that isn't counted, such as Correction.
+**A count typed wrong.** On the same day, count again with the right number, in one step: lowering it a second time books the rest as used. From the next day on, a count that was too low is still put right by counting again. A count that was too high is different: counting again books the difference as used, which lowers profit although those goods never existed. Open the item, **Put back** that use, then **Take out** the same amount with a reason that isn't counted, such as Correction. If the wrong count had only put earlier uses back (the item's History shows them as Put back), leave that: the new use replaces them.
 
-**Assets.** To sell one, or to record a repair or service or its cost, switch to the branch the asset is in. A purchase of assets can be cancelled like a purchase of goods, but not while one of its assets is with a person, away for repair or sold. An asset with no history, repair or file is then removed; any other is kept as gone, "purchase cancelled". What was already paid stays on the supplier's account.
+**Assets.** Selling one, or recording a repair or service or its cost, always counts for the branch the asset is in, also when another is chosen; cash goes into or comes out of that branch's drawer. A purchase of assets can be cancelled like a purchase of goods, but not while one of its assets is with a person, away for repair or sold. An asset with no history, repair or file is then removed; any other is kept as gone, "purchase cancelled". What was already paid stays on the supplier's account.
 
 Not covered: yearly depreciation, interest and EMI plans, recipes or raw materials, requests for supplies, and bringing in assets from a file.
 

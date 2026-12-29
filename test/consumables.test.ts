@@ -537,6 +537,132 @@ describe('a count', () => {
   });
 });
 
+describe('waste with no known cost', () => {
+  const reason = async (name: string) => (await q('select id from stock_reason where name = $1', [name]))[0]!.id as string;
+  const damage = async (i: Item, qty: string) =>
+    ok(await k.owner.post('/stock/out', { requestKey: randomUUID(), variantId: i.variant, qty, inPieces: false, reasonId: await reason('Damaged'), isLoss: true, notes: '' }, k.at()));
+  const ownUse = async (i: Item) => {
+    const p = ok(await k.owner.get(`/products/${i.product}`, k.at()));
+    const variants = [{ id: i.variant, optionValues: [], price: i.price, piecePrice: null, barcode: '' }];
+    ok(await k.owner.put(`/products/${i.product}`, { ...i.body, ownUse: true, version: p.version, variants }, k.at()), 204);
+  };
+
+  it('is never worth nothing, nor the selling price it once had', async () => {
+    const bags = await own('Bags', { variant: {} });
+    await stockIn(bags, '10');
+    const sold = await k.item('Jute bag', { price: '50', stock: '10' });
+    await ownUse(sold);
+    const soap = await k.item('Soap', { price: '100' });
+    await damage(bags, '4');
+    await damage(sold, '4');
+    await damage(soap, '1');
+    const [batch] = await q('select id, version from stock_batch where variant_id = $1', [sold.variant]);
+    ok(await k.owner.post(`/stock/batches/${batch!.id}/write-off`, { version: batch!.version }, k.at()), 204);
+
+    expect((await q('select loss_each::text as each from stock_movement where is_loss order by created_at')).map((m) => m.each)).toEqual([null, null, '100.00', null]);
+    const month = todayIn('Asia/Kolkata').slice(0, 7);
+    const earned = (await withShop(k.shop.shopId, (tx) => reallyEarned(tx, k.shop.shopId, [k.shop.branchId], { from: month, to: month }))).get(`${month}|${k.shop.branchId}`)!;
+    expect([earned.losses.stock, earned.open.lossesWithoutCost]).toEqual([10000n, 3]);
+    const history = ok(await k.owner.get(`/products/${bags.product}/history`, k.at())).items as Body[];
+    expect(history.filter((m) => m.isLoss).map((m) => m.lossValue ?? null)).toEqual([null]);
+    const today = day(0);
+    const [report] = ok(await k.owner.get(`/reports/stock-losses?from=${today}&to=${today}&branch=${k.shop.branchId}`, k.at())).tables;
+    expect(report.total.at(-1)).toBe('100.00');
+  });
+});
+
+describe('a count while sales wait for stock again', () => {
+  const buy = async (i: Item, qty: string) => {
+    const supplierId = ok(await k.owner.post('/suppliers', { requestKey: randomUUID(), name: `Sharma ${i.variant}`, daysToPay: 10 }, k.at()), 201).id;
+    const lines = [{ variantId: i.variant, qty, price: '20' }];
+    return ok(await k.owner.post('/purchases', { requestKey: randomUUID(), kind: 'purchase', supplierId, billState: 'later', billDate: day(0), lines }, k.at()), 201);
+  };
+  const cancel = async (p: Body) => ok(await k.owner.post(`/purchases/${p.id}/cancel`, { requestKey: randomUUID(), reason: 'Wrong entry', version: p.version }, k.at()));
+  const lower = async (p: Body, qty: string) => {
+    const l = p.lines[0];
+    const lines = [{ lineNo: l.lineNo, variantId: l.variantId, qty, inPieces: false, price: l.price, gstRate: l.gstRate, expiryDate: null }];
+    const { discount, charges, typedTotal } = p.amounts;
+    const body = { requestKey: randomUUID(), version: p.version, kind: p.kind, supplierId: p.supplierId, billState: p.billState, billNo: p.billNo, billDate: p.billDate, pricesWithGst: p.pricesWithGst, discount, charges, typedTotal, note: p.note, lines };
+    ok(await k.owner.put(`/purchases/${p.id}`, body, k.at()));
+  };
+  /** Sold 5 short, bought 10, marked for own use. */
+  const settled = async (name: string) => {
+    const i = await k.item(name, { stock: null, variant: { costPrice: '20' } });
+    await k.make([k.line(i, { qty: '5' })]);
+    const p = await buy(i, '10');
+    const got = ok(await k.owner.get(`/products/${i.product}`, k.at()));
+    const variants = [{ id: i.variant, optionValues: [], price: i.price, piecePrice: null, barcode: '', costPrice: '20' }];
+    ok(await k.owner.put(`/products/${i.product}`, { ...i.body, ownUse: true, version: got.version, variants }, k.at()), 204);
+    return { item: i, purchase: p };
+  };
+  const short = async (i: Item) => (await q('select short_qty::float as n from stock where variant_id = $1', [i.variant]))[0]!.n;
+  const held = async (i: Item) => (await piles(i)).reduce((n, p) => n + p[0], 0);
+  /** What the sale's cost is made of, row by row. */
+  const sale = async (i: Item) =>
+    (await q('select place, qty::float as qty from delivery_use where variant_id = $1 and bill_id is not null order by seq', [i.variant])).map((u) => [u.place, u.qty]);
+  const earned = async () => {
+    const month = todayIn('Asia/Kolkata').slice(0, 7);
+    const e = (await withShop(k.shop.shopId, (tx) => reallyEarned(tx, k.shop.shopId, [k.shop.branchId], { from: month, to: month }))).get(`${month}|${k.shop.branchId}`)!;
+    return { earned: e.earned, used: e.used, losses: e.losses.stock, notCounted: e.notCounted };
+  };
+  const minus = (a: Awaited<ReturnType<typeof earned>>, b: typeof a) => [a.earned - b.earned, a.used - b.used, a.losses - b.losses, a.notCounted - b.notCounted];
+
+  it('stores what was counted, and clears the shortage as "Correct the count" does', async () => {
+    const [counted, byHand] = [await settled('Cups'), await settled('Plates')];
+    await cancel(counted.purchase);
+    await cancel(byHand.purchase);
+    expect([await short(counted.item), await held(counted.item)]).toEqual([5, 0]);
+
+    const before = await earned();
+    ok(await k.owner.post('/stock/shortage/clear', { requestKey: randomUUID(), variantId: byHand.item.variant, seen: { packs: '5', loose: '0' }, notes: '' }, k.at()));
+    const between = await earned();
+    const body = { requestKey: randomUUID(), lines: [line(counted.item, ['0'], ['8'])] };
+    expect(ok(await k.owner.post('/consumables/count', body, k.at())).lines[0].state).toBe('saved');
+
+    expect([await short(counted.item), await held(counted.item)]).toEqual([0, 8]);
+    expect(minus(await earned(), between)).toEqual(minus(between, before));
+    expect(await sale(counted.item)).toEqual(await sale(byHand.item));
+    const done = await moves(counted.item);
+    ok(await k.owner.post('/consumables/count', body, k.at()));
+    expect(await moves(counted.item)).toEqual(done);
+    expect(await held(counted.item)).toBe(8);
+  });
+
+  it('does so after a purchase was lowered, too', async () => {
+    const { item, purchase } = await settled('Cups');
+    await lower(purchase, '3');
+    expect([await short(item), await held(item)]).toEqual([2, 0]);
+    expect(await count([line(item, ['0'], ['8'])])).toEqual(['saved']);
+    expect([await short(item), await held(item)]).toEqual([0, 8]);
+  });
+
+  it('clears the shortage when it agrees with the 0 shown, and not when the line changed', async () => {
+    const { item, purchase } = await settled('Cups');
+    await cancel(purchase);
+    const done = await moves(item);
+    expect(await count([line(item, ['1'], ['0'])])).toEqual(['changed']);
+    expect([await short(item), await moves(item)]).toEqual([5, done]);
+    expect(await count([line(item, ['0'], ['0'])])).toEqual(['same']);
+    expect([await short(item), await held(item)]).toEqual([0, 0]);
+    expect((await moves(item)).at(-1)).toEqual(['count', 5, false, false]);
+  });
+});
+
+describe('a count of a product whose unit changed meanwhile', () => {
+  it('answers changed for that line, and saves the others', async () => {
+    const thread = await own('Thread', { unitId: (await q("select id from unit where shop_id = $1 and name = 'kg'", [k.shop.shopId]))[0]!.id });
+    await stockIn(thread, '1.5');
+    await stockIn(roll, '2');
+    const lines = [line(thread, ['1.5'], ['1.2']), line(roll, ['2'], ['1'])];
+    // Taken out, then counted in pieces of another unit, while the count was open.
+    ok(await use(thread, '1.5'));
+    const p = ok(await k.owner.get(`/products/${thread.product}`, k.at()));
+    const variants = [{ id: thread.variant, optionValues: [], price: thread.price, piecePrice: null, barcode: '' }];
+    ok(await k.owner.put(`/products/${thread.product}`, { ...thread.body, unitId: k.pcs, version: p.version, variants }, k.at()), 204);
+    expect(await count(lines)).toEqual(['changed', 'saved']);
+  });
+});
+
 describe('goods for sale', () => {
   let soap: Item;
   const reason = async (name: string) => (await q('select id from stock_reason where name = $1', [name]))[0]!.id as string;
