@@ -218,7 +218,7 @@ describe('an empty shop', () => {
     expect(got.figures).toMatchObject({ sales: '0.00', bills: 0, items: '0', before: null });
     expect(got.figures.profit).toEqual({ profit: '0.00', knownSales: '0.00', cost: '0.00', unknownSales: '0.00', notFinal: '0.00' });
     expect(got.earned).toMatchObject({ month: '2026-12', earned: '0.00', open: { monthOver: false, unpaidPeople: 0 } });
-    expect(got.attention).toEqual({ lines: [] });
+    expect(got.attention).toEqual({ lines: [], owing: null });
     expect(got.days.items).toEqual([{ from: '2026-12-28', to: '2026-12-28', sales: '0.00', before: '0.00' }]);
     expect([got.best.items, got.categories.items, got.bills.items]).toEqual([[], [], []]);
     expect(got.money).toEqual({ drawers: [{ branchId: k.shop.branchId, branchName: 'Main', balance: null }], banks: expect.any(Array) });
@@ -247,13 +247,13 @@ describe('what is now', () => {
     const { lines } = await card('attention', TODAY);
     const mine = { count: 1, branchId: k.shop.branchId, branchName: 'Main' };
     expect(lines).toEqual([
-      { kind: 'low_stock', ...mine },
+      { kind: 'low_stock', ...mine, names: ['Low'] },
       { kind: 'expiry', ...mine },
       { kind: 'expenses_waiting', ...mine },
       { kind: 'purchases_unpriced', ...mine },
       { kind: 'attendance', ...mine },
-      { kind: 'drawer', ...mine },
-      { kind: 'supplier_overdue', count: 1, branchId: null, branchName: null },
+      { kind: 'drawer', ...mine, amount: '100.00' },
+      { kind: 'supplier_overdue', count: 1, branchId: null, branchName: null, amount: '40.00' },
     ]);
     const bare = await k.staff('bare', ['dashboard.view']);
     expect(await card('attention', TODAY, bare)).toEqual({ lines: [] });
@@ -342,7 +342,7 @@ describe('consumables', () => {
     refused(await none.get(`/dashboard/consumables${TODAY}`), 'FORBIDDEN');
     // Needs attention is about goods for sale only: the card counts the rest.
     expect((await card('attention', TODAY)).lines.filter((l: Body) => ['low_stock', 'expiry'].includes(l.kind))).toEqual([
-      { kind: 'low_stock', count: 1, branchId: k.shop.branchId, branchName: 'Main' },
+      { kind: 'low_stock', count: 1, branchId: k.shop.branchId, branchName: 'Main', names: ['Low soap'] },
     ]);
     // Consumables have lines of their own, which whoever sees only them gets.
     const only = await k.staff('only', ['dashboard.view', 'consumables.view']);
@@ -421,5 +421,135 @@ describe('assets that need attention', () => {
     const none = await k.staff('noassets', without('assets.view'));
     expect(await linesOf(KINDS, none)).toEqual([]);
     refused(await none.get(`/dashboard/assets${TODAY}`), 'FORBIDDEN');
+  });
+});
+
+// A bill or return as if made on this day at this time, where the shop is.
+const made = (table: 'bill' | 'bill_return', id: string, onDay: string, time: string, zone = 'Asia/Kolkata') =>
+  q(`update ${table} set ${table === 'bill' ? 'bill_date' : 'return_date'} = $2::date, created_at = ($2::text || ' ' || $3::text)::timestamp at time zone $4 where id = $1`, [id, onDay, time, zone]);
+const WEEK_AGO = '2026-12-21';
+
+describe('today', () => {
+  const tea = () => k.item('Tea', { stock: '100', variant: { costPrice: '60' } });
+  const sell = async (item: Awaited<ReturnType<typeof tea>>, qty: string, onDay: string, time: string, zone?: string) => {
+    const bill = await k.make([k.line(item, { qty })]);
+    await made('bill', bill.id, onDay, time, zone);
+    return bill;
+  };
+
+  it("equals the day's sales figure, with a return, a cancelled bill, a round-off and GST", async () => {
+    await q("update branch set gstin = '27ABCDE1234F1Z5', gst_state_code = '27'");
+    const pot = await k.item('Pot', { price: '99.40', hsn: '1234', gstRate: '18', variant: { costPrice: '60' } });
+    const gst = { kind: 'gst', customer: { ...k.person(), address: 'Pune' } };
+    const line = (qty: string) => k.line(pot, { qty, seen: { price: '99.40', gstRate: '18' } });
+    const bill = await k.make([line('3')], gst);
+    await made('bill', bill.id, '2026-12-28', '10:15');
+    const wrong = await k.make([line('1')], gst);
+    await made('bill', wrong.id, '2026-12-28', '11:00');
+    ok(await k.owner.post(`/bills/${wrong.id}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'give_back', method: 'cash', seenGiveBack: wrong.total }, k.at()));
+    const form = await exchangeForm(k, bill.id, [[1, '1']], []);
+    const { used: _, ...seen } = form.seen;
+    await post(`/bills/${bill.id}/returns`, { lines: form.back.lines, reason: '', outsideRules: false, give: 'money', method: 'cash', seen });
+    const [back] = await q('select id from bill_return');
+    await made('bill_return', back!.id, '2026-12-28', '15:40');
+    expect((await q('select count(*)::int as n from bill where round_off <> 0'))[0]!.n).toBeGreaterThan(0);
+
+    const figures = await card('figures', TODAY);
+    const today = await card('today', TODAY);
+    expect(today.sales).toBe(figures.sales);
+    expect(today.hours.map((h: Body) => h.hour)).toEqual([10, 11, 12, 13, 14, 15]);
+    expect(today.hours.reduce((n: number, h: Body) => n + Number(h.sales), 0)).toBeCloseTo(Number(figures.sales), 2);
+    expect(Number(today.hours.at(-1).sales)).toBeLessThan(0);
+  });
+
+  it("puts each hour beside last week's, in the shop's time zone", async () => {
+    const item = await tea();
+    await sell(item, '1', '2026-12-28', '00:30');
+    await sell(item, '2', '2026-12-28', '23:30');
+    await sell(item, '3', WEEK_AGO, '00:45');
+    await sell(item, '4', '2026-12-27', '09:00'); // neither day
+    const today = await card('today', TODAY);
+    expect(today.sales).toBe('300.00');
+    expect(today.before).toBe('300.00'); // the day is over: all of last week's
+    expect(today.hours).toHaveLength(24);
+    expect(today.hours[0]).toEqual({ hour: 0, sales: '100.00', before: '300.00' });
+    expect(today.hours[1]).toEqual({ hour: 1, sales: '0.00', before: '0.00' });
+    expect(today.hours[23]).toEqual({ hour: 23, sales: '200.00', before: '0.00' });
+  });
+
+  it("cuts last week's day at this time of day, but not its hours", async () => {
+    // A zone where it is about noon now.
+    const ahead = 12 - new Date((await q('select now() as now'))[0]!.now).getUTCHours();
+    const zone = `Etc/GMT${ahead > 0 ? '-' : '+'}${Math.abs(ahead)}`;
+    await q('update shop set timezone = $1', [zone]);
+    const [{ d, w }] = (await q('select (now() at time zone $1)::date::text as d, ((now() at time zone $1)::date - 7)::text as w', [zone])) as [{ d: string; w: string }];
+    const item = await tea();
+    await sell(item, '1', w, '00:30', zone);
+    await sell(item, '2', w, '23:30', zone);
+    const today = await card('today', `?from=${d}&to=${d}`);
+    expect(today).toMatchObject({ sales: '0.00', before: '100.00' });
+    expect(today.hours.at(-1)).toEqual({ hour: 23, sales: '0.00', before: '200.00' });
+  });
+
+  it('claims no comparison and no hours where nothing was sold', async () => {
+    expect(await card('today', TODAY)).toEqual({ sales: '0.00', before: null, hours: [] });
+    await sell(await tea(), '1', '2026-12-28', '10:00');
+    expect(await card('today', TODAY)).toEqual({ sales: '100.00', before: null, hours: [{ hour: 10, sales: '100.00', before: '0.00' }] });
+  });
+
+  it("is of the person's branches only, needs dashboard.view, is of one day, and is no card to hide", async () => {
+    await sell(await tea(), '1', '2026-12-28', '10:00');
+    const other = await k.secondBranch();
+    const away = await k.staff('away', ['dashboard.view'], [other]);
+    expect(await card('today', TODAY, away)).toEqual({ sales: '0.00', before: null, hours: [] });
+    expect(await card('today', `${TODAY}&branch=${other}`)).toMatchObject({ sales: '0.00' });
+    refused(await away.get(`/dashboard/today${TODAY}&branch=${k.shop.branchId}`), 'NOT_FOUND');
+    const none = await k.staff('none', without('dashboard.view'));
+    refused(await none.get(`/dashboard/today${TODAY}`), 'FORBIDDEN');
+    refused(await k.owner.get(`/dashboard/today${DECEMBER}`), 'VALIDATION');
+    const saved = ok(await k.owner.put('/me/dashboard', { hidden: ['today'], order: ['today', 'money'] }));
+    expect(saved).toEqual({ hidden: [], order: ['money', ...CARDS.filter((n) => n !== 'money')] });
+  });
+});
+
+describe('what needs doing, by name', () => {
+  it('names up to three products low in stock, those out first', async () => {
+    for (const name of ['C low', 'B low', 'A low']) await k.item(name, { stock: '1', lowStockLevel: '5' });
+    await k.item('Z out', { stock: null, lowStockLevel: '5' });
+    expect(await linesOf(['low_stock'])).toEqual([{ kind: 'low_stock', count: 4, ...here(), names: ['Z out', 'A low', 'B low'] }]);
+  });
+
+  it('says what the drawer should hold only with cashbook.view, and only once it was counted', async () => {
+    const tea = await k.item('Tea');
+    await k.make([k.line(tea)]);
+    await q("update cash_line set created_at = now() - interval '2 days'");
+    expect(await linesOf(['drawer'])).toEqual([{ kind: 'drawer', count: 1, ...here() }]);
+    await post('/cashbook/counts', { counted: '100', note: '', openedAt: new Date().toISOString() });
+    await q("update cash_count set created_at = now() - interval '2 days'");
+    await k.make([k.line(tea)]);
+    expect(await linesOf(['drawer'])).toEqual([{ kind: 'drawer', count: 1, ...here(), amount: '200.00' }]);
+    const closer = await k.staff('closer', ['dashboard.view', 'cashbook.close']);
+    expect(await linesOf(['drawer'], closer)).toEqual([{ kind: 'drawer', count: 1, ...here() }]);
+  });
+
+  it('gives who owes most among debts 30 days old, as the owing list counts them, only with customers.view', async () => {
+    const tea = await k.item('Tea', { stock: '100' });
+    const lend = async (onDay: string, qty: string, phone: string, name: string) => {
+      at(onDay);
+      await k.make([k.line(tea, { qty })], { customer: k.person(phone, name), pay: { udhaar: `${Number(qty) * 100}` } });
+      at('2026-12-28');
+    };
+    const owing = async (c: Client = k.owner) => (await card('attention', TODAY, c)).owing;
+    await lend('2026-11-29', '9', '9876500001', 'Twenty nine days');
+    expect(await owing()).toBeNull();
+    await lend('2026-11-28', '1', '9876500002', 'Small');
+    await lend('2026-11-10', '3', '9876500003', 'Ramesh');
+    await lend('2026-12-27', '2', '9876500003', 'Ramesh'); // newer, on an old account
+    const list = ok(await k.owner.get('/customers/owing?sort=amount&offset=0')).items as Body[];
+    const ramesh = list.find((c) => c.name === 'Ramesh')!;
+    expect(await owing()).toEqual({ customerId: ramesh.id, name: 'Ramesh', amount: ramesh.balance, days: ramesh.days });
+    expect(ramesh).toMatchObject({ balance: '500.00', days: 48 });
+    const blind = await k.staff('blind', without('customers.view'));
+    expect(await card('attention', TODAY, blind)).not.toHaveProperty('owing');
   });
 });

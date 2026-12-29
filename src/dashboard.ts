@@ -8,7 +8,7 @@ import { putBacks, usedValues } from './deliveries.ts';
 import { goodsProfit, reallyEarned, type Goods } from './profit.ts';
 import { unpricedCount } from './purchases.ts';
 import { searchBills } from './routes/bills.ts';
-import { customerStats } from './routes/customers.ts';
+import { byAmount, customerStats, owingNow } from './routes/customers.ts';
 import { planWholeShop, summaryOf } from './routes/products.ts';
 import type { ShopSession } from './auth/guard.ts';
 import type { Card, DashboardResponse } from './shared/dashboard-schemas.ts';
@@ -65,6 +65,31 @@ async function figures(tx: Tx, a: Asked): Promise<DashboardResponse<'figures'>> 
   };
 }
 
+// The day asked for beside the same weekday a week earlier.
+async function today(tx: Tx, a: Asked): Promise<DashboardResponse<'today'>> {
+  const day = a.period.to;
+  const weekAgo = dayAt(Date.parse(day) - 7 * DAY);
+  const is = await goodsProfit(tx, a.shopId, a.history, { from: day, to: day }, 'minute');
+  const was = await goodsProfit(tx, a.shopId, a.history, { from: weekAgo, to: weekAgo }, 'minute');
+  // By the database's clock, which stamps the bills.
+  const { rows } = await tx.execute<{ date: string; time: string }>(sql`
+    select to_char(now() at time zone timezone, 'YYYY-MM-DD') as date, to_char(now() at time zone timezone, 'HH24:MI') as time
+    from shop where id = ${a.shopId}::uuid`);
+  const now = rows[0]!;
+  const sum = (sold: [string, Goods][]) => sold.reduce((n, [, g]) => n + g.sales, 0n);
+  const before = [...was.values()].some((g) => g.sales > 0n) ? signed(sum([...was].filter(([time]) => day < now.date || time <= now.time))) : null;
+  const hourOf = ([time]: [string, Goods]) => Number(time.slice(0, 2));
+  const [sold, then] = [Map.groupBy(is, hourOf), Map.groupBy(was, hourOf)];
+  const seen = [...sold.keys(), ...then.keys()];
+  const first = Math.min(...seen);
+  const hours = Array.from({ length: seen.length && Math.max(...seen) - first + 1 }, (_, i) => ({
+    hour: first + i,
+    sales: signed(sum(sold.get(first + i) ?? [])),
+    before: signed(sum(then.get(first + i) ?? [])),
+  }));
+  return { sales: signed(sum([...is])), before, hours };
+}
+
 // The month in which the chosen period ends.
 async function earned(tx: Tx, a: Asked): Promise<DashboardResponse<'earned'>> {
   const month = a.period.to.slice(0, 7);
@@ -94,13 +119,13 @@ async function attention(tx: Tx, a: Asked): Promise<DashboardResponse<'attention
   const lines: DashboardResponse<'attention'>['lines'] = [];
   const today = await shopToday(tx, a.shopId);
   for (const b of await branchNames(tx, a)) {
-    const add = (kind: (typeof lines)[number]['kind'], count: number) => {
-      if (count > 0) lines.push({ kind, count, ...b });
+    const add = (kind: (typeof lines)[number]['kind'], count: number, more?: { names?: string[]; amount?: string }) => {
+      if (count > 0) lines.push({ kind, count, ...b, ...more });
     };
     // Goods for sale only: what is for own use is on the consumables card.
     if (may('stock.view')) {
       const stock = await summaryOf(tx, a.shopId, b.branchId, sql`not p.own_use`);
-      add('low_stock', stock.lowOrOut);
+      add('low_stock', stock.lowOrOut, { names: stock.lowNames });
       add('expiry', stock.expiring);
     }
     if (may('consumables.view')) {
@@ -130,14 +155,21 @@ async function attention(tx: Tx, a: Asked): Promise<DashboardResponse<'attention
           (select max(created_at) from cash_count where shop_id = ${a.shopId}::uuid and branch_id = ${b.branchId}::uuid),
           (select min(created_at) from cash_line where shop_id = ${a.shopId}::uuid and branch_id = ${b.branchId}::uuid and account_id is null)
         ) < now() - interval '1 day' as due`);
-      add('drawer', rows[0]!.due ? 1 : 0);
+      // What it should hold is the cash book's to show, and unknown before the first count.
+      const holds = rows[0]!.due && may('cashbook.view') ? await drawerNow(tx, a.shopId, b.branchId) : null;
+      add('drawer', rows[0]!.due ? 1 : 0, holds ? { amount: holds.balance } : {});
     }
   }
   if (may('suppliers.financial') && a.now.length > 0) {
-    const count = [...(await standingsOf(tx, a.shopId)).values()].reduce((n, s) => n + s.bills.filter((x) => x.state === 'overdue').length, 0);
-    if (count > 0) lines.push({ kind: 'supplier_overdue', count, branchId: null, branchName: null });
+    const all = [...(await standingsOf(tx, a.shopId)).values()];
+    const count = all.reduce((n, s) => n + s.bills.filter((x) => x.state === 'overdue').length, 0);
+    const amount = formatMoney(all.reduce((n, s) => n + s.overdue, 0n));
+    if (count > 0) lines.push({ kind: 'supplier_overdue', count, branchId: null, branchName: null, amount });
   }
-  return { lines };
+  if (!may('customers.view')) return { lines };
+  await planWholeShop(tx);
+  const [most] = (await owingNow(tx, a.shopId)).filter((c) => c.days >= 30).sort(byAmount);
+  return { lines, owing: most ? { customerId: most.id, name: most.name, amount: formatMoney(most.balance), days: most.days } : null };
 }
 
 // Over 31 days by week (seven days from the first), over 92 by calendar month.
@@ -292,6 +324,6 @@ async function assets(tx: Tx, a: Asked): Promise<DashboardResponse<'assets'>> {
   return { withPeople: n.person, away: n.repair, serviceDue: n.serviceDue };
 }
 
-export const CARD_ANSWERS: { [C in Card]: (tx: Tx, a: Asked) => Promise<DashboardResponse<C>> } = {
-  figures, earned, attention, days, best, categories, bills, money, udhaar, dues, attendance, consumables, assets,
+export const ANSWERS: { [C in Card | 'today']: (tx: Tx, a: Asked) => Promise<DashboardResponse<C>> } = {
+  today, figures, earned, attention, days, best, categories, bills, money, udhaar, dues, attendance, consumables, assets,
 };

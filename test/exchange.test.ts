@@ -631,6 +631,19 @@ describe('afterwards', () => {
     expect(await given()).toBe('999.00');
   });
 
+  // The udhaar paid before is what the goods given back are worth: it pays the new bill, and not its udhaar.
+  it('ages what is still owed on an exchange bill, in the udhaar list and on the dashboard', async () => {
+    const [a, b] = [await item('200'), await item('300')];
+    const bill = await k.make([k.line(a)], withUdhaar('200'));
+    await k.pay(bill.customer.id, '200');
+    await swapped(bill.id, [[1, '1']], [{ item: b }], { pay: { udhaar: '100' } });
+    await q('update customer_entry set on_date = on_date - 40 where customer_id = $1', [bill.customer.id]);
+    const [row] = ok(await k.owner.get('/customers/owing?sort=amount&offset=0')).items;
+    expect(row).toMatchObject({ balance: '100.00', days: 40 });
+    const day = todayIn('Asia/Kolkata');
+    expect(ok(await k.owner.get(`/dashboard/attention?from=${day}&to=${day}`)).owing).toMatchObject({ amount: '100.00', days: 40 });
+  });
+
   it("counts a customer's spend as their bills less what came back", async () => {
     const [a, b] = [await item('500'), await item('200')];
     const bill = await k.make([k.line(a), k.line(b)], { customer: k.person() });

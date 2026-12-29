@@ -887,7 +887,10 @@ export async function summaryOf(tx: Tx, shopId: string, branchId: string, which:
       (select count(*) filter (where low_count + out_count > 0)::int from prodagg) as low_or_out,
       (select count(*) filter (where out_count > 0)::int from prodagg) as out,
       (select count(*) filter (where earliest <= ${ctx.today}::date + ${ctx.soon}::int)::int from prodagg) as expiring,
-      (select count(*) filter (where short_count > 0)::int from prodagg) as short`);
+      (select count(*) filter (where short_count > 0)::int from prodagg) as short,
+      -- Up to three of the low or out, those out first.
+      array(select p.name from prodagg a join product p on p.shop_id = ${shopId}::uuid and p.id = a.pid
+        where a.low_count + a.out_count > 0 order by a.out_count > 0 desc, p.name, p.id limit 3) as low_names`);
   const row = rows[0]!;
   return {
     products: row.products as number,
@@ -896,6 +899,7 @@ export async function summaryOf(tx: Tx, shopId: string, branchId: string, which:
     out: row.out as number,
     expiring: row.expiring as number,
     short: row.short as number,
+    lowNames: row.low_names as string[],
   };
 }
 
@@ -936,7 +940,7 @@ export function productRoutes(app: App): void {
     async (req) => {
       requirePermission(req, rightFor(req.query.use === 'own', 'view'));
       const { shopId } = req.shop;
-      const { out, ...summary } = await withShop(shopId, (tx) => summaryOf(tx, shopId, req.branchId, ofUse(req.query.use)));
+      const { out, lowNames, ...summary } = await withShop(shopId, (tx) => summaryOf(tx, shopId, req.branchId, ofUse(req.query.use)));
       return req.query.use === 'own' ? { ...summary, out } : summary;
     },
   );

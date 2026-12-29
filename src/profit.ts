@@ -23,6 +23,7 @@ const KEYS = {
   product: sql`case when e.variant_id is null then ${ROUND_OFF} else v.product_id::text end`,
   category: sql`case when e.variant_id is null then ${ROUND_OFF} else coalesce(p.category_id::text, '') end`,
   staff: sql`e.staff`,
+  minute: sql`to_char(e.moment at time zone z.timezone, 'HH24:MI')`, // of the shop's clock, whatever the day
 } satisfies Record<string, SQL>;
 
 // numeric(90,40): a division then keeps 40 places, so that a line's parts sum to the same paisa as costOf's fraction.
@@ -33,7 +34,8 @@ const rounded = (value: SQL) => sql`floor(${value} + 0.5 + 1e-30::numeric)`;
 /**
  * Sales and what their goods cost, per `by`. A bill counts on its day, a return on the day of the return; cancelled bills
  * not at all. Keys: the day, month, branch, product or category id ('' for none), 'all', or the id of who made the bill
- * or took the return. By product and category the round-off is the key "Round-off". Nothing sold: an empty map.
+ * or took the return, or the local time 'HH:MM' the bill or return was made. By product and category the round-off is the
+ * key "Round-off". Nothing sold: an empty map.
  *
  * A line's cost is costOf of what it took. A return's part is the difference of that, rounded, before and after it, so the
  * parts add up to costOf of what is left. `branchIds` must have been checked by the caller.
@@ -61,7 +63,7 @@ export async function goodsProfit(
       where r.shop_id = ${shop} and r.branch_id = any(${branches}) and ${within(sql`r.return_date`)}
     ),
     bills as materialized (
-      select b.id, b.branch_id, b.bill_date, b.round_off, coalesce(b.actor::text, b.actor_name) as staff
+      select b.id, b.branch_id, b.bill_date, b.created_at, b.round_off, coalesce(b.actor::text, b.actor_name) as staff
       from bill b where b.shop_id = ${shop} and b.id = ${touched}
     ),
     returns as materialized (
@@ -145,13 +147,13 @@ export async function goodsProfit(
     ),
     -- known is of all that was sold (state 0), for the line and all its returns.
     entries as (
-      select b.bill_date as day, b.branch_id, b.staff, l.variant_id, l.sales, coalesce(c.known, true) as known,
+      select b.bill_date as day, b.created_at as moment, b.branch_id, b.staff, l.variant_id, l.sales, coalesce(c.known, true) as known,
         coalesce(c.cost, 0) as cost, case when c.final then 0 else coalesce(c.cost, 0) end as open, l.qty * l.per as qty
       from lines l
       join bills b on b.id = l.bill_id
       left join costed c on c.bill_id = l.bill_id and c.line_no = l.line_no and c.j = 0
       union all
-      select r.return_date, r.branch_id, r.staff, l.variant_id, -r.sales, coalesce(c0.known, true),
+      select r.return_date, r.created_at, r.branch_id, r.staff, l.variant_id, -r.sales, coalesce(c0.known, true),
         coalesce(c.cost, 0) - coalesce(was.cost, 0),
         case when c.final then 0 else coalesce(c.cost, 0) end - case when was.final then 0 else coalesce(was.cost, 0) end,
         -r.qty * l.per
@@ -161,10 +163,10 @@ export async function goodsProfit(
       left join costed was on was.bill_id = r.bill_id and was.line_no = r.line_no and was.j = r.k - 1
       left join costed c0 on c0.bill_id = r.bill_id and c0.line_no = r.line_no and c0.j = 0
       union all
-      select bill_date, branch_id, staff, null::uuid, round_off * 100, true, 0, 0, 0 from bills where round_off <> 0
+      select bill_date, created_at, branch_id, staff, null::uuid, round_off * 100, true, 0, 0, 0 from bills where round_off <> 0
       union all
       -- A return's goods are its lines and its round-off.
-      select return_date, branch_id, staff, null::uuid, -round_off * 100, true, 0, 0, 0 from returns where round_off <> 0
+      select return_date, created_at, branch_id, staff, null::uuid, -round_off * 100, true, 0, 0, 0 from returns where round_off <> 0
     )
     select ${KEYS[by]} as key,
       sum(e.sales)::numeric(40,0)::text as sales,
@@ -176,7 +178,9 @@ export async function goodsProfit(
     from entries e
     ${by === 'product' || by === 'category'
       ? sql`left join variant v on v.shop_id = ${shop} and v.id = e.variant_id left join product p on p.shop_id = ${shop} and p.id = v.product_id`
-      : sql``}
+      : by === 'minute'
+        ? sql`cross join (select timezone from shop where id = ${shop}) z`
+        : sql``}
     where ${within(sql`e.day`)}
     group by 1`);
   // formatQty takes no sign, and pads nothing.

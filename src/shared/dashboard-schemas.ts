@@ -5,7 +5,7 @@ import type { PermissionKey } from "./permissions.ts";
 import { date } from "./product-schemas.ts";
 
 /** Every card, in the order a person first sees them. A new one goes at the end. */
-export const CARDS = ["figures", "earned", "attention", "days", "best", "categories", "bills", "money", "udhaar", "dues", "attendance", "consumables", "assets"] as const;
+export const CARDS = ["figures", "attention", "days", "bills", "best", "earned", "categories", "money", "udhaar", "dues", "attendance", "consumables", "assets"] as const;
 export type Card = (typeof CARDS)[number];
 
 /** What a card needs, besides `dashboard.view`. Each line of "attention" has its own right. */
@@ -90,8 +90,12 @@ export const dashboardResponses = {
         count: z.number(),
         branchId: z.string().nullable(), // null: of the whole shop
         branchName: z.string().nullable(),
+        names: z.array(z.string()).optional(), // low_stock: up to 3 products, those out first
+        amount: z.string().optional(), // drawer: what it should hold; supplier_overdue: the sum overdue
       }),
     ),
+    // Who owes most among debts 30 days old or more. Only with customers.view; null: nobody.
+    owing: z.object({ customerId: z.string(), name: z.string(), amount: z.string(), days: z.number() }).nullable().optional(),
   }),
   days: z.object({ unit: z.enum(["day", "week", "month"]), items: z.array(z.object({ from: z.string(), to: z.string(), sales: z.string(), before: z.string().nullable() })) }), // before: of the same days of the period before; null where that has none
   best: z.object({
@@ -136,5 +140,8 @@ export const dashboardResponses = {
   // Of products for own use. `used`: this month, only with items.cost.
   consumables: z.object({ low: z.number(), out: z.number(), soon: z.number(), used: z.string().optional(), usedWithoutCost: z.number().int().optional() }),
   assets: z.object({ withPeople: z.number(), away: z.number(), serviceDue: z.number() }),
-} satisfies Record<Card, z.ZodType>;
-export type DashboardResponse<C extends Card> = z.infer<(typeof dashboardResponses)[C]>;
+  // Not a card: it can't be hidden or ordered. `before`: the same weekday a week earlier, up to the same time of day;
+  // null: nothing was sold that day. `hours`: of the shop's clock, `before` for the whole hour.
+  today: z.object({ sales: z.string(), before: z.string().nullable(), hours: z.array(z.object({ hour: z.number(), sales: z.string(), before: z.string() })) }),
+} satisfies Record<Card | "today", z.ZodType>;
+export type DashboardResponse<C extends keyof typeof dashboardResponses> = z.infer<(typeof dashboardResponses)[C]>;

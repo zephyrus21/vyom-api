@@ -7,7 +7,7 @@ import { requirePermission } from '../auth/guard.ts';
 import { branchWrite, shopWrite } from '../auth/shop-write.ts';
 import { nextNumber, numberBranch, type NumberBranch } from '../bill-number.ts';
 import { noCashBack, accountFor, checkSeenCount, coverOfUndo, isCovered, lockDrawers, postLines, shopToday, unchangedNote, type NewLine } from '../cashbook.ts';
-import { addEntry, balanceOf, entriesOf, entryAt, findOrCreateCustomer, lockCustomer, paise, searchPatterns, type Customer, type NewEntry } from '../customers.ts';
+import { accountsOf, addEntry, balanceOf, entriesOf, entryAt, findOrCreateCustomer, lockCustomer, paise, searchPatterns, type Customer, type NewEntry } from '../customers.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
 import { dueOffer, dueOffers, loyaltyOf, pointsOf, type Loyalty } from '../loyalty.ts';
@@ -78,6 +78,25 @@ export const customerStats = (shopId: string): SQL => sql`
     where r.shop_id = ${shopId}::uuid and s.customer_id is not null group by s.customer_id) x
     on x.customer_id = c.id
   where c.shop_id = ${shopId}::uuid and c.archived_at is null`;
+
+// Everyone who owes, with the day their oldest debt began: for the udhaar list and the dashboard.
+// ponytail: reads every entry of everyone who owes, to age the debts, at every opening of the dashboard; store the oldest date if that gets slow.
+export async function owingNow(tx: Tx, shopId: string) {
+  const today = await shopToday(tx, shopId);
+  const { rows: people } = await tx.execute(sql`select id, name, phone from (${customerStats(shopId)}) s where balance > 0`);
+  const accounts = await accountsOf(tx, shopId, people.map((p) => p.id as string));
+  return people.map((p) => {
+    const { balance, open } = accountOf(accounts.get(p.id as string)!);
+    // accountOf lists refunds first, so the oldest debt is the smallest date, not the first.
+    const since = open.reduce((min, d) => (d.since < min ? d.since : min), today);
+    const days = (Date.parse(today) - Date.parse(since)) / 86_400_000;
+    return { id: p.id as string, name: p.name as string, phone: p.phone as string, balance, since, days };
+  });
+}
+
+export type Owing = Awaited<ReturnType<typeof owingNow>>[number];
+/** Who owes most first. */
+export const byAmount = (a: Owing, b: Owing) => (a.balance === b.balance ? a.id.localeCompare(b.id) : a.balance > b.balance ? -1 : 1);
 
 // The offers due to these rows, asked for all of them at once.
 const offersTo = (tx: Tx, s: Loyalty, shopId: string, rows: Record<string, unknown>[]) =>
@@ -317,7 +336,6 @@ export function customerRoutes(app: App): void {
     },
   );
 
-  // ponytail: reads every entry of everyone who owes, to age the debts; store the oldest date if a shop's list gets slow.
   app.get(
     '/customers/owing',
     { config: { access: 'shop' }, schema: { querystring: owingQuery, response: { 200: owingResponse } } },
@@ -325,27 +343,7 @@ export function customerRoutes(app: App): void {
       requirePermission(req, 'customers.view');
       const { shopId } = req.shop;
       return withShop(shopId, async (tx) => {
-        const today = await shopToday(tx, shopId);
-        const { rows: people } = await tx.execute(sql`select id, name, phone from (${customerStats(shopId)}) s where balance > 0`);
-        const ids = sql.join(people.map((p) => sql`${p.id}::uuid`), sql`, `);
-        const { rows } = people.length === 0 ? { rows: [] } : await tx.execute(sql`
-          select id, customer_id, type, amount::text as amount, bill_id as "billId", reverses, on_date::text as "on", ${entryAt} as at
-          from customer_entry where shop_id = ${shopId}::uuid and customer_id in (${ids})`);
-        const accounts = new Map<string, Entry[]>();
-        for (const r of rows) {
-          const list = accounts.get(r.customer_id as string) ?? [];
-          list.push({ ...(r as unknown as Entry), amount: paise(r.amount as string) });
-          accounts.set(r.customer_id as string, list);
-        }
-        const owing = people.map((p) => {
-          const { balance, open } = accountOf(accounts.get(p.id as string)!);
-          // accountOf lists refunds first, so the oldest debt is the smallest date, not the first.
-          const since = open.reduce((min, d) => (d.since < min ? d.since : min), today);
-          const days = (Date.parse(today) - Date.parse(since)) / 86_400_000;
-          return { id: p.id as string, name: p.name as string, phone: p.phone as string, balance, since, days };
-        });
-        const byAmount = (a: (typeof owing)[number], b: (typeof owing)[number]) =>
-          a.balance === b.balance ? a.id.localeCompare(b.id) : a.balance > b.balance ? -1 : 1;
+        const owing = await owingNow(tx, shopId);
         owing.sort(req.query.sort === 'amount' ? byAmount : (a, b) => a.since.localeCompare(b.since) || byAmount(a, b));
         return {
           total: owing.length,
