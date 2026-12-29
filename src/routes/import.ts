@@ -6,6 +6,7 @@ import { branchWrite, shopWrite } from '../auth/shop-write.ts';
 import type { Tx } from '../db/client.ts';
 import { category, product, shop, unit, variant } from '../db/schema.ts';
 import { IMPORT_TEMPLATE, key, planImport, type ImportContext } from '../import.ts';
+import { eitherRight, rightFor } from '../own-use.ts';
 import { once } from '../request-key.ts';
 import { AppError } from '../shared/errors.ts';
 import { hasPermission } from '../shared/permissions.ts';
@@ -62,7 +63,14 @@ async function importContext(tx: Tx, shopId: string, actor: Actor): Promise<Impo
     units,
     takenNames: names.map((n) => n.name),
     takenBarcodes: barcodes.map((b) => b.barcode!),
-    can: { lists: hasPermission(actor, 'store.lists'), stockIn: hasPermission(actor, 'stock.in'), cost: hasPermission(actor, 'items.cost') },
+    can: {
+      lists: hasPermission(actor, 'store.lists'),
+      cost: hasPermission(actor, 'items.cost'),
+      create: hasPermission(actor, rightFor(false, 'create')),
+      stockIn: hasPermission(actor, rightFor(false, 'in')),
+      ownCreate: hasPermission(actor, rightFor(true, 'create')),
+      ownStockIn: hasPermission(actor, rightFor(true, 'in')),
+    },
   };
 }
 
@@ -105,7 +113,7 @@ async function importProducts(tx: Tx, shopId: string, actor: Actor, branchId: st
 
 export function importRoutes(app: App): void {
   app.get('/products/import/template', { config: { access: 'shop' } }, async (req, reply) => {
-    requirePermission(req, 'items.create');
+    requirePermission(req, eitherRight('create'));
     return reply.type('text/csv; charset=utf-8').send(IMPORT_TEMPLATE);
   });
 
@@ -119,10 +127,10 @@ export function importRoutes(app: App): void {
       '/products/import/preview',
       { config: { access: 'shop', branch: true }, bodyLimit: IMPORT_BODY_LIMIT, schema: { response: { 200: importPreview } } },
       async (req) => {
-        requirePermission(req, 'items.create');
+        requirePermission(req, eitherRight('create'));
         const { shopId } = req.shop;
         const text = textOf(bytesOf(req.body));
-        return shopWrite(req, 'items.create', async (tx, actor) => planImport(text, await importContext(tx, shopId, actor)).preview);
+        return shopWrite(req, eitherRight('create'), async (tx, actor) => planImport(text, await importContext(tx, shopId, actor)).preview);
       },
     );
 
@@ -130,11 +138,11 @@ export function importRoutes(app: App): void {
       '/products/import',
       { config: { access: 'shop', branch: true }, bodyLimit: IMPORT_BODY_LIMIT, schema: { querystring: importQuery, response: { 201: importResult } } },
       async (req, reply) => {
-        requirePermission(req, 'items.create');
+        requirePermission(req, eitherRight('create'));
         const { shopId, user } = req.shop;
         const text = textOf(bytesOf(req.body));
         const { key: requestKey } = req.query as z.infer<typeof importQuery>;
-        const result = await branchWrite(req, 'items.create', (tx, actor, branchId) =>
+        const result = await branchWrite(req, eitherRight('create'), (tx, actor, branchId) =>
           once(tx, shopId, requestKey, `POST /products/import ${user.id} ${branchId}`, () => importProducts(tx, shopId, actor, branchId, text)),
         );
         return reply.code(201).send(result);

@@ -6,6 +6,7 @@ import { lockDrawers, noCashBack, postLines } from './cashbook.ts';
 import { addEntry, balanceOf, entriesOf, findOrCreateCustomer, paise } from './customers.ts';
 import type { Tx } from './db/client.ts';
 import { bill, billLine, billPayment, billReturn, billReturnLine, branch, customer, shop, shopSettings } from './db/schema.ts';
+import { refuseSale } from './own-use.ts';
 import { writeUses } from './deliveries.ts';
 import { addPoints, dueOffer, loyaltyOf, pointsOf, type PendingReturn } from './loyalty.ts';
 import { once } from './request-key.ts';
@@ -133,6 +134,7 @@ export async function priceBill(tx: Tx, a: BillContext, body: NewBill, variants:
   const interstate = kind === 'gst' && placeOfSupply !== here!.gstStateCode;
   body.lines.forEach((l, index) => {
     const v = variants.get(l.variantId);
+    if (v) refuseSale(v.productName, v.ownUse);
     if (!v || (l.inPieces && v.packSize === null)) return void gone.push(index);
     let price: bigint;
     if (v.asksPrice) {

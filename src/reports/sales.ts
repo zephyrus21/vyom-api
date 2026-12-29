@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import type { Tx } from '../db/client.ts';
 import { goodsProfit, reallyEarned, type Goods } from '../profit.ts';
 import { divideRound } from '../shared/decimal.ts';
+import { hasPermission } from '../shared/permissions.ts';
 import { addEarned, type Earned } from '../shared/profit.ts';
 import type { Cell } from '../shared/report-schemas.ts';
 import { addUp, col, money, paiseOf, rowsOf, timeText, uuids, type Ask, type Report, type Table } from './index.ts';
@@ -265,13 +266,14 @@ async function profitByProduct(tx: Tx, a: Ask) {
 
 /** Why the figures of a month and branch may still change. */
 function missing(e: Earned): string {
-  const { monthOver, unpaidPeople: people, waitingExpenses: waiting, lossesWithoutCost: losses } = e.open;
+  const { monthOver, unpaidPeople: people, waitingExpenses: waiting, lossesWithoutCost: losses, usedWithoutCost: uses } = e.open;
   return [
     !monthOver && "The month isn't over",
     people > 0 && (people === 1 ? "1 person's pay isn't confirmed" : `${people} people's pay isn't confirmed`),
     waiting > 0 && (waiting === 1 ? '1 expense waits for approval' : `${waiting} expenses wait for approval`),
     e.goods.unknownSales !== 0n && 'Some sales have no known cost',
     losses > 0 && 'Some losses have no known cost',
+    uses > 0 && (uses === 1 ? '1 use has no known cost' : `${uses} uses have no known cost`),
     e.goods.notFinal !== 0n && 'Some costs are not final',
   ].filter(Boolean).join('; ');
 }
@@ -282,11 +284,17 @@ const EARNED_COLUMNS: [key: string, label: string, of: (e: Earned) => bigint][] 
   ['cost', 'Cost of goods', (e) => e.goods.cost],
   ['profit', 'Profit on goods', (e) => e.goods.knownSales - e.goods.cost],
   ['losses', 'Losses', (e) => e.losses.stock + e.losses.letGo + e.losses.cash + e.losses.suppliers + e.losses.advances],
+  ['used', 'Used in the shop', (e) => e.used],
   ['expenses', 'Expenses', (e) => addUp(e.expenses, (x) => x.amount)],
   ['charges', 'Charges on purchases', (e) => e.charges],
   ['staff', 'Staff pay', (e) => e.staff],
   ['otherIncome', 'Other income', (e) => e.otherIncome],
   ['earned', 'Really earned', (e) => e.earned],
+];
+// Beside what was earned, never part of it. Only with items.cost.
+const ASSET_COLUMNS: typeof EARNED_COLUMNS = [
+  ['assetsBought', 'Assets bought', (e) => e.assetsBought],
+  ['assetsSold', 'Assets sold', (e) => e.assetsSold],
 ];
 
 async function earned(tx: Tx, a: Ask) {
@@ -300,12 +308,13 @@ async function earned(tx: Tx, a: Ask) {
     .map(([key, e]) => ({ month: key.slice(0, 7), branch: key.slice(8), e }))
     .sort((x, y) => x.month.localeCompare(y.month) || order.indexOf(x.branch) - order.indexOf(y.branch));
   const all = addEarned(list.map((l) => l.e));
-  const values = (e: Earned) => EARNED_COLUMNS.map(([, , of]) => money(of(e)));
+  const columns = hasPermission(a.access, 'items.cost') ? [...EARNED_COLUMNS, ...ASSET_COLUMNS] : EARNED_COLUMNS;
+  const values = (e: Earned) => columns.map(([, , of]) => money(of(e)));
   return {
     summary: [{ label: 'Really earned', value: money(all.earned), kind: 'money' as const }],
     tables: [{
       name: 'By month and branch',
-      columns: [col('month', 'Month'), col('branch', 'Branch'), ...EARNED_COLUMNS.map(([key, label]) => col(key, label, 'money')), col('missing', 'Not complete')],
+      columns: [col('month', 'Month'), col('branch', 'Branch'), ...columns.map(([key, label]) => col(key, label, 'money')), col('missing', 'Not complete')],
       rows: list.map((l) => [monthName(l.month), names.get(l.branch)!, ...values(l.e), missing(l.e)]),
       total: ['Total', null, ...values(all), null],
       note: 'For whole months, also where the dates chosen begin or end inside one.',

@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import type { FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { App } from '../app.ts';
+import { heldBy, reach } from '../assets.ts';
 import { logActivity } from '../audit.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { shopWrite } from '../auth/shop-write.ts';
@@ -22,6 +23,7 @@ import {
   personCreateBody,
   personCreateResponse,
   personLeftBody,
+  personLeftResponse,
   personListQuery,
   personListResponse,
   personLoginsResponse,
@@ -386,26 +388,29 @@ export function peopleRoutes(app: App): void {
         if (!mayTouchPay(actor, current)) throw forbid(OWN_DELETE);
         const latest = (await stretchesOf(tx, shopId, id)).at(-1)!;
         onStaff = latest.toDay === null && latest.fromDay <= (await shopToday(tx, shopId));
-        // Marks, payslips, payments and entries reference the person, so the database refuses a used one.
+        // Marks, pay, what they took and the assets they had reference the person, so the database refuses a used one.
         await tx.delete(person).where(mine(shopId, id));
         await log(tx, { shopId, actor }, `Deleted ${current.name} from the staff.`);
       });
     } catch (error) {
       throw foreignKeyViolation(error)
-        ? refuse(`${name} has attendance or pay records, so they can't be deleted.${onStaff ? ' Mark them as left instead.' : ''}`)
+        ? refuse(`${name} has records of attendance, pay, supplies or assets, so they can't be deleted.${onStaff ? ' Mark them as left instead.' : ''}`)
         : error;
     }
     return reply.code(204).send();
   });
 
-  app.post('/people/:id/left', { config: { access: 'shop' }, schema: { params, body: personLeftBody } }, async (req, reply) => {
+  app.post('/people/:id/left', { config: { access: 'shop' }, schema: { params, body: personLeftBody, response: { 200: personLeftResponse, 204: z.undefined() } } }, async (req, reply) => {
     requirePermission(req, 'staff.manage');
     const id = idParam(req.params.id);
     const { shopId } = req.shop;
     const { lastDay } = req.body;
+    let stillHas: { no: number; name: string }[] = [];
     await shopWrite(req, 'staff.manage', async (tx, actor) => {
       const current = await lockPerson(tx, shopId, id, actor);
       if (!mayTouchPay(actor, current)) throw forbid(OWN_PAY);
+      // What they still have is named, as a warning: it doesn't stop them leaving.
+      stillHas = (await heldBy(tx, shopId, id, reach(actor))).map(({ no, name }) => ({ no, name }));
       const stretches = await stretchesOf(tx, shopId, id);
       let latest = stretches.at(-1)!;
       const before = stretches.at(-2);
@@ -440,7 +445,7 @@ export function peopleRoutes(app: App): void {
       const removed = dropped ? ` Removed their return on ${say(dropped.fromDay)}.` : '';
       await log(tx, { shopId, actor }, `Marked ${current.name} as left, last day ${say(lastDay)}.${removed}`);
     });
-    return reply.code(204).send();
+    return stillHas.length > 0 ? reply.send({ stillHas }) : reply.code(204).send(undefined);
   });
 
   app.post('/people/:id/back', { config: { access: 'shop' }, schema: { params, body: personBackBody } }, async (req, reply) => {

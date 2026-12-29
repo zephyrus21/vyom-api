@@ -273,7 +273,7 @@ describe('any shop: six kinds of shop, set up from "Any shop" through public rou
     const log = await history(s, id);
     expect(log).toHaveLength(6);
     expect(log[0]).toMatchObject({ type: 'in', variantLabel: 'Running shoe (6, Black)', qty: '4' });
-    expect(log[1]).toMatchObject({ type: 'out', variantLabel: 'Running shoe (6, Black)', qty: '6', reason: 'Used in the shop', isLoss: false });
+    expect(log[1]).toMatchObject({ type: 'used', variantLabel: 'Running shoe (6, Black)', qty: '6', reason: 'Used in the shop', isLoss: false });
   });
 
   it('screws: sold by the box and by the piece; value and status with loose pieces', async () => {
@@ -333,10 +333,10 @@ describe('any shop: six kinds of shop, set up from "Any shop" through public rou
     // History, newest first: the last 60 pieces, two boxes, one 40-piece removal and the opening.
     const log = await history(s, id);
     expect(log.map((m: Json) => [m.type, m.qty, m.inPieces])).toEqual([
-      ['out', '60', true],
-      ['out', '1', false],
-      ['out', '1', false],
-      ['out', '40', true],
+      ['used', '60', true],
+      ['used', '1', false],
+      ['used', '1', false],
+      ['used', '40', true],
       ['opening', '3', false],
     ]);
 
@@ -418,8 +418,8 @@ describe('any shop: six kinds of shop, set up from "Any shop" through public rou
     const log = await history(s, id);
     expect(log.map((m: Json) => [m.type, m.qty])).toEqual([
       ['in', '10.5'],
-      ['out', '110.5'],
-      ['out', '1.5'],
+      ['used', '110.5'],
+      ['used', '1.5'],
       ['opening', '120'],
     ]);
   });
@@ -475,7 +475,7 @@ describe('any shop: six kinds of shop, set up from "Any shop" through public rou
 
     // History, newest first: the write-off with its loss, the 3 loaves out, the second batch, the opening.
     const log = await history(s, id);
-    expect(log.map((m: Json) => m.type)).toEqual(['write_off', 'out', 'in', 'opening']);
+    expect(log.map((m: Json) => m.type)).toEqual(['write_off', 'used', 'in', 'opening']);
     expect(log[0]).toMatchObject({ qty: '2', isLoss: true, lossValue: '50.00', reason: null });
     expect(log[1]).toMatchObject({ qty: '3', isLoss: false, reason: 'Used in the shop' });
   });
@@ -1160,6 +1160,11 @@ const CALLED_ROUTES = [
   'POST /stock/in',
   'POST /stock/out',
   'POST /stock/shortage/clear',
+  'POST /consumables/use',
+  'POST /stock/uses/:id/put-back',
+  'GET /consumables/count',
+  'POST /consumables/count',
+  'GET /consumables/uses',
   'GET /billing/products',
   'GET /billing/scan',
   'POST /billing/lines',
@@ -1271,7 +1276,16 @@ const EXEMPT_ROUTES: { why: string; routes: string[] }[] = [
     why: 'units, categories and reasons: names only',
     routes: ['GET /lists', 'POST /lists/:kind', 'PATCH /lists/:kind/:id', 'DELETE /lists/:kind/:id', 'PUT /lists/:kind/order'],
   },
-  { why: 'the signed-in person, their password and their own page', routes: ['GET /me', 'POST /me/password', 'GET /me/pay', 'GET /me/payslips/:id', 'PUT /me/dashboard'] },
+  { why: 'the signed-in person, their password and their own page', routes: ['GET /me', 'POST /me/password', 'GET /me/pay', 'GET /me/payslips/:id', 'GET /me/assets', 'PUT /me/dashboard'] },
+  {
+    why: 'the asset register: no product behind it; assets.test.ts checks that no price is answered without items.cost',
+    routes: [
+      'GET /assets', 'GET /assets/tiles', 'GET /assets/people', 'GET /assets/:id', 'POST /assets', 'PATCH /assets/:id', 'DELETE /assets/:id',
+      'POST /assets/:id/step', 'POST /assets/:id/branch', 'PUT /assets/:id/files/:no', 'GET /assets/:id/files/:no', 'DELETE /assets/:id/files/:no',
+      'POST /assets/buy', 'PUT /assets/purchases/:id', 'POST /assets/purchases/:id/cancel', 'POST /assets/:id/jobs', 'PATCH /assets/jobs/:id',
+      'POST /assets/jobs/:id/expense', 'POST /assets/:id/sell', 'POST /assets/sales/:id/undo',
+    ],
+  },
   {
     why: 'report-leaks.test.ts looks for cost and pay in every card, every report, its file and the log',
     routes: ['GET /dashboard/:card', 'GET /reports', 'GET /reports/:key', 'GET /reports/:key/file', 'GET /activity'],
@@ -1409,6 +1423,16 @@ describe('cost never reaches a person without items.cost', () => {
     expect(clerkLog.map((m: Json) => m.type)).toEqual(['write_off', 'write_off', 'out', 'in', 'out', 'opening']);
     for (const movement of clerkLog) expect(movement).not.toHaveProperty('lossValue');
     answer(await call(clerk, 'DELETE', '/products/:id', teaUrl), 'DELETE /products/:id (archive)', 204);
+
+    // What is for own use: the same cost, and none of its answers says it.
+    const roll = await newProduct(s, { name: 'Till roll', unitId: pcs, ownUse: true, variants: [variant([], '0', { costPrice: '1234.56', openingQty: '5' })] });
+    const rollV = vid(await detail(s, roll));
+    answer(await call(clerk, 'POST', '/consumables/use', '/consumables/use', { requestKey: randomUUID(), variantId: rollV, qty: '2', inPieces: false, notes: '' }), 'POST /consumables/use', 200);
+    const used = answer(await call(clerk, 'GET', '/consumables/uses', '/consumables/uses'), 'GET /consumables/uses', 200).items;
+    expect(used).toHaveLength(1);
+    answer(await call(clerk, 'POST', '/stock/uses/:id/put-back', `/stock/uses/${used[0].id}/put-back`, { requestKey: randomUUID(), qty: '1', notes: '' }), 'POST /stock/uses/:id/put-back', 200);
+    expect(answer(await call(clerk, 'GET', '/consumables/count', '/consumables/count'), 'GET /consumables/count', 200).items[0].packs).toBe('4');
+    answer(await call(clerk, 'POST', '/consumables/count', '/consumables/count', { requestKey: randomUUID(), lines: [{ variantId: rollV, seen: { packs: '4', loose: '0' }, found: { packs: '3', loose: '0' } }] }), 'POST /consumables/count', 200);
 
     // Billing: Rice costs 987.65, and nothing on the billing screen or the bill says so. Loyalty is on, so the answers
     // carry its figures too.

@@ -176,6 +176,20 @@
       "when": 1798435725390,
       "tag": "0024_profit_columns",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1798449900002,
+      "tag": "0025_products_for_own_use",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798450803069,
+      "tag": "0026_asset_register",
+      "breakpoints": true
     }
   ]
 }

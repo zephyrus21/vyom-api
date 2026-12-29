@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { App } from '../app.ts';
 import { requirePermission } from '../auth/guard.ts';
 import { readShop, type Tx } from '../db/client.ts';
+import { assetReports } from '../reports/assets.ts';
 import { customerReports } from '../reports/customers.ts';
 import { gstReports } from '../reports/gst.ts';
 import type { Ask, Made, Report } from '../reports/index.ts';
@@ -19,7 +20,7 @@ import { todayIn } from '../shared/stock-rules.ts';
 import { workbook } from '../xlsx.ts';
 import { planWholeShop } from './products.ts';
 
-const REPORTS: Report[] = [...salesReports, ...stockReports, ...customerReports, ...moneyReports, ...supplierReports, ...staffReports, ...gstReports];
+const REPORTS: Report[] = [...salesReports, ...stockReports, ...assetReports, ...customerReports, ...moneyReports, ...supplierReports, ...staffReports, ...gstReports];
 const SHOWN = 500;
 const MAX_DAYS = 366;
 const FILE_ROWS = 50_000;
@@ -27,7 +28,8 @@ const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 const dmy = (day: string) => day.split('-').reverse().join('-');
 
-const mayOpen = (req: FastifyRequest, r: Report) => r.needs.every((key) => hasPermission(req.shop.user, key));
+const mayOpen = (req: FastifyRequest, r: Report) =>
+  r.needs.every((key) => hasPermission(req.shop.user, key)) && (!r.any || r.any.some((key) => hasPermission(req.shop.user, key)));
 // Archived branches too: their past is part of the figures.
 const ownBranches = (req: FastifyRequest) => [...req.shop.user.branchIds, ...req.shop.user.archivedBranchIds];
 
@@ -39,7 +41,7 @@ async function withReport<T>(
   req: FastifyRequest,
   key: string,
   q: z.infer<typeof reportQuery>,
-  use: (made: Made, meta: { report: Report; a: Ask; branches: string; madeAt: string }, tx: Tx) => Promise<T>,
+  use: (made: Made, meta: { report: Report; a: Ask; title: string; branches: string; madeAt: string }, tx: Tx) => Promise<T>,
 ): Promise<T> {
   const report = REPORTS.find((r) => r.key === key);
   if (!report) throw new AppError('NOT_FOUND');
@@ -70,13 +72,17 @@ async function withReport<T>(
       to,
       month: q.month ?? today.slice(0, 7),
       gstin: q.gstin ?? '',
+      use: report.choices.includes('use') ? (q.use ?? 'all') : 'all',
+      show: report.choices.includes('show') ? (q.show ?? 'all') : 'all',
       today,
       timezone,
     };
     // A report without a choice of branch or GSTIN is of the whole shop.
     const whole = !(report.choices.includes('branch') || report.choices.includes('gstin')) || chosen.length === all.length;
     const branches = whole ? 'All branches' : chosen.map((b) => b.name).join(', ');
-    return use(await report.make(tx, a), { report, a, branches, madeAt }, tx);
+    const made = await report.make(tx, a);
+    const title = made.only ? `${report.title} · ${made.only}` : report.title;
+    return use(made, { report, a, title, branches, madeAt }, tx);
     // One picture of the shop, so that a bill made meanwhile is in all of the tables and totals or in none.
   }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
 }
@@ -98,13 +104,13 @@ async function shown(t: Made['tables'][number]) {
 export function reportRoutes(app: App): void {
   app.get('/reports/:key/file', { config: { access: 'shop' }, schema: { params: z.object({ key: z.string() }), querystring: reportQuery } }, async (req, reply) => {
     requirePermission(req, 'reports.export');
-    const { file, name } = await withReport(req, req.params.key, req.query, async (made, { report, a, branches, madeAt }) => {
+    const { file, name } = await withReport(req, req.params.key, req.query, async (made, { report, a, title, branches, madeAt }) => {
       const rows = made.tables.reduce((n, t) => n + (Array.isArray(t.rows) ? t.rows.length : t.count!), 0);
       if (rows > FILE_ROWS) throw new AppError('REPORT_TOO_LONG');
       const dated = report.choices.includes('period') ? `${a.from}-to-${a.to}` : report.choices.includes('month') ? a.month : a.today;
       const dates = report.choices.includes('period') ? [`${dmy(a.from)} to ${dmy(a.to)}`] : report.choices.includes('month') ? [`Month ${dmy(a.month)}`] : [];
       // Above each table what the screen says around it.
-      const head = [report.title, ...dates, branches, `Made ${dmy(madeAt.slice(0, 10))} ${madeAt.slice(11)}`, ...made.summary.map((s) => `${s.label}: ${s.value}`)];
+      const head = [title, ...dates, branches, `Made ${dmy(madeAt.slice(0, 10))} ${madeAt.slice(11)}`, ...made.summary.map((s) => `${s.label}: ${s.value}`)];
       const sheets = made.tables.map((t) => ({ name: t.name, columns: t.columns, rows: t.rows, total: t.total, above: [...head, ...(t.note ? [t.note] : [])] }));
       return { file: await workbook(sheets), name: `${report.key}-${dated}.xlsx` };
     });
@@ -130,12 +136,12 @@ export function reportRoutes(app: App): void {
     '/reports/:key',
     { config: { access: 'shop' }, schema: { params: z.object({ key: z.string() }), querystring: reportQuery, response: { 200: reportResponse } } },
     async (req) =>
-      withReport(req, req.params.key, req.query, async (made, { report, a, branches, madeAt }) => {
+      withReport(req, req.params.key, req.query, async (made, { report, a, title, branches, madeAt }) => {
         const tables = [];
         for (const t of made.tables) tables.push(await shown(t));
         return {
           key: report.key,
-          title: report.title,
+          title,
           ...(report.choices.includes('period') ? { from: a.from, to: a.to } : {}),
           ...(report.choices.includes('month') ? { month: a.month } : {}),
           branches,

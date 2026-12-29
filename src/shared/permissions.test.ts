@@ -63,6 +63,8 @@ describe("catalogue", () => {
         "suppliers.view", "suppliers.create", "suppliers.edit", "suppliers.status", "purchases.create", "purchases.pay", "purchases.return", "suppliers.financial",
         "attendance.view", "attendance.edit", "salary.view", "salary.edit", "salary.pay", "advance.view", "advance.approve",
         "dashboard.view", "dashboard.profit", "reports.view", "reports.export", "suppliers.reports", "cashbook.reports",
+        "consumables.view", "consumables.create", "consumables.edit", "consumables.delete", "consumables.issue", "consumables.adjust", "consumables.reports",
+        "assets.view", "assets.create", "assets.edit", "assets.delete", "assets.assign", "assets.maintain", "assets.reports",
       ]),
     );
     for (const key of AVAILABLE_PERMISSIONS) expect(ALL_PERMISSIONS).toContain(key);

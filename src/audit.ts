@@ -2,9 +2,11 @@ import type { Tx } from './db/client.ts';
 import { activityLog, platformLog } from './db/schema.ts';
 import type { ActivityKind } from './shared/activity-schemas.ts';
 
-/** Every type of the activity log, and the kind it is filtered by. Entries of type pay need salary.view. */
+/** Every type of the activity log, and the kind it is filtered by. Entries of type pay need salary.view, of type consumable consumables.view, of type asset assets.view. */
 export const LOG_KINDS = {
   product: 'stock',
+  asset: 'assets', // needs assets.view
+  consumable: 'consumables', // about a product for own use: needs consumables.view
   bill: 'bills',
   customer: 'customers',
   udhaar: 'customers',

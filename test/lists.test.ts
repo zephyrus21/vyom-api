@@ -466,7 +466,7 @@ describe('writes', () => {
     expect(reason.statusCode).toBe(201);
     const body = json(await c.owner.get('/lists'));
     expect(body.units.at(-1)).toMatchObject({ name: 'dozen', allowsDecimals: false, productCount: 0 });
-    expect(body.reasons.at(-1)).toEqual({ id: json(reason).id, name: 'Broke in the rain', isLoss: true });
+    expect(body.reasons.at(-1)).toEqual({ id: json(reason).id, name: 'Broke in the rain', isLoss: true, isUse: false });
     expect(await activity(c.shopId)).toEqual(['Added unit dozen.', 'Added reason Broke in the rain.']);
   });
 

@@ -34,12 +34,15 @@ async function worded(tx: Tx, shopId: string, texts: string[], named: boolean): 
   return texts.map((t) => t.replace(DELETED, 'Deleted a customer').split(CUSTOMER).map((part, i) => (i % 2 ? of(part) : part.replace(BARE, ''))).join(''));
 }
 
-async function activityPage(tx: Tx, shopId: string, q: z.infer<typeof activityQuery>, branches: string[], seesPay: boolean, named: boolean) {
-  // What this person may see at all: their own branches and the whole shop's; pay only with salary.view.
+async function activityPage(tx: Tx, shopId: string, q: z.infer<typeof activityQuery>, branches: string[], seesPay: boolean, seesOwn: boolean, seesAssets: boolean, named: boolean) {
+  // What this person may see at all: their own branches and the whole shop's; pay only with salary.view, what is about
+  // own use only with consumables.view; about an asset only with assets.view.
   const visible = and(
     eq(activityLog.shopId, shopId),
     or(isNull(activityLog.branchId), inArray(activityLog.branchId, branches)),
     seesPay ? undefined : ne(activityLog.type, 'pay'),
+    seesOwn ? undefined : ne(activityLog.type, 'consumable'),
+    seesAssets ? undefined : ne(activityLog.type, 'asset'),
   )!;
   const conds: (SQL | undefined)[] = [visible];
   if (q.person) conds.push(eq(activityLog.actor, q.person));
@@ -83,6 +86,6 @@ export function activityRoutes(app: App): void {
     const { shopId, user } = req.shop;
     const branches = [...user.branchIds, ...user.archivedBranchIds];
     if (req.query.branch && !branches.includes(req.query.branch)) throw new AppError('BRANCH_NOT_ALLOWED');
-    return withShop(shopId, (tx) => activityPage(tx, shopId, req.query, branches, hasPermission(user, 'salary.view'), hasPermission(user, 'customers.view')));
+    return withShop(shopId, (tx) => activityPage(tx, shopId, req.query, branches, hasPermission(user, 'salary.view'), hasPermission(user, 'consumables.view'), hasPermission(user, 'assets.view'), hasPermission(user, 'customers.view')));
   });
 }

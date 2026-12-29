@@ -100,6 +100,8 @@ export const expenseCategoryPatchBody = z.strictObject({ name: categoryName.opti
 
 const expenseRow = z.object({
   id: z.uuid(),
+  // The asset it was for. Its name only with assets.view.
+  asset: z.object({ id: z.uuid(), no: z.int(), name: z.string().optional() }).optional(),
   number: z.string(),
   branchId: z.uuid(),
   categoryId: z.uuid(),

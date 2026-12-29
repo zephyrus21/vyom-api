@@ -18,13 +18,16 @@ const today = todayIn('Asia/Kolkata');
 const month = today.slice(0, 7);
 const PERIOD = `from=${month}-01&to=${today}`;
 
-// A day's pay, and with the one expense of 1,000 what was paid out in all.
+// A day's pay, and with the expenses (1,000 and a repair) what was paid out in all.
 const PAY = '47913';
-const PAY_AND_EXPENSE = '48913';
+const PAY_AND_EXPENSE = '115032'; // with the repair of an asset, below
 // What a piece cost, what the 3 left of 5 are worth, and the profit on the one sold at 90,000.
-const COST = ['38117', '114351', '51883'];
+const COST = ['38117', '114351', '51883', '41117'];
 const PRICE_BOUGHT = '29311';
 const OWED = '58622'; // 2 of them: what the supplier is owed
+// An asset bought on credit, and what a repair of it cost.
+const ASSET_PRICE = '73331';
+const REPAIR = '66119';
 
 let app: App;
 let k: Kit;
@@ -33,6 +36,8 @@ let costless: Client;
 let personId: string;
 let earned: string; // what the shop really earned, from which pay could be worked out
 
+// Balances, which suppliers.financial shows: the dashboard's card, the dues report and the purchases.
+const OWED_THERE = ['card dues', 'suppliers-dues', 'suppliers-dues file', 'page /purchases/search', 'page purchase'];
 const without = (...keys: PermissionKey[]) => ALL_PERMISSIONS.filter((p) => !keys.includes(p));
 const post = async (url: string, body: Body, status = 201) => ok(await k.owner.post(url, { requestKey: randomUUID(), ...body }, k.at()), status);
 const has = (text: string, figure: string) => new RegExp(`(?<![0-9a-f.])${figure}(?![0-9a-f])`).test(text.replaceAll(',', ''));
@@ -65,6 +70,15 @@ async function shownTo(c: Client): Promise<[string, string][]> {
     expect(file.statusCode, `${key} ${file.body}`).toBe(200);
     out.push([`${key} file`, unzipped(file.rawPayload)]);
   }
+  // The pages of assets, and the purchases.
+  for (const url of ['/assets', '/assets/tiles', '/purchases/search']) {
+    const r = url === '/purchases/search' ? await c.post(url, {}, k.at()) : await c.get(url);
+    if (r.statusCode === 403) continue;
+    const body = ok(r);
+    out.push([`page ${url}`, r.body]);
+    for (const a of (body.assets as Body[] | undefined) ?? []) out.push([`page asset`, JSON.stringify(ok(await c.get(`/assets/${a.id}`)))]);
+    for (const p of (body.rows as Body[] | undefined) ?? []) out.push([`page purchase`, JSON.stringify(ok(await c.get(`/purchases/${p.id}`)))]);
+  }
   const log = ok(await c.get('/activity'));
   expect(log.next).toBeNull();
   out.push(['activity', JSON.stringify(log)]);
@@ -92,12 +106,28 @@ beforeAll(async () => {
   // A corrected price, which the log tells of.
   ok(await k.owner.put(`/purchases/${bought.id}`, { requestKey: randomUUID(), version: 1, ...purchase(PRICE_BOUGHT) }, k.at()));
 
+  // For own use: bought, one sent back, one used.
+  const roll = await k.item('Zzroll', { price: '0', stock: null, ownUse: true, variant: { costPrice: '41117' } });
+  const other = (await post('/suppliers', { name: 'Other Co', contact: '', phone: '', gstin: '', stateCode: '', address: '', daysToPay: null, note: '' })).id;
+  const rolls = await post('/purchases', { ...purchase('41117'), supplierId: other, billNo: 'B-2', lines: [{ variantId: roll.variant, qty: '3', inPieces: false, price: '41117' }] });
+  await post(`/purchases/${rolls.id}/returns`, { lines: [{ lineNo: 1, qty: '1', inPieces: false }], settle: 'less', valueOff: '0', reason: 'Bad', note: '' });
+  await post('/consumables/use', { variantId: roll.variant, qty: '1', inPieces: false, notes: '' }, 200);
+
   const [category] = await q('select id from expense_category where shop_id = $1 order by sort_order limit 1', [k.shop.shopId]);
   await post('/expenses', { categoryId: category!.id, costDate: today, amount: '1000', gst: null, payee: '', payeeBillNo: '', note: '', months: null, pay: { date: today, parts: [{ way: 'cash', accountId: null, amount: '1000' }] } });
   personId = (await post('/people', { name: 'Zubin', branchId: k.shop.branchId, firstDay: today, rate: { kind: 'daily', amount: PAY, daysOff: '0', holidaysPaid: false } })).id as string;
   ok(await k.owner.post('/attendance/fill', { date: today, mark: 'present' }, k.at()));
   const next = ok(await k.owner.get(`/pay/people/${personId}/next`));
   await post(`/pay/people/${personId}/payslips`, { seen: next.seen, lines: [], takeBack: '0', early: true });
+
+  // Assets: one bought on credit, given to someone, repaired; one sold.
+  const assetsBought = await post('/assets/buy', { newSupplier: { name: 'Cool House' }, billNo: '', billState: 'later', billDate: today, assets: [{ name: 'Zzfridge', price: ASSET_PRICE, gstRate: '18' }, { name: 'Zzphone', price: '100', gstRate: '18' }] });
+  const [fridge, phone] = assetsBought.assets as Body[];
+  const version = async (id: string) => (await q('select version from asset where id = $1', [id]))[0]!.version;
+  const paid = { requestKey: randomUUID(), categoryId: category!.id, costDate: today, amount: REPAIR, pay: { date: today, parts: [{ way: 'cash', accountId: null, amount: REPAIR }] } };
+  await post(`/assets/${fridge!.id}/jobs`, { kind: 'repair', sentOn: today, backOn: today, problem: 'Zzfridge leaks', expense: paid });
+  await post(`/assets/${fridge!.id}/step`, { version: await version(fridge!.id), to: 'person', onDay: today, personId }, 204);
+  await post(`/assets/${phone!.id}/sell`, { version: await version(phone!.id), onDay: today, amount: '40', way: 'cash', lastCountAt: null });
 
   const t = ok(await k.owner.get(`/reports/profit-earned?${PERIOD}`)).tables[0];
   earned = String(t.total[t.columns.findIndex((c: Body) => c.key === 'earned')]).replace(/^-|\.00$/g, '');
@@ -120,7 +150,35 @@ describe('what is shown', () => {
     const shown = await shownTo(costless);
     for (const figure of [...COST, PRICE_BOUGHT]) expect(where(shown, figure), figure).toEqual([]);
     // What is owed is money, not a price: only where suppliers.financial shows balances.
-    expect(where(shown, OWED).filter((name) => !['card dues', 'suppliers-dues', 'suppliers-dues file'].includes(name))).toEqual([]);
+    expect(where(shown, OWED).filter((name) => !OWED_THERE.includes(name))).toEqual([]);
+  });
+
+  it('never names a product for own use to a person without the consumables rights', async () => {
+    const storeman = await k.staff('storeman', without('consumables.view', 'consumables.reports'));
+    // A purchase is a paper: whoever may open it reads all its lines, also those of own use.
+    expect(where(await shownTo(storeman), 'Zzroll').filter((name) => name !== 'page purchase')).toEqual([]);
+    expect(where(await shownTo(k.owner), 'Zzroll')).toEqual(expect.arrayContaining(['stock-used', 'stock-used file', 'stock-movements', 'suppliers-products', 'activity']));
+  });
+
+  it('gives no price of an asset without items.cost, and no repair cost without it or expense.view', async () => {
+    const all = await shownTo(k.owner);
+    expect(where(all, ASSET_PRICE)).toEqual(expect.arrayContaining(['assets-register', 'assets-register file', 'page /assets', 'page asset']));
+    expect(where(all, REPAIR)).toEqual(expect.arrayContaining(['assets-repairs', 'assets-repairs file', 'page asset']));
+    const ofAssets = (names: string[]) => names.filter((n) => /^(assets-|page \/assets|page asset|card assets)/.test(n));
+    // What is owed for it is money, not a price: only where suppliers.financial shows balances.
+    const shown = await shownTo(costless);
+    expect(where(shown, ASSET_PRICE).filter((name) => !OWED_THERE.includes(name))).toEqual([]);
+    expect(ofAssets(where(shown, REPAIR))).toEqual([]);
+    for (const [name, text] of shown) if (name === 'page purchase') expect(text).not.toMatch(/"(price|net|gst|total)":/);
+    const clerk = await k.staff('noexpense', without('expense.view'));
+    expect(ofAssets(where(await shownTo(clerk), REPAIR))).toEqual([]);
+  });
+
+  it('names no asset to a person without the assets rights', async () => {
+    const outsider = await k.staff('outsider', without('assets.view', 'assets.reports'));
+    const shown = await shownTo(outsider);
+    for (const name of ['Zzfridge', 'Zzphone']) expect(shown.filter(([, text]) => text.includes(name)).map(([from]) => from), name).toEqual([]);
+    expect((await shownTo(k.owner)).filter(([, text]) => text.includes('Zzfridge')).map(([from]) => from)).toEqual(expect.arrayContaining(['assets-given', 'activity', 'page purchase']));
   });
 
   it('never gives a person without salary.view the pay', async () => {

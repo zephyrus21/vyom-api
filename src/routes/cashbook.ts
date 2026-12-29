@@ -80,6 +80,8 @@ const PUT_RIGHT: Partial<Record<LineKind, string>> = {
   staff_advance_undone: 'This was written by undoing an advance. Give the advance again.',
   staff_back: 'This was written by an advance paid back. Undo it to put it right.',
   staff_back_undone: 'This was written by undoing an advance paid back. Record it again.',
+  asset_sold: 'This was written by selling an asset. Undo the sale on the asset to put it right.',
+  asset_sold_undone: 'This was written by undoing the sale of an asset. Record the sale again.',
   start: "A count can't be undone. Count the drawer again.",
   count: "A count can't be undone. Count the drawer again.",
   bank_difference: 'This came from a bank check. Check the account again to put it right.',
@@ -122,7 +124,7 @@ export function lineQuery(user: Actor, shopId: string, where: SQL, order: SQL): 
     select l.seq, case when ${whose} then pe.id end as person_id, l.id, l.branch_id, br.name as branch_name, l.account_id, a.name as account_name, l.amount::text as amount, l.way, l.kind,
       l.on_date::text as on_date, ${utc(sql`l.created_at`)} as at, l.actor_name,
       -- An expense's lines carry no words of their own: the expense says what it was.
-      coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, s.name, case when ${whose} then pe.name end, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number, sp.number, sr.number, st.number) as ref,
+      coalesce(nullif(l.note, ''), nullif(x.payee, ''), x.note, s.name, case when ${whose} then pe.name end, ${hasPermission(user, 'assets.view') ? sql`ast.name` : sql`null`}, '') as note, coalesce(b.number, r.number, e.receipt_no, x.number, sp.number, sr.number, st.number, 'A-' || lpad(ast.no::text, greatest(4, length(ast.no::text)), '0')) as ref,
       l.bill_id, l.return_id, l.entry_id, e.customer_id, l.expense_id, l.supplier_payment_id, l.staff_payment_id, l.count_no, l.check_id, l.move_id, l.undoes, l.covers,
       exists (select 1 from cash_line u where u.shop_id = l.shop_id and u.undoes = l.id) as undone,
       -- The drawers a move touches: undoing it needs each of them.
@@ -134,6 +136,8 @@ export function lineQuery(user: Actor, shopId: string, where: SQL, order: SQL): 
     left join bill_return r on r.shop_id = l.shop_id and r.id = l.return_id
     left join customer_entry e on e.shop_id = l.shop_id and e.id = l.entry_id
     left join expense x on x.shop_id = l.shop_id and x.id = l.expense_id
+    left join asset_sale sale on sale.shop_id = l.shop_id and sale.id = l.asset_sale_id
+    left join asset ast on ast.shop_id = sale.shop_id and ast.id = sale.asset_id
     left join supplier_payment sp on sp.shop_id = l.shop_id and sp.id = l.supplier_payment_id
     left join supplier_return sr on sr.shop_id = l.shop_id and sr.id = l.supplier_return_id
     left join staff_payment st on st.shop_id = l.shop_id and st.id = l.staff_payment_id

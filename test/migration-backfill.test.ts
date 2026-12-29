@@ -5,14 +5,17 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
+import { sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { EXPENSE_CATEGORIES, STARTER_LISTS, STARTER_REASONS } from '../src/shared/starter-lists.ts';
+import { ASSET_CATEGORIES, EXPENSE_CATEGORIES, STARTER_LISTS, STARTER_REASONS } from '../src/shared/starter-lists.ts';
 import { ROLE_PRESETS, type PermissionKey } from '../src/shared/permissions.ts';
 import { billTotals } from '../src/shared/bill-math.ts';
 import { formatMoney, formatSignedMoney, parseMoney, parseQty } from '../src/shared/decimal.ts';
+import { todayIn } from '../src/shared/stock-rules.ts';
 import type { Body } from './bill-kit.ts';
 import type { Client } from './helpers.ts';
+import type { Tx } from '../src/db/client.ts';
 
 // Each database is built with drizzle's own migrate(), as scripts/migrate.ts runs it. The name is always
 // TEST_DB_PREFIX (see setup.ts), _mig_ and the worker id, and every database made here is dropped in afterAll.
@@ -29,6 +32,16 @@ const NEW_SHOP_TABLES = [
   'shop_settings', 'category', 'unit', 'stock_reason', 'product', 'variant', 'product_photo',
   'stock', 'stock_batch', 'stock_movement', 'request_key',
 ];
+
+// The columns of 0025 and 0026 on rows that were there before them.
+const since0025 = (table: string, row: Record<string, unknown>) => {
+  if (table === 'product') return { own_use: false };
+  if (table === 'stock') return { counted_at: null };
+  if (table === 'expense') return { asset_id: null, asset_job_id: null };
+  if (table === 'cash_line') return { asset_sale_id: null };
+  if (table === 'stock_movement') return { gives_back: null, person_id: null, by_count: false };
+  return table === 'stock_reason' ? { is_use: row.name === 'Used in the shop' && !row.is_loss } : {};
+};
 
 const ownerUrl = (db: string) => `postgres://vyom_owner:vyom_owner_dev@${HOST}/${db}`;
 const superUrl = (db: string) => `postgres://postgres:postgres@${HOST}/${db}`;
@@ -167,6 +180,11 @@ describe('migration backfill', () => {
     expect(categories[0].n).toBe(any.categories.length);
   });
 
+  it('gives every existing shop the starter asset categories', async () => {
+    const rows = await query(DB, 'select shop_id, name from asset_category order by shop_id, sort_order');
+    expect(rows.map((r) => r.name)).toEqual([...ASSET_CATEGORIES, ...ASSET_CATEGORIES]);
+  });
+
   it('leaves row-level security forced on every shop-owned table', async () => {
     // platform_log has a nullable shop_id for the platform's own log, so it is not shop-owned and has no row-level security.
     const rows = await query(
@@ -219,7 +237,7 @@ const ADDED: Record<string, Record<string, unknown>> = {
   shop_settings: { sell_without_stock: true, show_tiles: true, round_bills: true, receipt_footer: '', return_money: true, return_exchange: true, return_credit: true, return_days: null, loyalty_enabled: false, earn_points: 1, earn_per: 100, points_per_rupee: 10, min_points: 100, offer_percent: 10, offer_cap: 200, staff_see_own: true },
   branch: { gst_scheme: 'regular', upi_account_id: expect.any(String), card_account_id: expect.any(String) },
   product: { counts_stock: true, asks_price: false, returnable: true },
-  stock: { short_qty: 0, short_loose: 0 },
+  stock: { short_qty: 0, short_loose: 0, counted_at: null },
   stock_movement: { bill_number: null, loss_each: null, loss_saved: false },
   variant: { cost_from: null },
   stock_batch: { delivery_id: expect.any(String) },
@@ -271,7 +289,7 @@ describe('customers and bills on a database with part 1 data', () => {
 
     const after = await rowsOf(DB);
     for (const table of OLD_TABLES) {
-      const expected = before[table]!.map((row) => ({ ...row, ...ADDED[table] }));
+      const expected = before[table]!.map((row) => ({ ...row, ...ADDED[table], ...since0025(table, row) }));
       expect(after[table], table).toHaveLength(expected.length);
       expect(after[table], table).toEqual(expect.arrayContaining(expected));
     }
@@ -374,7 +392,7 @@ describe('returns on a database with part 2a data', () => {
     };
     const after = await all();
     for (const table of PART_2A) {
-      const expected = before[table]!.map((row) => ({ ...row, ...added[table]?.(row) }));
+      const expected = before[table]!.map((row) => ({ ...row, ...added[table]?.(row), ...since0025(table, row) }));
       expect(after[table], table).toHaveLength(expected.length);
       expect(after[table], table).toEqual(expect.arrayContaining(expected));
     }
@@ -736,6 +754,7 @@ describe('deliveries on a database with part 3a data', () => {
         ...(table === 'stock_movement' && { loss_each: null, loss_saved: row.is_loss }),
         ...(table === 'variant' && { cost_from: null }),
         ...(table === 'app_user' && { dashboard: null }),
+        ...since0025(table, row),
       }));
       const after = await rows(table);
       expect(after, table).toHaveLength(expected.length);
@@ -807,12 +826,14 @@ describe('staff on a database with data from before it', () => {
     await migrateDb(DB, DRIZZLE);
 
     const after = await all();
-    expect(Object.keys(after).filter((t) => !(t in before)).sort()).toEqual([...STAFF_TABLES].sort());
-    for (const table of STAFF_TABLES) expect(after[table], table).toEqual([]);
+    // Of the tables new since then, only the asset categories start with rows: the starter list of 0026.
+    const assets = ['asset', 'asset_counter', 'asset_step', 'asset_file', 'purchase_asset', 'asset_job', 'asset_sale'];
+    expect(Object.keys(after).filter((t) => !(t in before)).sort()).toEqual([...STAFF_TABLES, ...assets, 'asset_category'].sort());
+    for (const table of [...STAFF_TABLES, ...assets]) expect(after[table], table).toEqual([]);
     const added: Record<string, Record<string, unknown>> = { shop_settings: { staff_see_own: true }, cash_line: { staff_payment_id: null }, app_user: { dashboard: null } };
     for (const [table, rows] of Object.entries(before)) {
       expect(after[table], table).toHaveLength(rows.length);
-      expect(after[table], table).toEqual(expect.arrayContaining(rows.map((row) => ({ ...row, ...added[table] }))));
+      expect(after[table], table).toEqual(expect.arrayContaining(rows.map((row) => ({ ...row, ...added[table], ...since0025(table, row) }))));
     }
   });
 });
@@ -870,7 +891,7 @@ describe('profit and reports on a database with data from before them', () => {
       const after = await rows(table);
       const expected = before[table]!.map((row) => {
         if (table === 'app_user') return { ...row, dashboard: null };
-        if (table === 'expense') return { ...row, months: null, gst_claimed: branchCode.get(row.branch_id) === 'GS' };
+        if (table === 'expense') return { ...row, months: null, gst_claimed: branchCode.get(row.branch_id) === 'GS', ...since0025(table, row) };
         if (table === 'activity_log' && row.type === 'staff' && PAY_NOTES.includes(row.notes as string)) return { ...row, type: 'pay' };
         return row;
       });
@@ -879,5 +900,96 @@ describe('profit and reports on a database with data from before them', () => {
     }
     const forced = await query(DB, "select relname from pg_class where relname in ('shop', 'branch', 'app_user', 'expense', 'activity_log') and relrowsecurity and relforcerowsecurity");
     expect(forced).toHaveLength(5);
+  });
+});
+
+describe('for own use on a database with data from before it', () => {
+  const DB = `${BASE}_own`;
+  const rows = async (table: string) => (await query(DB, `select to_jsonb(t) as row from ${table} t order by to_jsonb(t)::text`)).map((r) => r.row);
+  // As the app reads them: the shop role, under row-level security.
+  async function earned(shopId: string, branchId: string) {
+    // Imported here: an earlier part of this file sets the database settings before the first import of the app.
+    const { reallyEarned } = await import('../src/profit.ts');
+    const pool = new pg.Pool({ connectionString: `postgres://vyom_app:vyom_app_dev@${HOST}/${DB}`, max: 1 });
+    try {
+      return await drizzle(pool).transaction(async (tx) => {
+        await tx.execute(sql`select set_config('app.shop_id', ${shopId}, true)`);
+        return [...(await reallyEarned(tx as unknown as Tx, shopId, [branchId], { from: '2026-01', to: '2026-12' }))];
+      });
+    } finally {
+      await pool.end();
+    }
+  }
+
+  // Every month of 2026 as the code before this update worked it out from the rows below, in paise: Rent 100.00 paid for
+  // September, losses of 40.00 in October and 15.00 in November. The plain "Used in the shop" movement of November has no
+  // loss and no cost, so it is in no figure. Both shops have the same rows. Since the update: `used` and the assets bought and sold, nothing for old rows.
+  async function asBefore(shopId: string) {
+    const [rent] = await query(DB, `select id from expense_category where shop_id = '${shopId}' and name = 'Rent'`);
+    const thisMonth = todayIn('Asia/Kolkata').slice(0, 7);
+    const filled: Record<string, { stock?: bigint; rent?: bigint }> = { '09': { rent: 10000n }, '10': { stock: 4000n }, '11': { stock: 1500n } };
+    return Array.from({ length: 12 }, (_, i) => {
+      const mm = String(i + 1).padStart(2, '0');
+      const { stock = 0n, rent: paid = 0n } = filled[mm] ?? {};
+      return {
+        goods: { sales: 0n, knownSales: 0n, cost: 0n, unknownSales: 0n, notFinal: 0n, qty: '0' },
+        losses: { stock, letGo: 0n, cash: 0n, suppliers: 0n, advances: 0n },
+        used: 0n,
+        expenses: paid ? [{ categoryId: rent!.id as string, name: 'Rent', amount: paid }] : [],
+        charges: 0n, staff: 0n, otherIncome: 0n,
+        earned: -(stock + paid),
+        notCounted: 0n,
+        assetsBought: 0n,
+        assetsSold: 0n,
+        open: { monthOver: `2026-${mm}` < thisMonth, unpaidPeople: 0, waitingExpenses: 0, lossesWithoutCost: 0, usedWithoutCost: 0 },
+      };
+    });
+  }
+
+  it('keeps every row and every month, and makes "Used in the shop" a use', async () => {
+    await createDb(DB);
+    await migrateDb(DB, folderWith(TAGS.slice(0, 25))); // 0000 to 0024
+    await addShops(DB);
+    await query(DB, "insert into shop_settings (shop_id, uses_options, uses_expiry, uses_packs, prices_include_gst, low_stock_level, expiring_soon_days) select id, false, false, false, true, 5, 7 from shop");
+    await query(DB, "insert into money_account (shop_id, name) select id, 'Bank' from shop");
+    await query(DB, `insert into branch (shop_id, name, code, upi_account_id, card_account_id) select s.id, 'Main', 'MN', m.id, m.id from shop s join money_account m on m.shop_id = s.id`);
+    // Alpha has the starter name, untouched but for spaces and case. Beta renamed one and marked another as a loss.
+    await query(DB, `insert into stock_reason (shop_id, name, is_loss, sort_order) select s.id, v.name, v.loss, v.n from shop s join (values
+      ('alpha', ' used In the Shop ', false, 1), ('alpha', 'Damaged', true, 2), ('beta', 'Used in the kitchen', false, 1), ('beta', 'Used in the shop', true, 2)) v(slug, name, loss, n) on v.slug = s.slug`);
+    await query(DB, "insert into unit (shop_id, name, allows_decimals, sort_order) select id, 'pcs', false, 1 from shop");
+    await query(DB, `insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) select u.shop_id, 'Soap', u.id, 0, false from unit u`);
+    await query(DB, 'insert into variant (shop_id, product_id, price, sort_order) select shop_id, id, 10, 1 from product');
+    await query(DB, `insert into stock_movement (shop_id, branch_id, variant_id, type, qty, reason, is_loss, loss_saved, loss_value, actor_name, created_at)
+      select v.shop_id, b.id, v.id, 'out', 1, m.reason, m.loss, m.loss, m.value, 'Owner', m.at::timestamptz from variant v join branch b on b.shop_id = v.shop_id
+      cross join (values ('Damaged', true, 40, '2026-10-05'), ('Damaged', true, 15, '2026-11-05'), ('Used in the shop', false, null, '2026-11-06')) m(reason, loss, value, at)`);
+    await query(DB, "insert into expense_category (shop_id, name, sort_order) select id, 'Rent', 1 from shop");
+    await query(DB, `insert into expense (shop_id, branch_id, number, category_id, cost_date, amount, gst, state, actor_name)
+      select b.shop_id, b.id, 'MN/E/1', c.id, '2026-09-01', 100, 0, 'paid', 'Owner' from branch b join expense_category c on c.shop_id = b.shop_id`);
+    const tables = ['product', 'stock_reason', 'stock_movement', 'expense'];
+    const before: Record<string, Record<string, unknown>[]> = {};
+    for (const table of tables) before[table] = await rows(table);
+    await migrateDb(DB, DRIZZLE);
+
+    // The new code can't read the old schema, so the months before the update are written out above.
+    const both = await query(DB, 'select s.id as shop, b.id as branch from shop s join branch b on b.shop_id = s.id');
+    expect(both).toHaveLength(2);
+    for (const x of both) {
+      const months = await earned(x.shop, x.branch);
+      expect(months.map(([key]) => key)).toEqual(Array.from({ length: 12 }, (_, i) => `2026-${String(i + 1).padStart(2, '0')}|${x.branch}`));
+      expect(months.map(([, month]) => month)).toEqual(await asBefore(x.shop));
+    }
+    for (const table of tables) {
+      const expected = before[table]!.map((row) => {
+        if (table === 'product') return { ...row, own_use: false };
+        if (table === 'stock_reason') return { ...row, is_use: row.name === ' used In the Shop ' };
+        if (table === 'stock_movement') return { ...row, gives_back: null, person_id: null, by_count: false };
+        return { ...row, ...since0025(table, row) };
+      });
+      const after = await rows(table);
+      expect(after, table).toHaveLength(expected.length);
+      expect(after, table).toEqual(expect.arrayContaining(expected));
+    }
+    const forced = await query(DB, "select relname from pg_class where relname in ('product', 'stock_reason', 'stock_movement') and relrowsecurity and relforcerowsecurity");
+    expect(forced).toHaveLength(3);
   });
 });

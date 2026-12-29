@@ -115,8 +115,9 @@ export function checkBranch(req: FastifyRequest): void {
   Object.defineProperty(req, 'branchId', { value: header, enumerable: true });
 }
 
-export function requirePermission(req: FastifyRequest, key: PermissionKey): void {
-  if (!hasPermission(req.shop.user, key)) throw new AppError('FORBIDDEN');
+// A list: any one of them will do.
+export function requirePermission(req: FastifyRequest, key: PermissionKey | PermissionKey[]): void {
+  if (![key].flat().some((k) => hasPermission(req.shop.user, k))) throw new AppError('FORBIDDEN');
 }
 
 export function requireOwner(req: FastifyRequest): void {

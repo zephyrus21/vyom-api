@@ -83,11 +83,11 @@ export const STARTER_LISTS: Record<StarterKey, StarterList> = {
   },
 };
 
-export const STARTER_REASONS: { name: string; isLoss: boolean }[] = [
+export const STARTER_REASONS: { name: string; isLoss: boolean; isUse?: boolean }[] = [
   { name: "Damaged", isLoss: true },
   { name: "Expired", isLoss: true },
   { name: "Lost or stolen", isLoss: true },
-  { name: "Used in the shop", isLoss: false },
+  { name: "Used in the shop", isLoss: false, isUse: true },
   { name: "Given away", isLoss: false },
   { name: "Correction", isLoss: false },
 ];
@@ -97,3 +97,6 @@ export const EXPENSE_CATEGORIES: string[] = [
   "Rent", "Electricity and water", "Phone and internet", "Transport and fuel", "Packaging", "Repairs", "Cleaning", "Stationery",
   "Advertising", "Staff food and welfare", "Salaries and wages", "Goods bought", "Bank charges", "Taxes and fees", "Other",
 ];
+
+// What every shop's asset categories start with. Kept in Settings, Lists.
+export const ASSET_CATEGORIES: string[] = ["Machines", "Furniture", "Devices", "Vehicles", "Tools", "Other"];

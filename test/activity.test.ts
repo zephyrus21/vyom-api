@@ -115,6 +115,19 @@ describe('GET /activity', () => {
     expect((await list(asha.c)).people).toEqual([]);
   });
 
+  it('keeps assets as their own kind, only for assets.view', async () => {
+    const asha = await staff('asha', ['activity.view']);
+    const seer = await staff('seer', ['activity.view', 'assets.view']);
+    await log('asset', 'Added A-0001 Fridge to the assets.');
+    await log('product', 'Added Soap.');
+    expect(await texts(owner, 'kind=assets')).toEqual(['Added A-0001 Fridge to the assets.']);
+    expect(await texts(owner, 'kind=stock')).toEqual(['Added Soap.']);
+    expect((await list(owner, 'kind=assets')).items[0].kind).toBe('assets');
+    expect(await texts(seer.c)).toEqual(['Added A-0001 Fridge to the assets.', 'Added Soap.']);
+    expect(await texts(asha.c)).toEqual(['Added Soap.']);
+    expect(await texts(asha.c, 'kind=assets')).toEqual([]);
+  });
+
   it('names a customer only for customers.view, and leaves raw ids out', async () => {
     const [{ id }] = await asSuperuser("insert into customer (shop_id, name, phone) values ($1, 'Kiran $& Rao', '9876500001') returning id", [shop.shopId]);
     const [{ id: gone }] = await asSuperuser("insert into customer (shop_id, name, phone, archived_at) values ($1, '', '', now()) returning id", [shop.shopId]);

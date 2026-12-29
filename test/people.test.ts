@@ -348,7 +348,7 @@ describe('deleting', () => {
     body(await owner.post(`/people/${gone}/left`, { lastDay: '2026-02-28' }), 204);
     const soon = await add({ name: 'Soon', firstDay: plus(5), opening: { due: '1', advance: '0', onDate: today() } });
     for (const [id, name] of [[gone, 'Gone'], [soon, 'Soon']]) {
-      expect(error(await owner.del(`/people/${id}`), 400, 'VALIDATION')).toBe(`${name} has attendance or pay records, so they can't be deleted.`);
+      expect(error(await owner.del(`/people/${id}`), 400, 'VALIDATION')).toBe(`${name} has records of attendance, pay, supplies or assets, so they can't be deleted.`);
     }
   });
 

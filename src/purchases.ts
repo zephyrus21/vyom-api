@@ -16,7 +16,8 @@ import { addSupplierEntry, lockSupplier, standingOfSupplier, standingsOf, type S
 import { kindsFor } from './shared/bill-schemas.ts';
 import { divideRound, formatMoney, formatQty, formatSignedMoney, parseMoney, parseQty } from './shared/decimal.ts';
 import { AppError } from './shared/errors.ts';
-import { hasPermission } from './shared/permissions.ts';
+import { hasPermission, type Access } from './shared/permissions.ts';
+import { rightFor } from './own-use.ts';
 import type { PurchaseBody, PurchaseCancelBody, PurchaseChangeBody, PurchaseSearchBody } from './shared/purchase-schemas.ts';
 import { purchaseTotals } from './shared/purchases.ts';
 import type { Actor } from './shared/staff-rules.ts';
@@ -123,12 +124,12 @@ export function priceLines(lines: PriceLine[], o: PriceTerms, typedAnyway = fals
 }
 
 // Another live purchase of this supplier with the bill number, in the financial year of the bill date.
-async function refuseSameBill(tx: Tx, who: Who, supplierId: string, billNo: string, billDate: string, self: string | null = null): Promise<void> {
+export async function refuseSameBill(tx: Tx, who: Who, supplierId: string, billNo: string, billDate: string, self: string | null = null, kind: 'purchase' | 'assets' = 'purchase'): Promise<void> {
   const from = financialYearStart(billDate);
   const to = `${Number(from.slice(0, 4)) + 1}${from.slice(4)}`;
   const { rows } = await tx.execute<{ id: string; number: string; billDate: string; shown: string; branchId: string }>(sql`
     select id, number, bill_date::text as "billDate", to_char(bill_date, 'FMDD Mon YYYY') as shown, branch_id as "branchId" from purchase
-    where shop_id = ${who.shopId}::uuid and supplier_id = ${supplierId}::uuid and state = 'live'
+    where shop_id = ${who.shopId}::uuid and supplier_id = ${supplierId}::uuid and state = 'live' and kind = ${kind}
       and bill_date >= ${from}::date and bill_date < ${to}::date and lower(btrim(bill_no)) = lower(${billNo}) and id is distinct from ${self}::uuid
     order by bill_date, number limit 1`);
   const other = rows[0];
@@ -142,6 +143,16 @@ async function refuseSameBill(tx: Tx, who: Who, supplierId: string, billNo: stri
 }
 
 const plusDays = (day: string, days: number) => new Date(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
+/**
+ * The due date after a change. Left out, or sent back as it is, it follows the bill date and the days to pay, unless it was
+ * set by hand: then it isn't what they give.
+ */
+export function followDueDate(sent: string | null | undefined, p: { dueDate: string | null; billDate: string }, billDate: string, fromDays: number | null, toDays: number | null): string | null {
+  const auto = (day: string, days: number | null) => (days === null ? null : plusDays(day, days));
+  if (sent !== undefined && sent !== p.dueDate) return sent;
+  return p.dueDate === auto(p.billDate, fromDays) ? auto(billDate, toDays) : p.dueDate;
+}
 
 /** Everything checked and locked, nothing written. */
 export async function preparePurchase(tx: Tx, who: Who, b: PurchaseBody) {
@@ -422,7 +433,7 @@ async function paidOrReturned(tx: Tx, shopId: string, id: string): Promise<{ pai
 
 // One entry per supplier with what its entries for this purchase are short of or over what is owed now. A supplier the
 // purchase was moved away from ends at zero. The suppliers are locked by the caller.
-async function settleDebt(tx: Tx, who: Who, id: string, supplierId: string, owed: bigint, onDate: string): Promise<void> {
+export async function settleDebt(tx: Tx, who: Who, id: string, supplierId: string, owed: bigint, onDate: string): Promise<void> {
   const { rows } = await tx.execute<{ supplierId: string; sum: string }>(sql`
     select supplier_id as "supplierId", sum(amount)::text as sum from supplier_entry
     where shop_id = ${who.shopId}::uuid and purchase_id = ${id}::uuid and kind = 'purchase' group by supplier_id`);
@@ -484,7 +495,7 @@ export async function lockBranch(tx: Tx, who: Who) {
   return numbering;
 }
 
-async function writeHistory(tx: Tx, who: Who, p: PurchaseRow, what: Change[], notes: string): Promise<void> {
+export async function writeHistory(tx: Tx, who: Who, p: PurchaseRow, what: Change[], notes: string): Promise<void> {
   await tx.insert(purchaseChange).values({ shopId: who.shopId, purchaseId: p.id, actor: who.actor.id, actorName: who.actor.name, what });
   await logActivity(tx, { shopId: who.shopId, branchId: who.branchId, actor: who.actor.id, type: 'purchase', notes });
 }
@@ -623,11 +634,7 @@ export async function changePurchase(tx: Tx, who: Who, p: PurchaseRow, b: Purcha
     const another =
       from.id !== to.id || b.billNo.toLowerCase() !== p.billNo.toLowerCase() || financialYearStart(b.billDate) !== financialYearStart(p.billDate);
     if (another && b.billNo !== '' && !b.sameBillAnyway) await refuseSameBill(tx, who, to.id, b.billNo, b.billDate, p.id);
-    // Left out, or sent back as it is, the due date follows the bill date and the days to pay, unless it was set by hand:
-    // then it isn't what they give.
-    const auto = (billDate: string, days: number | null) => (days === null ? null : plusDays(billDate, days));
-    if (b.dueDate !== undefined && b.dueDate !== p.dueDate) dueDate = b.dueDate;
-    else dueDate = p.dueDate === auto(p.billDate, from.daysToPay) ? auto(b.billDate, to.daysToPay) : p.dueDate;
+    dueDate = followDueDate(b.dueDate, p, b.billDate, from.daysToPay, to.daysToPay);
   }
 
   const header = {
@@ -775,13 +782,13 @@ const toCome = sql`exists (select 1 from supplier_return r join supplier_return_
   where r.shop_id = p.shop_id and r.purchase_id = p.id and r.settle = 'replacement' and r.undone_at is null and rl.qty > rl.arrived + rl.given_up)`;
 const headerColumns = sql`p.id, p.number, p.kind, p.supplier_id as "supplierId", coalesce(s.name, '') as "supplierName", p.bill_no as "billNo",
   p.bill_state as "billState", p.bill_date::text as "billDate", p.state = 'cancelled' as cancelled, ${unpriced} as "pricesMissing",
-  p.kind = 'purchase' and p.bill_state = 'later' as "billMissing", ${toCome} as "stillToCome"`;
+  p.kind <> 'made' and p.bill_state = 'later' as "billMissing", ${toCome} as "stillToCome"`;
 const joined = sql`purchase p left join supplier s on s.shop_id = p.shop_id and s.id = p.supplier_id`;
 
 type Header = {
   id: string;
   number: string;
-  kind: 'purchase' | 'made';
+  kind: 'purchase' | 'made' | 'assets';
   supplierId: string | null;
   supplierName: string;
   billNo: string;
@@ -837,8 +844,13 @@ export async function purchaseDetailOf(tx: Tx, shopId: string, id: string, actor
     where l.shop_id = ${shopId}::uuid and l.purchase_id = ${id}::uuid and not l.removed
     order by l.line_no`);
 
+  // Assets bought have their own lines; their names and numbers are for who sees the register.
+  const bought = head.kind === 'assets' ? await assetLinesOf(tx, shopId, id) : [];
+  const seesAssets = hasPermission(actor, 'assets.view');
   const totals = purchaseTotals(
-    found.rows.map((l) => ({ price: l.price === null ? null : parseMoney(l.price), qty: parseQty(l.qty), gstRate: parseMoney(l.gstRate) })),
+    head.kind === 'assets'
+      ? bought.map((l) => ({ price: parseMoney(l.price), qty: BigInt(l.howMany) * 1000n, gstRate: parseMoney(l.gstRate) }))
+      : found.rows.map((l) => ({ price: l.price === null ? null : parseMoney(l.price), qty: parseQty(l.qty), gstRate: parseMoney(l.gstRate) })),
     {
       pricesWithGst: head.pricesWithGst,
       costWithGst: head.costWithGst,
@@ -894,6 +906,7 @@ export async function purchaseDetailOf(tx: Tx, shopId: string, id: string, actor
     join product pr on pr.shop_id = v.shop_id and pr.id = v.product_id
     where l.shop_id = ${shopId}::uuid and l.purchase_id = ${id}::uuid`);
   const lineNames = new Map(named.rows.map((l) => [l.lineNo, labelOf(l.productName, l.optionValues)]));
+  for (const l of bought) lineNames.set(l.lineNo, seesAssets ? l.name : 'Assets');
   const seesOwed = hasPermission(actor, 'suppliers.financial');
   // A due date is money's matter; the other fields that can hold an amount are the price right's.
   const shown = (field: string) => (field === 'dueDate' ? seesOwed : showCost || SAFE.includes(field));
@@ -906,7 +919,7 @@ export async function purchaseDetailOf(tx: Tx, shopId: string, id: string, actor
   return {
     ...head,
     // Tells no amount: whether anyone without items.cost can still change it.
-    somePriced: found.rows.some((l) => l.price !== null),
+    somePriced: bought.length > 0 || found.rows.some((l) => l.price !== null),
     ...(showCost && {
       amounts: {
         discount: money(discount),
@@ -922,6 +935,19 @@ export async function purchaseDetailOf(tx: Tx, shopId: string, id: string, actor
     }),
     ...(bill && { money: moneyOf(bill) }),
     lines,
+    ...(head.kind === 'assets' && {
+      assetLines: bought.map((l, i) => {
+        const t = totals.lines[i]!;
+        return {
+          lineNo: l.lineNo,
+          name: seesAssets ? l.name : 'Assets',
+          howMany: l.howMany,
+          gstRate: money(l.gstRate),
+          assets: seesAssets ? l.assets : [],
+          ...(showCost && { price: money(l.price), net: formatMoney(t.net), gst: formatMoney(t.gst), total: formatMoney(t.total) }),
+        };
+      }),
+    }),
     photos: photos.rows.map((x) => ({ no: x.no, version: String(x.version) })),
     payments: hasPermission(actor, 'suppliers.financial')
       ? await paymentsOf(tx, shopId, actor, { purchaseId: id })
@@ -938,19 +964,32 @@ export async function purchaseDetailOf(tx: Tx, shopId: string, id: string, actor
 }
 
 // What one row is worth: what it owes, or for goods made here what they cost.
-const rowTotal = sql`case when p.kind = 'purchase'
+const rowTotal = sql`case when p.kind <> 'made'
   then coalesce((select sum(e.amount) from supplier_entry e where e.shop_id = p.shop_id and e.purchase_id = p.id and e.kind = 'purchase'), 0)
   else coalesce((select sum(d.value) from delivery d where d.shop_id = p.shop_id and d.purchase_id = p.id and d.kind = 'made'), 0) end`;
+
+/** The lines of assets bought, each with the assets still there of it. */
+export async function assetLinesOf(tx: Tx, shopId: string, purchaseId: string) {
+  const { rows } = await tx.execute<{ lineNo: number; name: string; howMany: number; price: string; gstRate: string; assets: { id: string; no: number }[] }>(sql`
+    select l.line_no as "lineNo", l.name, l.how_many as "howMany", l.price::text as price, l.gst_rate::text as "gstRate",
+      coalesce((select json_agg(json_build_object('id', a.id, 'no', a.no) order by a.no) from asset a
+        where a.shop_id = l.shop_id and a.purchase_id = l.purchase_id and a.line_no = l.line_no), '[]') as assets
+    from purchase_asset l where l.shop_id = ${shopId}::uuid and l.purchase_id = ${purchaseId}::uuid order by l.line_no`);
+  return rows;
+}
 
 // What cancelled purchases were worth before: their entries and costs are zero now, their lines stay.
 async function totalsBefore(tx: Tx, shopId: string, ids: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   for (const id of ids) {
     const [p] = await tx.select().from(purchase).where(and(eq(purchase.shopId, shopId), eq(purchase.id, id)));
-    const lines = await tx
-      .select({ price: purchaseLine.price, qty: purchaseLine.qty, gstRate: purchaseLine.gstRate })
-      .from(purchaseLine)
-      .where(and(eq(purchaseLine.shopId, shopId), eq(purchaseLine.purchaseId, id), eq(purchaseLine.removed, false)));
+    const lines =
+      p!.kind === 'assets'
+        ? (await assetLinesOf(tx, shopId, id)).map((l) => ({ price: l.price, qty: String(l.howMany), gstRate: l.gstRate }))
+        : await tx
+            .select({ price: purchaseLine.price, qty: purchaseLine.qty, gstRate: purchaseLine.gstRate })
+            .from(purchaseLine)
+            .where(and(eq(purchaseLine.shopId, shopId), eq(purchaseLine.purchaseId, id), eq(purchaseLine.removed, false)));
     out.set(id, formatMoney(priceLines(lines.map((l) => ({ ...l, qty: parseQty(l.qty) })), p!, true).owed));
   }
   return out;
@@ -968,19 +1007,24 @@ export async function searchPurchases(tx: Tx, who: Who, q: PurchaseSearchBody) {
   if (q.from) conds.push(sql`p.bill_date >= ${q.from}::date`);
   if (q.to) conds.push(sql`p.bill_date <= ${q.to}::date`);
   if (q.supplierId) conds.push(sql`p.supplier_id = ${q.supplierId}::uuid`);
+  if (q.show === 'goods') conds.push(sql`p.kind <> 'assets'`);
+  else if (q.show === 'assets') conds.push(sql`p.kind = 'assets'`);
   if (q.search) {
     const { text } = searchPatterns(q.search);
+    const byAsset = hasPermission(who.actor, 'assets.view')
+      ? sql` or p.id in (select purchase_id from purchase_asset where shop_id = ${who.shopId}::uuid and name ilike ${text})`
+      : sql``;
     conds.push(sql`(p.number ilike ${text} or p.bill_no ilike ${text} or s.name ilike ${text} or p.id in (
       select l.purchase_id from purchase_line l
       join variant v on v.shop_id = l.shop_id and v.id = l.variant_id
       join product pr on pr.shop_id = v.shop_id and pr.id = v.product_id
-      where l.shop_id = ${who.shopId}::uuid and not l.removed and pr.name ilike ${text}))`);
+      where l.shop_id = ${who.shopId}::uuid and not l.removed and pr.name ilike ${text})${byAsset})`);
   }
   if (q.state === 'cancelled') conds.push(sql`p.state = 'cancelled'`);
   else if (q.state) {
     conds.push(sql`p.state = 'live'`);
     if (q.state === 'prices_missing') conds.push(unpriced);
-    else if (q.state === 'bill_missing') conds.push(sql`p.kind = 'purchase' and p.bill_state = 'later'`);
+    else if (q.state === 'bill_missing') conds.push(sql`p.kind <> 'made' and p.bill_state = 'later'`);
     else if (q.state === 'still_to_come') conds.push(toCome);
     else {
       const ids = [...bills.values()].filter((b) => b.purchaseId !== 'opening' && (q.state === 'overdue' ? b.state === 'overdue' : b.state !== 'paid'));
@@ -1020,7 +1064,10 @@ export async function unpricedCount(tx: Tx, shopId: string, branchId: string): P
 }
 
 /** The products bought from a supplier that can be bought again, newest first, each with the last price typed. */
-export async function boughtFrom(tx: Tx, shopId: string, supplierId: string, withPrice: boolean) {
+export async function boughtFrom(tx: Tx, shopId: string, supplierId: string, who: Access) {
+  const withPrice = hasPermission(who, 'items.cost');
+  // Goods for sale as before; what is for own use only to someone who may see it.
+  const theirs = hasPermission(who, rightFor(true, 'view')) ? sql`` : sql` and not pr.own_use`;
   const { rows } = await tx.execute<{
     variantId: string; productId: string; productName: string; optionValues: string[]; inPieces: boolean; unitName: string; on: string; price: string | null;
   }>(sql`
@@ -1031,7 +1078,7 @@ export async function boughtFrom(tx: Tx, shopId: string, supplierId: string, wit
       from purchase p
       join purchase_line l on l.shop_id = p.shop_id and l.purchase_id = p.id and not l.removed
       join variant v on v.shop_id = l.shop_id and v.id = l.variant_id and v.archived_at is null
-      join product pr on pr.shop_id = v.shop_id and pr.id = v.product_id and pr.archived_at is null and pr.counts_stock
+      join product pr on pr.shop_id = v.shop_id and pr.id = v.product_id and pr.archived_at is null and pr.counts_stock${theirs}
       join unit u on u.shop_id = pr.shop_id and u.id = pr.unit_id
       left join unit pu on pu.shop_id = pr.shop_id and pu.id = pr.piece_unit_id
       where p.shop_id = ${shopId}::uuid and p.supplier_id = ${supplierId}::uuid and p.state = 'live'

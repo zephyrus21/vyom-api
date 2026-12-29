@@ -1,6 +1,7 @@
 import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import type { App } from '../app.ts';
+import { heldBy } from '../assets.ts';
 import { monthOfPerson } from '../attendance.ts';
 import { logActivity } from '../audit.ts';
 import { enforceAccountLimit, type AccountLimit } from '../auth/account-limit.ts';
@@ -14,6 +15,7 @@ import { factsOf, figuresOf, type Person } from '../people.ts';
 import { paidTo } from '../staff-payments.ts';
 import { formatSignedMoney } from '../shared/decimal.ts';
 import { cardPrefs, dashboardPrefs, dashboardPrefsBody, type CardPrefs } from '../shared/dashboard-schemas.ts';
+import { myAssetsResponse } from '../shared/asset-schemas.ts';
 import { AppError } from '../shared/errors.ts';
 import { daysEarn, nextPeriod, rateOn, type Facts } from '../shared/pay.ts';
 import { changePasswordBody, meResponse, type Me } from '../shared/schemas.ts';
@@ -36,18 +38,19 @@ export const logoUrlFor = (slug: string, hasLogo: boolean, logoVersion: string |
 
 // The shop part of Me. Login, GET /me and the shop routes all build it here.
 export async function shopView(tx: Tx, shopId: string): Promise<Me['shop']> {
-  return (await shopRead(tx, shopId, sql<boolean>`false`)).view;
+  return (await shopRead(tx, shopId, noPage)).view;
 }
 
-// Whether this login has a page of its own: linked to a person, in a shop that shows staff their own. Never the Owner's.
-const linkedAndShown = (userId: string) => sql<boolean>`exists (
-  select 1 from person p join shop_settings s on s.shop_id = p.shop_id
-  where p.shop_id = shop.id and p.app_user_id = ${userId}::uuid and s.staff_see_own)`;
+// The login's own page. Null: linked to nobody, and always for the Owner. Else whether the shop shows staff their own pay.
+const noPage = sql<boolean | null>`null::boolean`;
+const pageOf = (userId: string) => sql<boolean | null>`(
+  select s.staff_see_own from person p join shop_settings s on s.shop_id = p.shop_id
+  where p.shop_id = shop.id and p.app_user_id = ${userId}::uuid limit 1)`;
 
-async function shopRead(tx: Tx, shopId: string, ownPay: SQL<boolean>) {
+async function shopRead(tx: Tx, shopId: string, page: SQL<boolean | null>) {
   const [s] = await tx
     .select({
-      ownPay,
+      page,
       slug: shop.slug,
       name: shop.name,
       tagline: shop.tagline,
@@ -70,7 +73,7 @@ async function shopRead(tx: Tx, shopId: string, ownPay: SQL<boolean>) {
     theme: s.theme as Me['shop']['theme'],
     logoUrl: logoUrlFor(s.slug, s.hasLogo, s.logoVersion),
   };
-  return { view, ownPay: s.ownPay };
+  return { view, page: s.page };
 }
 
 // Row security keeps to the shop, not the person: every read and write of the cards names the person too.
@@ -79,7 +82,7 @@ const ownRow = (shopId: string, userId: string) => and(eq(appUser.shopId, shopId
 // The one place that builds Me, so login and GET /me cannot disagree.
 export async function loadMe(shopId: string, user: MeUser): Promise<Me> {
   return withShop(shopId, async (tx: Tx) => {
-    const { view: shopInfo, ownPay } = await shopRead(tx, shopId, user.role === 'Owner' ? sql<boolean>`false` : linkedAndShown(user.id));
+    const { view: shopInfo, page } = await shopRead(tx, shopId, user.role === 'Owner' ? noPage : pageOf(user.id));
     const branches = await branchesFor(tx, user);
     const [{ dashboard }] = (await tx.select({ dashboard: appUser.dashboard }).from(appUser).where(ownRow(shopId, user.id))) as [{ dashboard: CardPrefs | null }];
     return {
@@ -95,14 +98,16 @@ export async function loadMe(shopId: string, user: MeUser): Promise<Me> {
       branches: branches
         .filter((b) => b.archivedAt === null)
         .map(({ id, name, code, isOpen }) => ({ id, name, code, isOpen })),
-      ownPay,
+      linked: page !== null,
+      ownPay: page === true,
       dashboard: dashboard && cardPrefs(dashboard),
     };
   });
 }
 
 // The person behind the login, the only one these routes ever read. No right is needed, and no branch.
-async function ownPerson(tx: Tx, shopId: string, user: ShopSession['user']): Promise<Person> {
+// `forPay`: attendance and pay, which the shop can hide from its staff. What one holds is shown either way.
+async function ownPerson(tx: Tx, shopId: string, user: ShopSession['user'], forPay = true): Promise<Person> {
   if (user.role === 'Owner') throw new AppError('FORBIDDEN', 'The owner has no attendance or pay of their own here.');
   const [row] = await tx
     .select({ p: person, shown: shopSettings.staffSeeOwn })
@@ -110,7 +115,7 @@ async function ownPerson(tx: Tx, shopId: string, user: ShopSession['user']): Pro
     .innerJoin(shopSettings, eq(shopSettings.shopId, person.shopId))
     .where(and(eq(person.shopId, shopId), eq(person.appUserId, user.id)));
   if (!row) throw new AppError('FORBIDDEN', "Your login isn't linked to a person on the staff.");
-  if (!row.shown) throw new AppError('FORBIDDEN', "This shop doesn't show staff their own attendance and pay.");
+  if (forPay && !row.shown) throw new AppError('FORBIDDEN', "This shop doesn't show staff their own attendance and pay.");
   return row.p;
 }
 
@@ -173,6 +178,12 @@ export function meRoutes(app: App, accountLimit: AccountLimit): void {
   app.get('/me/pay', { config: { access: 'shop' }, schema: { querystring: payMonthQuery, response: { 200: myPayResponse } } }, async (req) => {
     const { shopId, user } = req.shop;
     return withShop(shopId, async (tx) => myPay(tx, shopId, user, await ownPerson(tx, shopId, user), req.query.month));
+  });
+
+  // What the person behind the login holds. No right is needed.
+  app.get('/me/assets', { config: { access: 'shop' }, schema: { response: { 200: myAssetsResponse } } }, async (req) => {
+    const { shopId, user } = req.shop;
+    return withShop(shopId, async (tx) => ({ assets: await heldBy(tx, shopId, (await ownPerson(tx, shopId, user, false)).id) }));
   });
 
   app.get(

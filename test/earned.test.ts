@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { buildApp, type App } from '../src/app.ts';
 import { closeDb, withShop } from '../src/db/client.ts';
 import { reallyEarned } from '../src/profit.ts';
+import { ALL_PERMISSIONS } from '../src/shared/permissions.ts';
 import { addEarned, type Earned } from '../src/shared/profit.ts';
 import { billShop, ok, q, type Body, type Item, type Kit } from './bill-kit.ts';
 import { exchangeForm, type Back } from './exchange-kit.ts';
@@ -104,7 +105,7 @@ describe('the example of the design', () => {
       expect(e.expenses.map((x) => x.amount).sort()).toEqual([paise(5000), paise(9000)]);
       expect([e.charges, e.staff, e.otherIncome, e.notCounted]).toEqual([paise(500), paise(12000), 0n, 0n]);
       expect(e.earned).toBe(paise(5200));
-      expect(e.open).toEqual({ monthOver: false, unpaidPeople: 0, waitingExpenses: 0, lossesWithoutCost: 0 });
+      expect(e.open).toEqual({ monthOver: false, unpaidPeople: 0, waitingExpenses: 0, lossesWithoutCost: 0, usedWithoutCost: 0 });
     });
   }
 });
@@ -272,5 +273,137 @@ describe('staff', () => {
     await payslip(id, { to: '2026-12-01' });
     expect([(await month('2026-11')).staff, (await month()).staff]).toEqual([0n, paise(300)]);
     expect([(await month('2026-11')).open.unpaidPeople, (await month()).open.unpaidPeople]).toEqual([0, 1]);
+  });
+});
+
+describe('used in the shop', () => {
+  const roll = () => k.item('Till roll', { price: '0', stock: null, ownUse: true, variant: { costPrice: '20' } });
+  const use = (i: Item, qty: string) => post('/consumables/use', { variantId: i.variant, qty, inPieces: false, notes: '' }, 200);
+  const count = (i: Item, seen: string, found: string) =>
+    post('/consumables/count', { lines: [{ variantId: i.variant, seen: { packs: seen, loose: '0' }, found: { packs: found, loose: '0' } }] }, 200);
+  const putBack = async (qty: string) => {
+    const [u] = await q("select id from stock_movement where type = 'used' order by created_at limit 1");
+    await post(`/stock/uses/${u!.id}/put-back`, { qty, notes: '' }, 200);
+  };
+  const reasonId = async (where: string) => (await q(`select id from stock_reason where shop_id = $1 and ${where} limit 1`, [k.shop.shopId]))[0]!.id as string;
+  const takeOut = async (i: Item, qty: string) =>
+    post('/stock/out', { variantId: i.variant, qty, inPieces: false, reasonId: await reasonId('is_use'), isLoss: false, notes: '' }, 200);
+  const used = async (m = DEC) => (await month(m)).used;
+  const move = (where: string, day: string) => q(`update stock_movement set created_at = $1 where ${where}`, [`${day}T06:00:00Z`]);
+
+  /** The design's example: 20 rolls for 400; December uses 6 and puts 1 back, January's count finds 11. */
+  async function tillRolls(gst = false) {
+    if (gst) await q("update branch set gstin = '27AAAAA0000A1Z5', gst_state_code = '27'");
+    const i = await roll();
+    const bought = await purchase(i, {}, { qty: '20', price: '20', gstRate: '0' });
+    await use(i, '6');
+    await putBack('1');
+    await count(i, '15', '11');
+    await move("type <> 'in' and not by_count", '2026-12-15');
+    await move('by_count', '2027-01-10');
+    return { i, bought };
+  }
+
+  for (const gst of [false, true]) {
+    it(`takes 100 off December and 80 off January, also after the price is corrected${gst ? ', in a GST branch' : ''}`, async () => {
+      const { i, bought } = await tillRolls(gst);
+      const both = async () => [await used(), await used('2027-01'), (await month()).earned, (await month('2027-01')).earned];
+      expect(await both()).toEqual([paise(100), paise(80), -paise(100), -paise(80)]);
+      ok(await k.owner.put(`/purchases/${bought.id}`, { requestKey: key(), kind: 'purchase', version: 1, supplierId: bought.supplierId, billNo: '', billState: 'none', billDate: '2026-12-05', pricesWithGst: false, typedAnyway: true, charges: '0', typedTotal: null, note: '', lines: [{ lineNo: 1, variantId: i.variant, qty: '20', inPieces: false, price: '25', gstRate: '0' }] }, k.at()));
+      expect(await both()).toEqual([paise(125), paise(100), -paise(125), -paise(100)]);
+      expect(addEarned([...(await rows(DEC, '2027-12')).values()]).used).toBe(paise(225));
+    });
+  }
+
+  it('counts what is put back in January from a December use in January, below zero', async () => {
+    const i = await roll();
+    await stockIn(i, '20');
+    await use(i, '6');
+    await move("type = 'used'", '2026-12-15');
+    await putBack('1');
+    await move("type = 'used_back'", '2027-01-10');
+    expect([await used(), await used('2027-01'), (await month('2027-01')).earned]).toEqual([paise(120), -paise(20), paise(20)]);
+  });
+
+  it('comes to nothing to the paisa when a use is put back in parts, also after its purchase is cancelled', async () => {
+    const i = await roll();
+    const bought = await purchase(i, {}, { qty: '3', price: '33.33', gstRate: '0', });
+    await q('update delivery set value = 100');
+    await use(i, '3');
+    await putBack('1');
+    await putBack('1');
+    await putBack('1');
+    await dated();
+    expect(await used()).toBe(0n);
+    await post(`/purchases/${bought.id}/cancel`, { version: 1, reason: 'wrong' }, 200);
+    expect([await used(), (await month()).open.usedWithoutCost]).toEqual([0n, 0]);
+  });
+
+  it('names a use with no known cost and does not count it', async () => {
+    const i = await k.item('Chalk', { price: '0', stock: null, ownUse: true });
+    await stockIn(i, '5');
+    await use(i, '2');
+    await putBack('1');
+    await dated();
+    const e = await month();
+    expect([e.used, e.earned, e.open.usedWithoutCost]).toEqual([0n, 0n, 1]);
+    const note = async () => ok(await k.owner.get('/reports/stock-used?from=2026-12-01&to=2026-12-31', k.at())).tables[0].note;
+    expect(await note()).toBe('1 use has no known cost.');
+    // Put back whole, in a later month: nothing of it is left to have a cost.
+    await putBack('1');
+    await move("created_at > '2026-12-20'", '2027-01-10');
+    expect([(await month()).open.usedWithoutCost, await note()]).toEqual([0, undefined]);
+  });
+
+  it('has a use of goods for sale in the line, no longer in not counted, where one from before stays', async () => {
+    const sugar = await goods('Sugar', '60', '40');
+    await takeOut(sugar, '2');
+    // As a movement made before the update: taken out, for a reason that is no loss.
+    await post('/stock/out', { variantId: sugar.variant, qty: '1', inPieces: false, reasonId: await reasonId('not is_loss and not is_use'), isLoss: false, notes: '' }, 200);
+    await q("update stock_movement set reason = 'Used in the shop' where type = 'out'");
+    await dated();
+    const e = await month();
+    expect([e.used, e.notCounted, e.losses.stock, e.earned]).toEqual([paise(80), paise(40), 0n, -paise(80)]);
+    await putBack('2');
+    await dated();
+    expect(await used()).toBe(0n);
+  });
+});
+
+describe('assets bought and sold', () => {
+  const buy = async (price: string, howMany = 1, billDate = '2026-12-10') =>
+    post('/assets/buy', { newSupplier: { name: `S ${key().slice(0, 6)}` }, billNo: '', billState: 'later', billDate, assets: [{ name: 'Fridge', price, gstRate: '18', howMany }] });
+  const version = async (table: string, id: string) => (await q(`select version from ${table} where id = $1`, [id]))[0]!.version as number;
+  const sell = async (id: string, amount: string) =>
+    post(`/assets/${id}/sell`, { version: await version('asset', id), onDay: '2026-12-28', amount, way: 'upi', lastCountAt: null });
+
+  it('are named beside what the shop really earned, never part of it, and only with items.cost', async () => {
+    const made = await buy('36000', 2);
+    await buy('100', 1, '2026-11-05');
+    const cancelled = await buy('7000');
+    ok(await k.owner.post(`/assets/purchases/${cancelled.purchaseId}/cancel`, { requestKey: key(), version: await version('purchase', cancelled.purchaseId), reason: 'No' }, k.at()));
+    const sale = await sell(made.assets[0].id, '5000');
+    const undone = await sell(made.assets[1].id, '900');
+    ok(await k.owner.post(`/assets/sales/${undone.saleId}/undo`, { requestKey: key(), reason: 'No' }, k.at()));
+    expect(sale.saleId).toBeTruthy();
+
+    const e = await month();
+    expect([e.assetsBought, e.assetsSold, e.earned]).toEqual([paise(72000), paise(5000), 0n]);
+    const all = addEarned([...(await rows('2026-11', DEC)).values()]);
+    expect([all.assetsBought, all.assetsSold]).toEqual([paise(72100), paise(5000)]);
+
+    const card = ok(await k.owner.get('/dashboard/earned?from=2026-12-01&to=2026-12-28', k.at()));
+    expect(card).toMatchObject({ earned: '0.00', assetsBought: '72000.00', assetsSold: '5000.00' });
+    const report = async (c = k.owner) => ok(await c.get('/reports/profit-earned?from=2026-12-01&to=2026-12-28', k.at())).tables[0];
+    const t = await report();
+    const cell = (key_: string) => t.total[t.columns.findIndex((c: Body) => c.key === key_)];
+    expect([cell('assetsBought'), cell('assetsSold'), cell('earned')]).toEqual(['72000.00', '5000.00', '0.00']);
+
+    const costless = await k.staff('costless', ALL_PERMISSIONS.filter((p) => p !== 'items.cost'));
+    const theirs = ok(await costless.get('/dashboard/earned?from=2026-12-01&to=2026-12-28', k.at()));
+    expect(Object.keys(theirs)).not.toContain('assetsBought');
+    expect(Object.keys(theirs)).not.toContain('assetsSold');
+    expect((await report(costless)).columns.map((c: Body) => c.key)).not.toContain('assetsBought');
+    expect((await report(costless)).columns.map((c: Body) => c.key)).not.toContain('assetsSold');
   });
 });

@@ -434,6 +434,31 @@ describe('starter lists, products and stock with row-level security', () => {
     expect(remove).toMatch(/permission denied/);
   });
 
+  it('keeps what a use is put back to, and who took it, within the shop', async () => {
+    const person = async (of: typeof a) => (await asSuperuser("insert into person (shop_id, branch_id, name) values ($1, $2, 'Ravi') returning id", [of.shopId, of.branchId]))[0]!.id as string;
+    const [mine, theirs] = [await person(a), await person(b)];
+    const move = (type: string, over: { gives?: string | null; person?: string | null } = {}) =>
+      withShop(a.shopId, (tx) =>
+        tx.execute(sql`
+          insert into stock_movement (shop_id, branch_id, variant_id, type, qty, actor_name, gives_back, person_id)
+          values (${a.shopId}, ${a.branchId}, ${aProduct.variantId}, ${type}, 1, 'Owner', ${over.gives ?? null}, ${over.person ?? null}) returning id`),
+      );
+    const use = (await move('used', { person: mine })).rows[0]!.id as string;
+    await move('used_back', { gives: use });
+    expect(await rejectionText(move('used_back', { gives: bProduct.movementId }))).toMatch(/foreign key/);
+    expect(await rejectionText(move('used', { person: theirs }))).toMatch(/foreign key/);
+    expect(await rejectionText(move('used_back'))).toMatch(/check constraint/);
+    expect(await rejectionText(move('used', { gives: use }))).toMatch(/check constraint/);
+    expect(await rejectionText(move('out', { person: mine }))).toMatch(/check constraint/);
+    expect(await rejectionText(withShop(a.shopId, (tx) => tx.execute(sql`update stock_movement set by_count = true`)))).toMatch(/permission denied/);
+  });
+
+  it('refuses an own-use product that is not counted, and a reason that is both a loss and a use', async () => {
+    for (const text of [sql`update product set own_use = true, counts_stock = false`, sql`update stock_reason set is_loss = true, is_use = true`]) {
+      expect(await rejectionText(withShop(a.shopId, (tx) => tx.execute(text)))).toMatch(/check constraint/);
+    }
+  });
+
   // Each case is built when it runs: the product ids exist only after beforeEach.
   const badRows: [string, () => ReturnType<typeof sql>][] = [
     ['a product with no unit unless it is archived', () => sql`insert into product (shop_id, name, unit_id, gst_rate, tracks_expiry) values (${a.shopId}, 'No unit', null, 5, false)`],
@@ -1288,5 +1313,109 @@ describe('staff tables with row-level security', () => {
     const undo = () => insertSql('person_entry', { ...mine.rows.entry, kind: 'payslip_undone', due: '-10000', advance: '2000', undoes: mine.entryId });
     await run(undo());
     expect(await refused(undo())).toMatch(/person_entry_shop_undoes_key/);
+  });
+});
+
+// ─── The asset register ─────────────────────────────────────────────────────
+const ASSET_TABLES = ['asset_category', 'asset', 'asset_counter', 'asset_step', 'asset_file', 'purchase_asset', 'asset_job', 'asset_sale'];
+
+async function seedAssets(shopId: string, branchId: string) {
+  return withShop(shopId, async (tx) => {
+    const one = async (text: ReturnType<typeof sql>) => (await tx.execute(text)).rows[0] as Record<string, string>;
+    const person = (await one(personSql(shopId, branchId))).id!;
+    const [{ id: category }] = (await tx.execute(sql`select id from asset_category order by sort_order limit 1`)).rows as { id: string }[];
+    const asset = { shop_id: shopId, branch_id: branchId, no: 1, name: 'Scale', category_id: category };
+    const id = (await one(insertSql('asset', asset))).id!;
+    await tx.execute(insertSql('asset_counter', { shop_id: shopId, last: 1 }));
+    const step = { shop_id: shopId, asset_id: id, seq: 1, kind: 'state', on_day: '2026-12-01', from_state: 'shop', to_state: 'broken', actor_name: 'Owner' };
+    await tx.execute(insertSql('asset_step', step));
+    const file = { shop_id: shopId, asset_id: id, no: 1, name: 'x', type: 'application/pdf', bytes: Buffer.from('%PDF-'), size: 5 };
+    await tx.execute(insertSql('asset_file', file));
+    const supplier = (await one(insertSql('supplier', { shop_id: shopId, name: 'Fittings Co' }))).id!;
+    const purchase = (await one(insertSql('purchase', { shop_id: shopId, branch_id: branchId, number: 'P/1', kind: 'assets', supplier_id: supplier, bill_state: 'later', bill_date: '2026-12-01', prices_with_gst: true, cost_with_gst: true, actor_name: 'Owner' }))).id!;
+    const line = { shop_id: shopId, purchase_id: purchase, line_no: 1, name: 'Scale', how_many: 1, price: '10.00', gst_rate: '0' };
+    await tx.execute(insertSql('purchase_asset', line));
+    const job = { shop_id: shopId, asset_id: id, kind: 'repair', sent_on: '2026-12-01', actor_name: 'Owner' };
+    const jobId = (await one(insertSql('asset_job', job))).id!;
+    const sale = { shop_id: shopId, asset_id: id, branch_id: branchId, on_day: '2026-12-01', amount: '5.00', way: 'cash', actor_name: 'Owner' };
+    await tx.execute(insertSql('asset_sale', sale));
+    return { person, category, id, purchase, jobId, rows: { asset, step, file, line, job, sale } };
+  });
+}
+
+describe('the asset tables with row-level security', () => {
+  let mine: Awaited<ReturnType<typeof seedAssets>>;
+  let theirs: Awaited<ReturnType<typeof seedAssets>>;
+
+  beforeEach(async () => {
+    mine = await seedAssets(a.shopId, a.branchId);
+    theirs = await seedAssets(b.shopId, b.branchId);
+  });
+
+  const run = (text: ReturnType<typeof sql>) => withShop(a.shopId, async (tx) => (await tx.execute(text)).rows);
+  const refused = (text: ReturnType<typeof sql>) => rejectionText(run(text));
+
+  it('shows only the current shop, and nothing with no shop set', async () => {
+    for (const table of ASSET_TABLES) {
+      expect(new Set((await run(sql.raw(`select shop_id from ${table}`))).map((r) => r.shop_id)), table).toEqual(new Set([a.shopId]));
+      expect(await rawAppQuery(`select * from ${table}`), table).toHaveLength(0);
+    }
+  });
+
+  it("inserts nothing as another shop, or pointing at another shop's rows", async () => {
+    const m = mine.rows;
+    expect(await refused(insertSql('asset', { ...theirs.rows.asset, no: 2 }))).toMatch(/row-level security/);
+    const atThem: [string, ReturnType<typeof sql>][] = [
+      ['an asset in their branch', insertSql('asset', { ...m.asset, no: 2, branch_id: b.branchId })],
+      ['an asset of their category', insertSql('asset', { ...m.asset, no: 2, category_id: theirs.category })],
+      ['an asset with their person', insertSql('asset', { ...m.asset, no: 2, state: 'person', person_id: theirs.person })],
+      ['a step of their asset', insertSql('asset_step', { ...m.step, asset_id: theirs.id, seq: 2 })],
+      ['a step with their person', insertSql('asset_step', { ...m.step, seq: 2, to_state: 'person', person_id: theirs.person })],
+      ['a step to their branch', insertSql('asset_step', { ...m.step, seq: 2, kind: 'branch', to_branch_id: b.branchId })],
+      ['a file of their asset', insertSql('asset_file', { ...m.file, asset_id: theirs.id, no: 2 })],
+      ['a line of their purchase', insertSql('purchase_asset', { ...m.line, purchase_id: theirs.purchase, line_no: 2 })],
+      ['a job of their asset', insertSql('asset_job', { ...m.job, asset_id: theirs.id })],
+      ['a sale of their asset', insertSql('asset_sale', { ...m.sale, asset_id: theirs.id })],
+      ['a sale in their branch', insertSql('asset_sale', { ...m.sale, branch_id: b.branchId, undone_at: '2026-12-02' })],
+    ];
+    for (const [what, text] of atThem) expect(await refused(text), what).toMatch(/foreign key/);
+  });
+
+  it('never changes or removes a step, and keeps it when its author goes', async () => {
+    expect(await refused(sql`update asset_step set note = 'x'`)).toMatch(/permission denied/);
+    expect(await refused(sql`delete from asset_step`)).toMatch(/permission denied/);
+    expect(await refused(sql`delete from asset where id = ${mine.id}`)).toMatch(/foreign key/);
+    const login = await seedStaff(a.shopId, { userId: 'clerk', branchIds: [a.branchId] });
+    await run(insertSql('asset_step', { ...mine.rows.step, seq: 2, actor: login }));
+    await run(sql`delete from app_user where id = ${login}`);
+    expect(await asSuperuser('select actor from asset_step where asset_id = $1 and seq = 2', [mine.id])).toEqual([{ actor: null }]);
+  });
+
+  it('changes only what closes a job, puts a price right or undoes a sale', async () => {
+    for (const text of [
+      sql`update purchase_asset set name = 'x'`, sql`update purchase_asset set how_many = 2`, sql`delete from purchase_asset`,
+      sql`update asset_job set problem = 'x'`, sql`delete from asset_job`,
+      sql`update asset_sale set amount = 1`, sql`delete from asset_sale`,
+    ]) expect(await refused(text)).toMatch(/permission denied/);
+    await run(sql`update purchase_asset set price = 11, gst_rate = 5`);
+    await run(sql`update asset_job set back_on = '2026-12-02', done = 'x'`);
+    await run(sql`update asset_sale set undone_at = now(), undone_reason = 'x'`);
+  });
+
+  it('refuses figures and words that cannot be', async () => {
+    const m = mine.rows;
+    const bad: [string, Record<string, unknown>, Record<string, unknown>[]][] = [
+      ['purchase_asset', { ...m.line, line_no: 2 }, [{ how_many: 0 }, { how_many: 51 }, { price: '-1' }, { price: 'NaN' }, { gst_rate: '41' }]],
+      ['asset_job', { ...m.job, kind: 'service' }, [{ kind: 'wash' }, { back_on: '2026-11-30' }]],
+      ['asset_sale', { ...m.sale, undone_at: '2026-12-02' }, [{ amount: '0' }, { way: 'barter' }, { way: 'upi' }]],
+      ['asset', { ...m.asset, no: 9 }, [{ state: 'sold' }, { state: 'person' }, { person_id: mine.person }, { service_months: 0 }, { service_months: 121 }, { condition: 'fine' }, { price: '-1' }, { price: 'NaN' }]],
+      ['asset_step', { ...m.step, seq: 9 }, [{ kind: 'move' }, { to_state: 'sold' }, { to_state: 'person' }, { person_id: mine.person }, { to_state: 'gone' }, { why: 'sold' }, { to_state: 'gone', why: 'burnt' }, { kind: 'branch' }, { to_branch_id: a.branchId }]],
+      ['asset_file', { ...m.file, no: 2 }, [{ no: 0 }, { no: 11 }, { type: 'image/gif' }]],
+    ];
+    for (const [table, row, changes] of bad) {
+      for (const change of changes) expect(await refused(insertSql(table, { ...row, ...change })), `${table} ${JSON.stringify(change)}`).toMatch(/check constraint/);
+    }
+    expect(await refused(insertSql('asset', m.asset))).toMatch(/asset_shop_no_key/);
+    expect(await refused(insertSql('asset_step', m.step))).toMatch(/duplicate key/);
   });
 });

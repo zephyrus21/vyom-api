@@ -2,12 +2,12 @@
 // Quantities are bigint thousandths (a pack's count, or pieces); money is bigint paise. Stock is kept in piles of one
 // delivery and date; deliveries.ts keeps the deliveries and what each sale and loss took from them.
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { ROW_LOCK } from './auth/credentials.ts';
 import type { Tx } from './db/client.ts';
-import { delivery, product, shop, stock, stockBatch, stockMovement, unit, variant } from './db/schema.ts';
+import { delivery, person, personStint, product, shop, stock, stockBatch, stockMovement, unit, variant } from './db/schema.ts';
 import { arrive, baseOf, comeIn, settleFromStock, usesOf, waitingOf, writeUses, type NewUse, type Use } from './deliveries.ts';
 import { AppError } from './shared/errors.ts';
 import { divideRound, formatMoney, formatQty, lineValue, parseMoney, parseQty } from './shared/decimal.ts';
@@ -32,6 +32,7 @@ export type LockedVariant = {
   gstRate: bigint; // percent in hundredths, as bill-math takes it
   countsStock: boolean;
   asksPrice: boolean;
+  ownUse: boolean;
 };
 // A stock_movement row not yet written. A bill writes its movements once it has its number, which is locked last.
 export type Movement = typeof stockMovement.$inferInsert & { id: string };
@@ -72,6 +73,7 @@ export async function lockForStock(
       costPrice: variant.costPrice,
       piecePrice: variant.piecePrice,
       productName: product.name,
+      ownUse: product.ownUse,
       packSize: product.packSize,
       tracksExpiry: product.tracksExpiry,
       unitId: unit.id,
@@ -114,6 +116,7 @@ export async function lockForStock(
       gstRate: parseMoney(r.gstRate),
       countsStock: r.countsStock,
       asksPrice: r.asksPrice,
+      ownUse: r.ownUse,
     });
   }
 
@@ -133,7 +136,7 @@ export async function lockForStock(
 }
 
 // The amount must be above zero and whole where its unit does not allow decimals. Packs are always whole.
-function checkAmount(v: LockedVariant, qty: bigint, inPieces: boolean, opening = false): void {
+export function checkAmount(v: LockedVariant, qty: bigint, inPieces: boolean, opening = false): void {
   if (qty <= 0n) throw new AppError('VALIDATION', 'Enter an amount above zero.');
   // The same words as the stock form (lib/stock-form.ts in the UI).
   const cantSplit = (unitName: string) => new AppError('VALIDATION', `Enter a whole number, such as 2. “${unitName}” can't be split.`);
@@ -209,10 +212,13 @@ async function findBatch(tx: Tx, t: StockTarget, v: LockedVariant, batchId: stri
 }
 
 type Move = {
-  type: 'opening' | 'in' | 'out' | 'write_off' | 'expiry_change' | 'sale' | 'sale_cancel' | 'sale_return' | 'count';
+  type: 'opening' | 'in' | 'out' | 'write_off' | 'expiry_change' | 'sale' | 'sale_cancel' | 'sale_return' | 'count' | 'used' | 'used_back';
   qty: bigint;
   inPieces: boolean;
-  reason?: string;
+  reason?: string | null;
+  givesBack?: string;
+  personId?: string | null;
+  byCount?: boolean;
   isLoss?: boolean;
   lossEach?: string | null;
   source?: string;
@@ -243,6 +249,14 @@ export async function writeMovements(tx: Tx, movements: Movement[], billNumber: 
 async function record(tx: Tx, t: StockTarget, v: LockedVariant, m: Move): Promise<string> {
   const row = movement(t, v, m);
   await writeMovements(tx, [row]);
+  return row.id;
+}
+
+// For what a count reads in order: uses, put-backs and found stock. The time is that of the write, after the locks, not of
+// the transaction's start, so that "since the last count" holds when two transactions overlap.
+export async function recordNow(tx: Tx, t: StockTarget, v: LockedVariant, m: Move): Promise<string> {
+  const row = movement(t, v, m);
+  await tx.insert(stockMovement).values({ ...row, createdAt: sql`clock_timestamp()` });
   return row.id;
 }
 
@@ -381,7 +395,7 @@ export async function sellableBatches(tx: Tx, t: StockTarget, v: LockedVariant):
 }
 
 // What each batch gave, as uses of its delivery.
-const usedFrom = (v: LockedVariant, before: Batch[], after: Batch[], inPieces: boolean): NewUse[] =>
+export const usedFrom = (v: LockedVariant, before: Batch[], after: Batch[], inPieces: boolean): NewUse[] =>
   before.flatMap((b, i) => {
     const qty = baseOf(v.packSize, b.packs, b.loose) - baseOf(v.packSize, after[i]!.packs, after[i]!.loose);
     return qty > 0n ? [{ variantId: v.id, place: 'delivery' as const, deliveryId: b.deliveryId, expiryDate: b.expiryDate, qty, inPieces }] : [];
@@ -394,19 +408,25 @@ const onHandText = (v: LockedVariant, batches: Batch[]) =>
     v.pieceUnit?.name ?? null,
   );
 
-// Stock out, one movement however many batches it touches. Each takes from the soonest batch first, expired ones
-// included. Nothing is written until the whole amount is known to be on hand, so it never makes a shortage.
+// Out of the batches, soonest first, expired ones included. Nothing is written until the whole amount is known to be on
+// hand, so it never makes a shortage. Answers what each delivery gave.
+async function takeOut(tx: Tx, t: StockTarget, v: LockedVariant, qty: bigint, inPieces: boolean, hint = ''): Promise<NewUse[]> {
+  checkAmount(v, qty, inPieces);
+  const before = await readBatches(tx, t, v);
+  const after = before.map((b) => ({ ...b }));
+  if (take(v, after, qty, inPieces) > 0n) throw new AppError('NOT_ENOUGH_STOCK', `Only ${onHandText(v, before)} in stock.${hint}`);
+  await applyBatches(tx, before, after);
+  return usedFrom(v, before, after, inPieces);
+}
+
+// Stock out, one movement however many batches it touches.
 export async function removeStock(
   tx: Tx,
   t: StockTarget,
   v: LockedVariant,
   o: { qty: bigint; inPieces: boolean; reason: string; isLoss: boolean; notes: string },
 ): Promise<void> {
-  checkAmount(v, o.qty, o.inPieces);
-  const before = await readBatches(tx, t, v);
-  const after = before.map((b) => ({ ...b }));
-  if (take(v, after, o.qty, o.inPieces) > 0n) throw new AppError('NOT_ENOUGH_STOCK', `Only ${onHandText(v, before)} in stock.`);
-  await applyBatches(tx, before, after);
+  const uses = await takeOut(tx, t, v, o.qty, o.inPieces);
   const movementId = await record(tx, t, v, {
     type: 'out',
     qty: o.qty,
@@ -416,7 +436,42 @@ export async function removeStock(
     lossEach: o.isLoss ? lossEach(v, o.qty, o.inPieces) : null,
     notes: o.notes,
   });
-  await writeUses(tx, t, usedFrom(v, before, after, o.inPieces).map((u) => ({ ...u, movementId })));
+  await writeUses(tx, t, uses.map((u) => ({ ...u, movementId })));
+}
+
+/**
+ * Used in the shop: like stock out, but no loss. Answers the movement's id. The figure kept for what has no price is the
+ * cost price only: a use with no known cost is named, never valued at the selling price.
+ */
+export async function useStock(
+  tx: Tx,
+  t: StockTarget,
+  v: LockedVariant,
+  o: { qty: bigint; inPieces: boolean; personId: string | null; reason: string; notes: string; byCount: boolean },
+): Promise<string> {
+  if (o.personId !== null) {
+    const day = await today(tx, t.shopId);
+    const [there] = await tx
+      .select({ id: person.id })
+      .from(person)
+      .innerJoin(personStint, and(eq(personStint.shopId, person.shopId), eq(personStint.personId, person.id)))
+      .where(and(eq(person.shopId, t.shopId), eq(person.id, o.personId), eq(person.branchId, t.branchId), lte(personStint.fromDay, day), or(isNull(personStint.toDay), gte(personStint.toDay, day))))
+      .limit(1);
+    if (!there) throw new AppError('VALIDATION', 'Choose someone from the Staff list who works at this branch now.');
+  }
+  const uses = await takeOut(tx, t, v, o.qty, o.inPieces, v.ownUse ? ' Count it first.' : '');
+  const movementId = await recordNow(tx, t, v, {
+    type: 'used',
+    qty: o.qty,
+    inPieces: o.inPieces,
+    reason: o.reason || null,
+    lossEach: v.costPrice === null ? null : lossEach(v, o.qty, o.inPieces),
+    personId: o.personId,
+    byCount: o.byCount,
+    notes: o.notes,
+  });
+  await writeUses(tx, t, uses.map((u) => ({ ...u, movementId })));
+  return movementId;
 }
 
 /**

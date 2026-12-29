@@ -75,7 +75,7 @@ export async function partsOf(tx: Tx, who: Who, pay: ExpensePaymentBody, amount:
  * The lines of money paid out in parts, on the day it moved. Also for supplier and staff payments. Answers whether cash was recorded
  * as paid before the last count.
  */
-export async function linesOut(tx: Tx, who: Who, parts: Part[], pay: ExpensePaymentBody, kind: 'expense' | 'supplier' | 'supplier_back' | 'staff_pay' | 'staff_advance' | 'staff_back', source: Source): Promise<boolean> {
+export async function linesOut(tx: Tx, who: Who, parts: Part[], pay: ExpensePaymentBody, kind: 'expense' | 'supplier' | 'supplier_back' | 'staff_pay' | 'staff_advance' | 'staff_back' | 'asset_sold', source: Source): Promise<boolean> {
   const hasCash = parts.some((p) => p.way === 'cash');
   const drawer = hasCash ? (await lockDrawers(tx, who.shopId, [who.branchId])).get(who.branchId)! : null;
   if (drawer) checkSeenCount(drawer, pay.lastCountAt);
@@ -86,8 +86,8 @@ export async function linesOut(tx: Tx, who: Who, parts: Part[], pay: ExpensePaym
     parts.map((p): NewLine => ({
       branchId: who.branchId,
       accountId: p.accountId,
-      // 'supplier_back' and 'staff_back' are money coming in.
-      amount: kind === 'supplier_back' || kind === 'staff_back' ? parseMoney(p.amount) : -parseMoney(p.amount),
+      // 'supplier_back', 'staff_back' and 'asset_sold' are money coming in.
+      amount: kind === 'supplier_back' || kind === 'staff_back' || kind === 'asset_sold' ? parseMoney(p.amount) : -parseMoney(p.amount),
       way: p.way,
       kind,
       onDate: pay.date,
@@ -106,7 +106,7 @@ async function payOut(tx: Tx, who: Who, e: { id: string; number: string }, parts
 }
 
 /** Records an expense: paid, waiting, or waiting with the cash already taken. Returns its id. */
-export async function createExpense(tx: Tx, who: Who, b: ExpenseBody): Promise<string> {
+export async function createExpense(tx: Tx, who: Who, b: ExpenseBody, of?: { assetId: string; assetJobId: string }): Promise<string> {
   const mayPay = hasPermission(who.actor, 'expense.pay');
   if (b.pay && !mayPay) {
     const [only, ...more] = b.pay.parts;
@@ -134,6 +134,7 @@ export async function createExpense(tx: Tx, who: Who, b: ExpenseBody): Promise<s
       shopId: who.shopId,
       branchId: who.branchId,
       number,
+      ...of,
       categoryId: b.categoryId,
       costDate: b.costDate,
       paidDate: b.pay?.date ?? null,
@@ -265,7 +266,7 @@ export async function linesBack(
   who: Who,
   parts: { way: string; accountId: string | null; amount: string }[],
   cashBack: ExpenseUndoBody['cashBack'],
-  kind: 'expense_undone' | 'supplier_undone' | 'supplier_back_undone' | 'staff_pay_undone' | 'staff_advance_undone' | 'staff_back_undone',
+  kind: 'expense_undone' | 'supplier_undone' | 'supplier_back_undone' | 'staff_pay_undone' | 'staff_advance_undone' | 'staff_back_undone' | 'asset_sold_undone',
   source: Source,
 ): Promise<boolean> {
   // Cash first, as it was paid out.
@@ -279,8 +280,8 @@ export async function linesBack(
     parts.map((p): NewLine => ({
       branchId: who.branchId,
       accountId: p.accountId,
-      // What had come back, from a supplier or from staff, goes out again.
-      amount: kind === 'supplier_back_undone' || kind === 'staff_back_undone' ? -parseMoney(p.amount) : parseMoney(p.amount),
+      // What had come in, from a supplier, from staff or for an asset, goes out again.
+      amount: kind === 'supplier_back_undone' || kind === 'staff_back_undone' || kind === 'asset_sold_undone' ? -parseMoney(p.amount) : parseMoney(p.amount),
       way: p.way as ExpenseWay,
       kind,
       onDate,
@@ -320,14 +321,17 @@ export async function cancelExpense(tx: Tx, from: Who, id: string, b: ExpenseUnd
 // ─── Reading ───────────────────────────────────────────────────────────────
 
 /** `own`: only those this person recorded (no expense.view). */
-export type Reader = { userId: string; own: boolean };
+export type Reader = { userId: string; own: boolean; assets: boolean }; // assets: may see an asset's name
 
 const rowColumns = sql`e.id, e.number, e.branch_id, e.category_id, c.name as category_name, e.cost_date::text as cost_date,
-  e.paid_date::text as paid_date, e.amount::text as amount, e.payee, e.payee_bill_no, e.note, e.state, e.taken, e.actor, e.actor_name`;
-const joined = sql`expense e join expense_category c on c.shop_id = e.shop_id and c.id = e.category_id`;
+  e.paid_date::text as paid_date, e.amount::text as amount, e.payee, e.payee_bill_no, e.note, e.state, e.taken, e.actor, e.actor_name,
+  e.asset_id, s.no as asset_no, s.name as asset_name`;
+const joined = sql`expense e join expense_category c on c.shop_id = e.shop_id and c.id = e.category_id
+  left join asset s on s.shop_id = e.shop_id and s.id = e.asset_id`;
 
-const rowOf = (r: Record<string, unknown>, userId: string) => ({
+const rowOf = (r: Record<string, unknown>, userId: string, seesAssets: boolean) => ({
   id: r.id as string,
+  ...(r.asset_id !== null && { asset: { id: r.asset_id as string, no: r.asset_no as number, ...(seesAssets && { name: r.asset_name as string }) } }),
   number: r.number as string,
   branchId: r.branch_id as string,
   categoryId: r.category_id as string,
@@ -344,7 +348,7 @@ const rowOf = (r: Record<string, unknown>, userId: string) => ({
   mine: r.actor === userId,
 });
 
-export async function expenseDetailOf(tx: Tx, shopId: string, id: string, userId: string) {
+export async function expenseDetailOf(tx: Tx, shopId: string, id: string, user: Actor) {
   const { rows } = await tx.execute(sql`
     select ${rowColumns}, br.name as branch_name, e.gst::text as gst, e.months, e.reason, e.decided_by_name, e.version,
       to_char(e.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as at
@@ -358,7 +362,7 @@ export async function expenseDetailOf(tx: Tx, shopId: string, id: string, userId
     order by p.way <> 'cash', p.way, a.name`);
   const photos = await tx.execute(sql`select no, version from expense_photo where shop_id = ${shopId}::uuid and expense_id = ${id}::uuid order by no`);
   return {
-    ...rowOf(r, userId),
+    ...rowOf(r, user.id, hasPermission(user, 'assets.view')),
     branchName: r.branch_name as string,
     gst: r.gst === null ? null : money(r.gst as string),
     months: r.months as number | null,
@@ -383,7 +387,7 @@ export async function paidBelowZero(tx: Tx, who: Who, paid: { branchId: string; 
 
 /** The detail after a save, with the warning: another expense with this bill number for this payee. */
 export async function savedExpense(tx: Tx, who: Who, id: string) {
-  const made = await expenseDetailOf(tx, who.shopId, id, who.actor.id);
+  const made = await expenseDetailOf(tx, who.shopId, id, who.actor);
   if (made.payee === '' || made.payeeBillNo === '') return { ...made, sameBill: null };
   const own = hasPermission(who.actor, 'expense.view') ? sql`` : sql` and actor = ${who.actor.id}::uuid`;
   const { rows } = await tx.execute(sql`
@@ -425,7 +429,7 @@ export async function searchExpenses(tx: Tx, shopId: string, branchId: string, r
   const { rows } = await tx.execute(sql`
     select ${rowColumns} from ${joined} where ${where}${after}
     order by e.cost_date desc, e.created_at desc, e.id desc limit ${PAGE + 1}`);
-  const items = rows.slice(0, PAGE).map((r) => rowOf(r, reader.userId));
+  const items = rows.slice(0, PAGE).map((r) => rowOf(r, reader.userId, reader.assets));
   return {
     items,
     next: rows.length > PAGE ? items[PAGE - 1]!.id : null,

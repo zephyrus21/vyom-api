@@ -11,13 +11,17 @@ export type Goods = { sales: bigint; knownSales: bigint; cost: bigint; unknownSa
 export type Earned = {
   goods: Goods;
   losses: { stock: bigint; letGo: bigint; cash: bigint; suppliers: bigint; advances: bigint };
+  used: bigint; // used in the shop, less what was put back
   expenses: { categoryId: string; name: string; amount: bigint }[];
   charges: bigint;
   staff: bigint;
   otherIncome: bigint;
   earned: bigint;
   notCounted: bigint;
-  open: { monthOver: boolean; unpaidPeople: number; waitingExpenses: number; lossesWithoutCost: number };
+  // Named beside `earned`, never part of it: what was bought (by bill date) and sold (less undone sales). Shown with items.cost only.
+  assetsBought: bigint;
+  assetsSold: bigint;
+  open: { monthOver: boolean; unpaidPeople: number; waitingExpenses: number; lossesWithoutCost: number; usedWithoutCost: number };
 };
 
 // A quantity with up to three decimals and a sign, in thousandths and back.
@@ -59,17 +63,21 @@ export function addEarned(list: Earned[]): Earned {
       suppliers: sum((e) => e.losses.suppliers),
       advances: sum((e) => e.losses.advances),
     },
+    used: sum((e) => e.used),
     expenses: [...categories.values()].sort((a, b) => a.name.localeCompare(b.name)),
     charges: sum((e) => e.charges),
     staff: sum((e) => e.staff),
     otherIncome: sum((e) => e.otherIncome),
     earned: sum((e) => e.earned),
     notCounted: sum((e) => e.notCounted),
+    assetsBought: sum((e) => e.assetsBought),
+    assetsSold: sum((e) => e.assetsSold),
     open: {
       monthOver: list.every((e) => e.open.monthOver),
       unpaidPeople: count((e) => e.open.unpaidPeople),
       waitingExpenses: count((e) => e.open.waitingExpenses),
       lossesWithoutCost: count((e) => e.open.lossesWithoutCost),
+      usedWithoutCost: count((e) => e.open.usedWithoutCost),
     },
   };
 }

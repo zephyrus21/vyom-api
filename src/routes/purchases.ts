@@ -24,6 +24,7 @@ import {
   type PurchaseRow,
   type Who,
 } from '../purchases.ts';
+import { eitherRight, need } from '../own-use.ts';
 import { once } from '../request-key.ts';
 import { createSupplierReturn, replacementArrived, replacementGivenUp, returnOf, supplierReturnDetailOf, undoSupplierReturn } from '../supplier-returns.ts';
 import { belowZero, lockDrawers } from '../cashbook.ts';
@@ -65,7 +66,7 @@ function needsSuppliers(actor: Who['actor']): void {
   if (!hasPermission(actor, 'suppliers.view')) throw new AppError('FORBIDDEN', 'Recording purchases also needs the right to view suppliers. Ask the owner.');
 }
 
-function inBranch<T>(req: FastifyRequest, fn: (tx: Tx, who: Who) => Promise<T>): Promise<T> {
+export function inBranch<T>(req: FastifyRequest, fn: (tx: Tx, who: Who) => Promise<T>): Promise<T> {
   const { shopId } = req.shop;
   const record = (tx: Tx, actor: Who['actor'], branchId: string) => {
     needsSuppliers(actor);
@@ -88,8 +89,14 @@ async function lockPurchase(tx: Tx, who: Who, id: string): Promise<PurchaseRow> 
   return p;
 }
 
+// Assets bought are changed, cancelled and returned from Assets, or not at all.
+function refuseAssets(p: PurchaseRow): PurchaseRow {
+  if (p.kind === 'assets') throw new AppError('VALIDATION', 'Open it from Assets.');
+  return p;
+}
+
 // The same, for a change: not of a cancelled one.
-async function lockOwn(tx: Tx, who: Who, id: string) {
+export async function lockOwn(tx: Tx, who: Who, id: string) {
   const p = await lockPurchase(tx, who, id);
   if (p.state === 'cancelled') throw new AppError('VALIDATION', "A cancelled purchase can't be changed.");
   return p;
@@ -134,7 +141,7 @@ export function purchaseRoutes(app: App): void {
   async function putRight(req: FastifyRequest, rawId: string, key: string, what: string, fn: (tx: Tx, who: Who, p: PurchaseRow) => Promise<Effects>) {
     const id = idParam(rawId);
     return inBranch(req, async (tx, who) => {
-      const effects = await once(tx, who.shopId, key, `${what} ${who.actor.id} ${who.branchId} ${id}`, async () => fn(tx, who, await lockOwn(tx, who, id)));
+      const effects = await once(tx, who.shopId, key, `${what} ${who.actor.id} ${who.branchId} ${id}`, async () => fn(tx, who, refuseAssets(await lockOwn(tx, who, id))));
       return { purchase: await purchaseDetailOf(tx, who.shopId, id, who.actor), ...effects };
     });
   }
@@ -180,7 +187,7 @@ export function purchaseRoutes(app: App): void {
       const id = idParam(req.params.id);
       const made = await returning(req, async (tx, who) => {
         const returnId = await once(tx, who.shopId, req.body.requestKey, `POST /purchases/:id/returns ${who.actor.id} ${who.branchId} ${id}`, async () =>
-          createSupplierReturn(tx, who, await lockPurchase(tx, who, id), req.body),
+          createSupplierReturn(tx, who, refuseAssets(await lockPurchase(tx, who, id)), req.body),
         );
         const saved = await answer(tx, who, returnId);
         if (req.body.money === undefined) return saved;
@@ -268,7 +275,7 @@ export function purchaseRoutes(app: App): void {
         if (!found) throw new AppError('NOT_FOUND');
         return {
           pricesWithGst: await lastPricesWithGst(tx, shopId, supplierId),
-          products: await boughtFrom(tx, shopId, supplierId, hasPermission(user, 'items.cost')),
+          products: await boughtFrom(tx, shopId, supplierId, user),
         };
       });
     },
@@ -288,13 +295,14 @@ export function purchaseRoutes(app: App): void {
     '/products/:id/deliveries',
     { config: { access: 'shop', branch: true }, schema: { params, querystring: productDeliveriesQuery, response: { 200: productDeliveriesResponse } } },
     async (req) => {
-      requirePermission(req, 'stock.view');
+      requirePermission(req, eitherRight('view'));
       const id = idParam(req.params.id);
       const { shopId, user } = req.shop;
       const branchId = req.branchId;
       return withShop(shopId, async (tx) => {
-        const [p] = await tx.select({ archivedAt: product.archivedAt }).from(product).where(and(eq(product.shopId, shopId), eq(product.id, id)));
+        const [p] = await tx.select({ archivedAt: product.archivedAt, ownUse: product.ownUse }).from(product).where(and(eq(product.shopId, shopId), eq(product.id, id)));
         if (!p || p.archivedAt !== null) throw new AppError('NOT_FOUND');
+        need(user, p.ownUse, 'view');
         return deliveriesOf(tx, shopId, branchId, id, user, req.query.before);
       });
     },

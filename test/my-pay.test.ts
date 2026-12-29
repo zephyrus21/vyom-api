@@ -63,6 +63,7 @@ const payCash = async (id: string, amount: string, note: string) =>
   );
 const mine = async (c: Client, month: string) => body(await c.get(`/me/pay?month=${month}`), 200);
 const ownPay = async (c: Client) => body(await c.get('/me'), 200).ownPay as boolean;
+const linked = async (c: Client) => body(await c.get('/me'), 200).linked as boolean;
 
 describe('a staff member reads their own page', () => {
   it('shows marks, days off, the payslip and the payments, without notes, reasons of settling or who marked', async () => {
@@ -77,7 +78,7 @@ describe('a staff member reads their own page', () => {
     await asSuperuser("insert into person_entry (shop_id, person_id, branch_id, kind, due, advance, on_date, actor_name) values ($1, $2, $3, 'opening', 0, 100, '2025-11-01', 'x')", [shop.shopId, id, shop.branchId]);
     body(await owner.post(`/pay/people/${id}/let-go`, { requestKey: randomUUID(), amount: '100', reason: 'Secret gift' }), 201);
 
-    expect(await ownPay(ravi.c)).toBe(true);
+    expect([await ownPay(ravi.c), await linked(ravi.c)]).toEqual([true, true]);
     const november = await mine(ravi.c, '2025-11');
     expect(Object.keys(november.marks)).toHaveLength(30);
     expect([november.marks['2025-11-01'], november.marks['2025-11-05']]).toEqual(['off', 'present']);
@@ -171,10 +172,13 @@ describe('when there is no page of their own', () => {
       expect(error(await c.get(`/me/payslips/${slip.id}`), 403, 'FORBIDDEN')).toBe(message);
       return message;
     };
+    expect([await linked(owner), await linked(loose.c), await linked(ravi.c)]).toEqual([false, false, true]);
     expect(await refused(owner)).toBe("The owner has no attendance or pay of their own here.");
     expect(await refused(loose.c)).toBe("Your login isn't linked to a person on the staff.");
 
     body(await owner.patch('/shop/settings', { staffSeeOwn: false }), 200);
     expect(await refused(ravi.c)).toBe("This shop doesn't show staff their own attendance and pay.");
+    // Still someone on the staff: what they hold stays theirs to see.
+    expect(await linked(ravi.c)).toBe(true);
   });
 });

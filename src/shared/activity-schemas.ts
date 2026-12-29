@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { date, requestId } from "./product-schemas.ts";
 
-export const ACTIVITY_KINDS = ["stock", "bills", "customers", "money", "purchases", "staff", "settings"] as const;
+export const ACTIVITY_KINDS = ["stock", "consumables", "assets", "bills", "customers", "money", "purchases", "staff", "settings"] as const;
 export const activityKind = z.enum(ACTIVITY_KINDS);
 export type ActivityKind = z.infer<typeof activityKind>;
 

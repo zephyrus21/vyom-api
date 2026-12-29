@@ -239,6 +239,39 @@ A figure of a past month can change: when a bill is cancelled, a purchase price 
 
 Not covered: files for the GST portal, budgets, reports by email, consumables and assets.
 
+### Updating to part 5b: consumables and assets
+
+Part 5b adds **Consumables** (products marked "For own use, not for sale") and **Assets** (the things the shop keeps). Its migrations are `0025` and `0026`, which follow `0024`.
+
+In this order:
+
+1. Stop the running API and the running UI. Before that, note last month's figures on the Dashboard, to compare afterwards.
+2. **Back up the database**:
+
+   ```sh
+   docker compose exec -T postgres pg_dump -U postgres -Fc vyom > ~/vyom-backup-$(date +%F-%H%M).dump
+   ```
+
+3. In `vyom-api`, run `pnpm db:migrate`. Running it a second time changes nothing.
+4. Start the new API with `pnpm start`, then check `curl http://127.0.0.1:4000/health`.
+5. In `vyom-ui`, run `pnpm build`, then `pnpm start`.
+
+To check that it worked: the health check answers `{"status":"ok"}`, the menu has **Consumables** and **Assets** (on a phone, under More), and earlier months show the figures you noted.
+
+What the update does to data you already have: the ready-made reason **Used in the shop** becomes a use, if it still has that name and isn't a loss. **From now on, stock taken out with it lowers profit** and can be put back. What was taken out before the update stays as it was. A renamed one stays not counted; to change that, edit it in Settings, Lists, and choose Used in the shop. The shop also gets a list of asset categories. No stored amount changes.
+
+Then, the Owner:
+
+- checks what everyone holds, in Settings, Logins and roles. Consumables and assets rights that people already have count from now on: a ready-made Admin gets all of them, a Manager all but removing, and a Storekeeper can see assets, and see, use, put back and count consumables. Nobody gains or loses a right by the update;
+- knows that someone who may see Stock but not Consumables **doesn't see a product once it is marked for own use**. For such products the Consumables rights replace the Stock and Items rights everywhere, also in reports, on the Dashboard and in the activity log;
+- asks the accountant: a shop with a GSTIN may owe GST when it sells an asset. Vyom makes no tax invoice for it. How should it be billed and declared? The GST set has a new sheet, "Assets sold".
+
+**A count typed wrong.** On the same day, count again with the right number. From the next day on, a count that was too low is still put right by counting again. A count that was too high is different: counting again books the difference as used, which lowers profit although those goods never existed. Open the item, **Put back** that use, then **Take out** the same amount with a reason that isn't counted, such as Correction.
+
+**Assets.** To sell one, or to record a repair or service or its cost, switch to the branch the asset is in. A purchase of assets can be cancelled like a purchase of goods, but not while one of its assets is with a person, away for repair or sold. An asset with no history, repair or file is then removed; any other is kept as gone, "purchase cancelled". What was already paid stays on the supplier's account.
+
+Not covered: yearly depreciation, interest and EMI plans, recipes or raw materials, requests for supplies, and bringing in assets from a file.
+
 ## Shop settings and limits
 
 `GET /shop/settings` reads a shop's settings, and `PATCH /shop/settings` changes them. It needs `loyalty.settings` for the loyalty settings and `store.settings` for all others. The start values below are those of "Any shop". Other starter lists differ in the three switches and in the warning days (`expiringSoonDays`).

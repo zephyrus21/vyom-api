@@ -7,10 +7,11 @@ export const column = z.object({ key: z.string(), label: z.string(), kind: colum
 export type Column = z.infer<typeof column>;
 export type Cell = string | number | null;
 
-export const reportGroup = z.enum(["Sales", "Profit", "Stock", "Customers", "Money", "Suppliers", "Staff", "GST"]);
+export const reportGroup = z.enum(["Sales", "Profit", "Stock", "Assets", "Customers", "Money", "Suppliers", "Staff", "GST"]);
 export type Group = z.infer<typeof reportGroup>;
-/** What a report can be asked for. "period" is from and to, "month" one month, "branch" one or all of one's own. */
-export const reportChoice = z.enum(["period", "month", "branch", "gstin"]);
+/** What a report can be asked for. "period" is from and to, "month" one month, "branch" one or all of one's own,
+ * "use" goods for sale, own use or all, "show" purchases of goods, of assets or all. */
+export const reportChoice = z.enum(["period", "month", "branch", "gstin", "use", "show"]);
 export type Choice = z.infer<typeof reportChoice>;
 
 export const reportListResponse = z.object({
@@ -27,6 +28,8 @@ export const reportQuery = z.object({
   month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).regex(YEAR).optional(),
   branch: z.string().optional(), // none: all of one's own
   gstin: z.string().optional(),
+  use: z.enum(["all", "sale", "own"]).optional(),
+  show: z.enum(["goods", "assets", "all"]).optional(), // as in the purchases list
 });
 
 const cell = z.union([z.string(), z.number(), z.null()]);

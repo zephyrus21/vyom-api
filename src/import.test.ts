@@ -18,7 +18,7 @@ function ctx(over: Partial<ImportContext> = {}): ImportContext {
     ],
     takenNames: [],
     takenBarcodes: [],
-    can: { lists: true, stockIn: true, cost: true },
+    can: { lists: true, stockIn: true, cost: true, create: true, ownCreate: true, ownStockIn: true },
     ...over,
   };
 }
@@ -149,7 +149,7 @@ describe('planImport', () => {
     const allowed = planImport(csv, ctx());
     expect(allowed.preview.newCategories).toEqual(['Dairy']);
     expect(allowed.preview.errors).toEqual([]);
-    const refused = planImport(csv, ctx({ can: { lists: false, stockIn: true, cost: true } }));
+    const refused = planImport(csv, ctx({ can: { lists: false, stockIn: true, cost: true, create: true, ownCreate: true, ownStockIn: true } }));
     expect(refused.preview.newCategories).toEqual([]);
     expect(rowsOf(refused.preview.errors)).toEqual([2]);
   });
@@ -242,7 +242,7 @@ describe('planImport', () => {
   });
 
   it('recognises a heading that has a non-breaking space, so it is not read as a detail', () => {
-    const plan = planImport('Name,Unit,Sell price,Cost\u00A0price\nRice,pcs,1,0.5', ctx({ can: { lists: true, stockIn: true, cost: false } }));
+    const plan = planImport('Name,Unit,Sell price,Cost\u00A0price\nRice,pcs,1,0.5', ctx({ can: { lists: true, stockIn: true, cost: false, create: true, ownCreate: true, ownStockIn: true } }));
     expect(plan.preview.detailLabels).toEqual([]);
     expect(rowsOf(plan.preview.errors)).toEqual([2]);
   });
@@ -255,9 +255,9 @@ describe('planImport', () => {
   });
 
   it('refuses opening stock without stock.in, and a cost without items.cost', () => {
-    const noStock = planImport('Name,Unit,Sell price,Opening qty\nRice,pcs,1,5', ctx({ can: { lists: true, stockIn: false, cost: true } }));
+    const noStock = planImport('Name,Unit,Sell price,Opening qty\nRice,pcs,1,5', ctx({ can: { lists: true, stockIn: false, cost: true, create: true, ownCreate: true, ownStockIn: true } }));
     expect(rowsOf(noStock.preview.errors)).toEqual([2]);
-    const noCost = planImport('Name,Unit,Sell price,Cost price\nRice,pcs,1,0.5', ctx({ can: { lists: true, stockIn: true, cost: false } }));
+    const noCost = planImport('Name,Unit,Sell price,Cost price\nRice,pcs,1,0.5', ctx({ can: { lists: true, stockIn: true, cost: false, create: true, ownCreate: true, ownStockIn: true } }));
     expect(rowsOf(noCost.preview.errors)).toEqual([2]);
   });
 
@@ -324,11 +324,11 @@ describe('planImport', () => {
 
   it('refuses more columns than the headings plus 10 details, at row 1, and stops there', () => {
     const extra = (n: number) => Array.from({ length: n }, (_, i) => `Extra ${i}`).join(',');
-    expect(planImport(`Name,Unit,Sell price,${extra(33 - 3)}\nRice,pcs,1`, ctx()).preview.errors).toEqual([]);
-    const plan = planImport(`Name,Unit,Sell price,${extra(31)}\nRice,pcs,1`, ctx());
+    expect(planImport(`Name,Unit,Sell price,${extra(34 - 3)}\nRice,pcs,1`, ctx()).preview.errors).toEqual([]);
+    const plan = planImport(`Name,Unit,Sell price,${extra(32)}\nRice,pcs,1`, ctx());
     expect(plan.preview.errors).toHaveLength(1);
     expect(plan.preview.errors[0]).toMatchObject({ row: 1 });
-    expect(plan.preview.errors[0]!.message).toContain('34 columns');
+    expect(plan.preview.errors[0]!.message).toContain('35 columns');
   });
 
   it('refuses a heading longer than 30 characters as a detail label, at row 1', () => {
@@ -488,7 +488,7 @@ describe('fix round 2', () => {
   });
 
   it('gives one message for a bad cost price when the person may not set cost', () => {
-    const plan = planImport('Name,Unit,Sell price,Cost price\nRice,pcs,10,"1,5"', ctx({ can: { lists: true, stockIn: true, cost: false } }));
+    const plan = planImport('Name,Unit,Sell price,Cost price\nRice,pcs,10,"1,5"', ctx({ can: { lists: true, stockIn: true, cost: false, create: true, ownCreate: true, ownStockIn: true } }));
     expect(plan.preview.errors).toHaveLength(1);
     expect(plan.preview.errors[0]!.message).toContain('1250.50');
   });

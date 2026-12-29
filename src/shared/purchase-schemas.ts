@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { assetCreateBody } from "./asset-schemas.ts";
 import { cashBack } from "./bill-schemas.ts";
 import { expensePayment, expenseWay } from "./expense-schemas.ts";
 import { doorPayment, supplierPaymentRow } from "./supplier-payment-schemas.ts";
@@ -13,6 +14,8 @@ const upTo = (max: number, what: string) => z.string().trim().max(max, `Use up t
 
 export const purchaseKind = z.enum(["purchase", "made"]);
 export const billState = z.enum(["has", "later", "none"]);
+// What a saved purchase can be: one of assets is entered and changed from Assets.
+const savedKind = z.enum(["purchase", "made", "assets"]);
 
 export const purchaseLineBody = z.strictObject({
   variantId: requestId,
@@ -92,12 +95,48 @@ export const purchaseCancelBody = z.strictObject({
 });
 export type PurchaseCancelBody = z.infer<typeof purchaseCancelBody>;
 
+// ─── Assets bought ──────────────────────────────────────────────────────────
+
+// One line: what a new asset says, the price of one with GST, and how many alike.
+const assetLine = assetCreateBody.omit({ requestKey: true, branchId: true, boughtOn: true }).extend({ price: money, gstRate });
+const bill = { billNo: upTo(40, "bill number").default(""), billState, billDate: date, dueDate: date.nullable().optional(), sameBillAnyway: z.boolean().optional() };
+
+export const assetBuyBody = z
+  .strictObject({
+    requestKey: requestId,
+    supplierId: requestId.optional(),
+    newSupplier: z.strictObject({ name: upTo(80, "name").min(1, "Enter the supplier's name.") }).optional(), // needs suppliers.create
+    ...bill,
+    assets: z.array(assetLine).min(1, "Add at least one asset.").max(50, "One purchase can have up to 50 lines."),
+    pay: doorPayment.optional(), // needs purchases.pay
+  })
+  .superRefine((b, ctx) => {
+    if (b.supplierId && b.newSupplier) ctx.addIssue({ code: "custom", path: ["newSupplier"], message: "Choose the supplier or name a new one, not both." });
+    formRules({ kind: "purchase", supplierId: b.supplierId ?? b.newSupplier?.name, billNo: b.billNo, billState: b.billState }, ctx);
+  });
+export type AssetBuyBody = z.infer<typeof assetBuyBody>;
+
+// Every line of the purchase: its price and GST. Assets are neither added nor taken off.
+export const assetPurchaseBody = z
+  .strictObject({ requestKey: requestId, version: z.int(), ...bill, lines: z.array(z.strictObject({ lineNo: z.int().positive(), price: money, gstRate })).min(1).max(50) })
+  .superRefine((b, ctx) => formRules({ kind: "purchase", supplierId: "kept", billNo: b.billNo, billState: b.billState }, ctx));
+export type AssetPurchaseBody = z.infer<typeof assetPurchaseBody>;
+
+export const assetBought = z.object({
+  purchaseId: z.uuid(),
+  number: z.string(),
+  assets: z.array(z.object({ id: z.uuid(), no: z.int() })),
+  serialUsedBy: z.object({ no: z.int(), name: z.string().optional() }).optional(), // the name only with assets.view
+  belowZero: z.boolean().optional(),
+});
+
 export const purchaseStateFilter = z.enum(["prices_missing", "bill_missing", "unpaid", "overdue", "cancelled", "still_to_come"]);
 export const purchaseSearchBody = z.strictObject({
   from: date.optional(),
   to: date.optional(),
   supplierId: requestId.optional(),
   state: purchaseStateFilter.optional(), // unpaid includes overdue
+  show: z.enum(["goods", "assets", "all"]).optional(), // left out: all
   search: upTo(120, "search").optional(),
   before: requestId.optional(), // the last row of the page before
 });
@@ -197,7 +236,7 @@ const returnSummary = z.object({
 export const purchaseDetail = z.object({
   id: z.uuid(),
   number: z.string(),
-  kind: purchaseKind,
+  kind: savedKind,
   branchId: z.uuid(),
   branchName: z.string(),
   supplierId: z.uuid().nullable(),
@@ -228,7 +267,23 @@ export const purchaseDetail = z.object({
     })
     .optional(),
   money: purchaseMoney.optional(),
-  lines: z.array(purchaseLineOut),
+  lines: z.array(purchaseLineOut), // of goods; none for assets
+  // Only for assets. Without assets.view the name is "Assets" and no asset is named.
+  assetLines: z
+    .array(
+      z.object({
+        lineNo: z.int(),
+        name: z.string(),
+        howMany: z.int(),
+        gstRate: z.string(),
+        assets: z.array(z.object({ id: z.uuid(), no: z.int() })),
+        price: z.string().optional(), // of one, with GST
+        net: z.string().optional(),
+        gst: z.string().optional(),
+        total: z.string().optional(),
+      }),
+    )
+    .optional(),
   photos: z.array(z.object({ no: z.int(), version: z.string() })),
   // The payments picked for it: all of them with suppliers.financial, else only the one made with this request.
   payments: z.array(supplierPaymentRow),
@@ -256,7 +311,7 @@ export const purchaseSearchResponse = z.object({
     z.object({
       id: z.uuid(),
       number: z.string(),
-      kind: purchaseKind,
+      kind: savedKind,
       supplierId: z.uuid().nullable(),
       supplierName: z.string(),
       billNo: z.string(),

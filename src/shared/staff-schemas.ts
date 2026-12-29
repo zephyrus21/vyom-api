@@ -94,6 +94,8 @@ export const personResponse = personRow.extend({
 });
 export const personCreateResponse = z.object({ id: z.uuid(), warning: z.string().optional() });
 export const personPatchResponse = z.object({ warning: z.string().optional() });
+// Only when they still have assets; otherwise the answer is 204.
+export const personLeftResponse = z.object({ stillHas: z.array(z.object({ no: z.int(), name: z.string() })) });
 export const personLoginsResponse = z.object({
   logins: z.array(z.object({ id: z.uuid(), userId: z.string(), name: z.string(), branchIds: z.array(z.uuid()) })),
 });

@@ -15,7 +15,7 @@ export async function lockedActor(
   tx: Tx,
   shopId: string,
   user: ShopSession['user'],
-  required: PermissionKey | 'Owner',
+  required: PermissionKey | PermissionKey[] | 'Owner',
   lock: boolean,
 ): Promise<Actor> {
   const shopQuery = tx.select({ status: shop.status }).from(shop).where(eq(shop.id, shopId));
@@ -35,7 +35,7 @@ export async function lockedActor(
     archivedBranchIds: branches.filter((b) => b.archivedAt !== null).map((b) => b.id),
   };
   // assignDenial does not check this key, so it is checked here, after the lock.
-  const allowed = required === 'Owner' ? actor.role === 'Owner' : hasPermission(actor, required);
+  const allowed = required === 'Owner' ? actor.role === 'Owner' : [required].flat().some((key) => hasPermission(actor, key));
   if (!allowed) throw new AppError('FORBIDDEN');
   return actor;
 }

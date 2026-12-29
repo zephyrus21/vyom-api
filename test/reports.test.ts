@@ -22,15 +22,18 @@ const month = today.slice(0, 7);
 const range = `from=${daysAgo(30)}&to=${today}`;
 
 const BASE: PermissionKey[] = ['reports.view'];
-const NEEDS: Record<string, PermissionKey[]> = {
+/** An entry with several rights is opened by any one of them; the first is used to open it. */
+const STOCK = [...BASE, ['stock.view', 'consumables.reports'] as PermissionKey[]];
+const NEEDS: Record<string, (PermissionKey | PermissionKey[])[]> = {
   'sales-day': BASE, 'sales-product': BASE, 'sales-category': BASE, 'sales-staff': BASE, 'sales-payment': BASE, 'sales-bills': BASE, 'sales-returns': BASE,
   'profit-product': [...BASE, 'dashboard.profit'],
   'profit-earned': [...BASE, 'dashboard.profit', 'salary.view', 'expense.view'],
-  'stock-now': [...BASE, 'stock.view'], 'stock-movements': [...BASE, 'stock.view'], 'stock-losses': [...BASE, 'stock.view'], 'stock-expiry': [...BASE, 'stock.view'],
+  'stock-now': STOCK, 'stock-movements': STOCK, 'stock-used': STOCK, 'stock-losses': STOCK, 'stock-expiry': STOCK,
   'customers-spending': [...BASE, 'customers.view'], 'customers-udhaar': [...BASE, 'customers.view'],
   'money-day': ['cashbook.reports'], 'money-flow': ['cashbook.reports'], 'money-expenses': ['cashbook.reports'], 'money-counts': ['cashbook.reports'],
   'suppliers-purchases': ['suppliers.reports'], 'suppliers-products': ['suppliers.reports'], 'suppliers-returns': ['suppliers.reports'],
   'suppliers-dues': ['suppliers.reports', 'suppliers.financial'], 'suppliers-payments': ['suppliers.reports', 'suppliers.financial'],
+  'assets-register': [...BASE, 'assets.reports'], 'assets-given': [...BASE, 'assets.reports'], 'assets-repairs': [...BASE, 'assets.reports'], 'assets-dates': [...BASE, 'assets.reports'],
   'staff-attendance': [...BASE, 'attendance.view'], 'staff-pay': [...BASE, 'salary.view'], 'staff-advances': [...BASE, 'advance.view'],
 };
 const KEYS = Object.keys(NEEDS);
@@ -62,7 +65,7 @@ function unzipped(file: Buffer): string {
     rmSync(path);
   }
 }
-const only = (perms: PermissionKey[]) => q('update app_user set perms = $1 where id = $2', [perms, limitedId]);
+const only = (perms: (PermissionKey | PermissionKey[])[]) => q('update app_user set perms = $1 where id = $2', [perms.map((p) => (Array.isArray(p) ? p[0]! : p)), limitedId]);
 
 beforeAll(async () => {
   app = await buildApp();
@@ -119,7 +122,7 @@ describe('every report', () => {
     const listed = async () => (ok(await limited.get('/reports')).reports as Body[]).map((r) => r.key);
     for (const key of KEYS) {
       for (const missing of NEEDS[key]!) {
-        await only(ALL_PERMISSIONS.filter((p) => p !== missing));
+        await only(ALL_PERMISSIONS.filter((p) => ![missing].flat().includes(p)));
         expect(await listed()).not.toContain(key);
         refused(await limited.get(`/reports/${key}?${range}`), 'FORBIDDEN');
       }
@@ -224,7 +227,7 @@ describe('profit', () => {
       ['Second', formatSignedMoney(earned.get(`${month}|${second}`)!.earned)],
     ]);
     for (const r of objects(t!)) {
-      expect(money([r.profit, ...[r.losses, r.expenses, r.charges, r.staff].map((v) => formatSignedMoney(-sum([v]))), r.otherIncome])).toBe(r.earned);
+      expect(money([r.profit, ...[r.losses, r.used, r.expenses, r.charges, r.staff].map((v) => formatSignedMoney(-sum([v]))), r.otherIncome])).toBe(r.earned);
       expect(r.missing).toContain("The month isn't over");
     }
   });
@@ -251,7 +254,7 @@ describe('stock', () => {
     for (const query of [range, `from=${today}&to=${today}`]) {
       const rows = objects((await report('stock-movements', query)).tables[0]!);
       for (const r of rows) {
-        expect(Number(r.opening) + Number(r.came) - Number(r.sold) - Number(r.out) + Number(r.corrections), r.product).toBe(Number(r.closing));
+        expect(Number(r.opening) + Number(r.came) - Number(r.sold) - Number(r.out) - Number(r.used) + Number(r.corrections), r.product).toBe(Number(r.closing));
       }
       // Nothing was there before the first movement, all of which are of today.
       expect(rows.map((r) => r.opening)).toEqual(rows.map(() => '0'));
@@ -488,5 +491,185 @@ describe('what changed since', () => {
   it('refuses a year that no shop has', async () => {
     for (const bad of ['from=0000-01-01&to=0000-01-02', 'month=0000-01']) refused(await k.owner.get(`/reports/sales-day?${bad}`), 'VALIDATION');
     refused(await k.owner.get('/dashboard/figures?from=0001-01-01&to=0001-01-02'), 'VALIDATION');
+  });
+});
+
+describe('what the shop used, and goods for own use', () => {
+  const month = today.slice(0, 7);
+  const now = `from=${today}&to=${today}`;
+  let sale: Client;
+  let own: Client;
+  let costless: Client;
+  beforeAll(async () => {
+    k = await billShop(app);
+    const soap = await k.item('Soap', { stock: '10', variant: { costPrice: '60' } });
+    const roll = await k.item('Till roll', { price: '0', stock: null, ownUse: true, variant: { costPrice: '20' } });
+    const supplierId = (await post('/suppliers', { name: 'Supply Co', contact: '', phone: '', gstin: '', stateCode: '', address: '', daysToPay: null, note: '' })).id;
+    const line = (i: Item, qty: string, price: string) => ({ variantId: i.variant, qty, inPieces: false, price, gstRate: '0' });
+    const bought = await post('/purchases', { kind: 'purchase', supplierId, billNo: '', billState: 'none', billDate: today, pricesWithGst: false, typedAnyway: true, lines: [line(roll, '20', '20'), line(soap, '1', '60')], note: '' });
+    for (const lineNo of [1, 2]) await post(`/purchases/${bought.id}/returns`, { lines: [{ lineNo, qty: '1', inPieces: false }], settle: 'less', valueOff: '0', reason: 'Bad', note: '' });
+    const personId = (await post('/people', { name: 'Ravi', branchId: k.shop.branchId, firstDay: today, rate: { kind: 'daily', amount: '1', daysOff: '0', holidaysPaid: false } })).id;
+    await post('/consumables/use', { variantId: roll.variant, qty: '6', inPieces: false, personId, notes: '' }, 200);
+    const [u] = await q("select id from stock_movement where type = 'used'");
+    await post(`/stock/uses/${u!.id}/put-back`, { qty: '1', notes: '' }, 200);
+    await post('/consumables/count', { lines: [{ variantId: roll.variant, seen: { packs: '14', loose: '0' }, found: { packs: '10', loose: '0' } }] }, 200);
+    const reason = (await q('select id from stock_reason where is_use limit 1'))[0]!.id;
+    await post('/stock/out', { variantId: soap.variant, qty: '2', inPieces: false, reasonId: reason, isLoss: false, notes: '' }, 200);
+    const base: PermissionKey[] = ['reports.view', 'reports.export', 'suppliers.reports', 'items.cost'];
+    sale = await k.staff('sale', [...base, 'stock.view']);
+    own = await k.staff('own', [...base, 'consumables.reports']);
+    costless = await k.staff('costless', ['reports.view', 'stock.view', 'consumables.view']);
+  });
+  const names = (t: Table) => objects(t).map((r) => r.product);
+  const titled = async (key: string, c: Client, query = now) => ok(await c.get(`/reports/${key}?${query}`)) as unknown as Answer & { title: string };
+
+  it('lists what was used by item, person and month, and totals what really earned takes off', async () => {
+    const [byItem, byPerson, byMonth] = (await report('stock-used', now)).tables;
+    expect([byItem!.name, byPerson!.name, byMonth!.name]).toEqual(['By item', 'By person', 'By month']);
+    expect(objects(byItem!)).toEqual([
+      { goods: 'For sale', product: 'Soap', unit: 'pcs', hand: '2', count: '0', qty: '2', handCost: '120.00', countCost: '0.00', cost: '120.00' },
+      { goods: 'For own use', product: 'Till roll', unit: 'pcs', hand: '5', count: '4', qty: '9', handCost: '100.00', countCost: '80.00', cost: '180.00' },
+    ]);
+    expect(objects(byPerson!).map((r) => [r.person, r.product, r.qty, r.cost])).toEqual([
+      ['No one named', 'Soap', '2', '120.00'],
+      ['No one named', 'Till roll', '4', '80.00'],
+      ['Ravi', 'Till roll', '5', '100.00'],
+    ]);
+    expect(objects(byMonth!).map((r) => [r.month, r.product, r.qty])).toEqual([[month, 'Soap', '2'], [month, 'Till roll', '9']]);
+    const earned = await withShop(k.shop.shopId, (tx) => reallyEarned(tx, k.shop.shopId, [k.shop.branchId], { from: month, to: month }));
+    for (const t of [byItem!, byPerson!, byMonth!]) expect(totalOf(t, 'cost')).toBe(formatSignedMoney(earned.get(`${month}|${k.shop.branchId}`)!.used));
+    expect(totalOf(byItem!, 'cost')).toBe('300.00');
+  });
+
+  it('has a column for what was used in the movements', async () => {
+    const rows = objects((await report('stock-movements', now)).tables[0]!);
+    expect(rows.map((r) => [r.product, r.opening, r.came, r.out, r.used, r.closing])).toEqual([
+      ['Soap', '0', '11', '1', '2', '8'],
+      ['Till roll', '0', '20', '1', '9', '10'],
+    ]);
+    // Worked back over uses of later days too.
+    const before = await report('stock-movements', `from=${daysAgo(9)}&to=${daysAgo(9)}`);
+    expect(before.tables[0]!.rows).toEqual([]);
+  });
+
+  it('shows stock in two tables, for sale and own use, with one total', async () => {
+    const answer = await titled('stock-now', k.owner);
+    expect(answer.tables.map((t) => [t.name, names(t), totalOf(t, 'worth')])).toEqual([
+      ['For sale', ['Soap'], '480.00'],
+      ['For own use', ['Till roll'], '200.00'],
+    ]);
+    expect([answer.title, answer.summary[0]!.value]).toEqual(['In stock and its worth', '680.00']);
+  });
+
+  it('keeps each kind to who may see it, and says so', async () => {
+    for (const key of ['stock-now', 'stock-movements', 'stock-used', 'stock-losses', 'stock-expiry', 'suppliers-products', 'suppliers-returns']) {
+      for (const [c, hidden, only] of [[sale, 'Till roll', 'Goods for sale only'], ...(key.startsWith('stock-') ? [[own, 'Soap', 'For own use only'] as const] : [])] as const) {
+        const answer = await titled(key, c);
+        expect(JSON.stringify(answer), key).not.toContain(hidden);
+        expect(answer.title, key).toContain(only);
+        const file = await c.get(`/reports/${key}/file?${now}`);
+        expect(unzipped(file.rawPayload), key).not.toContain(hidden);
+      }
+    }
+    // Purchases by product are goods for sale to whoever may open them; the own-use ones need the consumables right.
+    for (const key of ['stock-movements', 'stock-used', 'suppliers-products']) {
+      expect(names((await titled(key, sale)).tables[0]!), key).toEqual(['Soap']);
+      expect(names((await titled(key, own)).tables[0]!), key).toEqual(key === 'suppliers-products' ? ['Soap', 'Till roll'] : ['Till roll']);
+    }
+    expect(names((await titled('suppliers-returns', own)).tables[0]!).sort()).toEqual(['Soap', 'Till roll']);
+    for (const t of (await titled('stock-used', costless)).tables) expect(t.columns.map((c) => c.key)).not.toContain('cost');
+    expect(JSON.stringify(await titled('stock-used', costless))).not.toMatch(/Cost|\.00/);
+  });
+
+  it('narrows to goods for sale or own use', async () => {
+    for (const key of ['stock-movements', 'suppliers-products']) {
+      expect(names((await titled(key, k.owner, `${now}&use=sale`)).tables[0]!), key).toEqual(['Soap']);
+      expect(names((await titled(key, k.owner, `${now}&use=own`)).tables[0]!), key).toEqual(['Till roll']);
+      expect(names((await titled(key, k.owner, `${now}&use=all`)).tables[0]!), key).toEqual(['Soap', 'Till roll']);
+    }
+    expect((await titled('stock-losses', k.owner, `${now}&use=own`)).title).toContain('For own use only');
+    expect(names((await titled('stock-movements', sale, `${now}&use=own`)).tables[0]!)).toEqual([]);
+    const offered = ok(await k.owner.get('/reports')).reports as Body[];
+    expect(offered.filter((r) => r.choices.includes('use')).map((r) => r.key).sort()).toEqual(['stock-expiry', 'stock-losses', 'stock-movements', 'suppliers-products']);
+  });
+});
+
+describe('assets', () => {
+  const add = async (name: string, o: Body = {}) => (await post('/assets', { branchId: k.shop.branchId, name, ...o })).assets[0].id as string;
+  const version = async (id: string) => (await q('select version from asset where id = $1', [id]))[0]!.version as number;
+  const step = async (id: string, to: string, o: Body = {}) => post(`/assets/${id}/step`, { version: await version(id), to, onDay: today, ...o }, 204);
+  const person = async (name: string) =>
+    (await post('/people', { name, branchId: k.shop.branchId, firstDay: daysAgo(5), rate: { kind: 'daily', amount: '500', daysOff: '0', holidaysPaid: false } })).id as string;
+  const rowsOfReport = async (key: string, c = k.owner, table = 0) => objects((await report(key, range, c)).tables[table]!);
+  let other: string;
+
+  beforeAll(async () => {
+    k = await billShop(app);
+    other = await k.secondBranch();
+    const [ravi, sita] = [await person('Ravi'), await person('Sita')];
+    const phone = await add('Phone', { price: '9000', warrantyUntil: daysAgo(-30), place: 'Desk' });
+    await step(phone, 'person', { personId: ravi });
+    await step(phone, 'person', { personId: sita });
+    await step(phone, 'shop');
+    await step(phone, 'person', { personId: ravi });
+    const bought = await post('/assets/buy', { newSupplier: { name: 'Cool House' }, billNo: '', billState: 'later', billDate: today, assets: [{ name: 'Fridge', price: '36000', gstRate: '18' }] });
+    const category = (await q('select id from expense_category where shop_id = $1 order by sort_order limit 1', [k.shop.shopId]))[0]!.id;
+    const expense = (amount: string, paid = true) => ({ requestKey: randomUUID(), categoryId: category, costDate: today, amount, pay: paid ? { date: today, parts: [{ way: 'cash', accountId: null, amount }] } : null });
+    const fridge = bought.assets[0].id as string;
+    await post(`/assets/${fridge}/jobs`, { kind: 'repair', sentOn: today, backOn: today, problem: 'Not cooling', expense: expense('750') });
+    await post(`/assets/${fridge}/jobs`, { kind: 'service', sentOn: today, backOn: today, expense: expense('250') });
+    await post(`/assets/${fridge}/jobs`, { kind: 'contract', sentOn: today, expense: expense('40', false) });
+    await post('/expenses', { categoryId: category, costDate: today, amount: '999', gst: null, payee: '', payeeBillNo: '', note: '', months: null, pay: null });
+    const cart = await add('Cart', { nextService: daysAgo(3) });
+    await step(cart, 'gone', { why: 'scrapped' });
+    await add('Elsewhere', { branchId: other, price: '5' });
+  });
+
+  it('the register is the list, with those gone, and price and repairs by right', async () => {
+    const list = ok(await k.owner.get('/assets')).assets as Body[];
+    const gone = ok(await k.owner.get('/assets?state=gone')).assets as Body[];
+    const rows = await rowsOfReport('assets-register');
+    expect(rows.map((r) => r.name).sort()).toEqual([...list, ...gone].map((a) => a.name).sort());
+    expect(rows.find((r) => r.name === 'Phone')).toMatchObject({ no: 'A-0001', state: 'With a person', person: 'Ravi', price: '9000.00', repairs: '0.00', place: 'Desk' });
+    expect(rows.find((r) => r.name === 'Fridge')).toMatchObject({ state: 'In the shop', price: '36000.00', repairs: '1000.00' });
+    expect(rows.find((r) => r.name === 'Cart')).toMatchObject({ state: 'Gone (scrapped)', price: null });
+    const [t] = (await report('assets-register')).tables;
+    expect([totalOf(t!, 'price'), totalOf(t!, 'repairs')]).toEqual(['45005.00', '1000.00']);
+    expect((await report('assets-register', `${range}&branch=${other}`)).tables[0]!.rows).toHaveLength(1);
+
+    const columns = async (perms: PermissionKey[]) => {
+      await q('update app_user set perms = $1 where id = $2', [perms, (await q("select id from app_user where user_id = 'keeper'"))[0]!.id]);
+      return (await report('assets-register', range, keeper)).tables[0]!.columns.map((c) => c.key);
+    };
+    const keeper = await k.staff('keeper', []);
+    const base: PermissionKey[] = ['reports.view', 'assets.reports'];
+    expect(await columns(base)).not.toEqual(expect.arrayContaining(['price']));
+    expect(await columns(base)).not.toContain('repairs');
+    expect(await columns([...base, 'items.cost'])).toContain('price');
+    expect(await columns([...base, 'items.cost'])).not.toContain('repairs');
+    expect(await columns([...base, 'expense.view'])).not.toContain('repairs');
+    expect(await columns([...base, 'items.cost', 'expense.view'])).toContain('repairs');
+  });
+
+  it('given and returned: someone who had it twice, one still open', async () => {
+    const rows = await rowsOfReport('assets-given');
+    expect(rows.map((r) => [r.person, r.name, r.from, r.to])).toEqual([
+      ['Ravi', 'Phone', today, today],
+      ['Ravi', 'Phone', today, null],
+      ['Sita', 'Phone', today, today],
+    ]);
+  });
+
+  it('the total of repairs and service is the paid expenses with an asset', async () => {
+    const [t] = (await report('assets-repairs')).tables;
+    const [spent] = await q("select sum(amount)::numeric(20,2)::text as n from expense where asset_id is not null and state = 'paid'");
+    expect(totalOf(t!, 'cost')).toBe(spent!.n);
+    expect(spent!.n).toBe('1000.00');
+    expect(objects(t!).map((r) => [r.kind, r.name, r.cost]).sort()).toEqual([['Contract', 'Fridge', null], ['Repair', 'Fridge', '750.00'], ['Service', 'Fridge', '250.00']]);
+  });
+
+  it('lists what is due for service or out of warranty soon, not of what is gone', async () => {
+    const answer = await report('assets-dates');
+    expect(answer.tables.map((t) => [t.name, objects(t).map((r) => r.name)])).toEqual([['Service due', []], ['Warranty ends soon', ['Phone']]]);
   });
 });

@@ -251,6 +251,7 @@ describe("product rows and details", () => {
     tracksExpiry: false,
     countsStock: true,
     asksPrice: false,
+    ownUse: false,
     photoVersion: null,
     optionNames: [],
     lowCount: 0,
@@ -280,6 +281,7 @@ describe("product rows and details", () => {
       tracksExpiry: false,
       countsStock: true,
       asksPrice: false,
+      ownUse: false,
       returnable: true,
       lowStockLevel: null,
       packSize: null,
@@ -308,7 +310,7 @@ describe("money with no column limit", () => {
     expect(summaryResponse.safeParse({ products: 1, stockValue: "12", lowOrOut: 0, expiring: 0, short: 0 }).success).toBe(false);
     const movement = {
       id: A, variantLabel: "Tea", type: "write_off", qty: "1", inPieces: false, unitName: null, reason: "Damaged", isLoss: true,
-      lossValue: big, source: "", notes: "", actorName: "Asha", billNumber: null, createdAt: "2027-04-01T10:00:00Z",
+      lossValue: big, left: null, source: "", notes: "", actorName: "Asha", billNumber: null, createdAt: "2027-04-01T10:00:00Z",
     };
     expect(movementRow.parse(movement).lossValue).toBe(big);
   });
@@ -322,7 +324,7 @@ const SAMPLE_VARIANT_ROW = {
   id: B, optionValues: ["M"], price: "100.00", piecePrice: "3.50", barcode: "00123",
   stock: { packs: "2", loose: "40" }, status: "low", short: { packs: "1", loose: "0" },
 };
-const SELLING_FLAGS = { countsStock: true, asksPrice: false };
+const SELLING_FLAGS = { countsStock: true, asksPrice: false, ownUse: false };
 const RETURN_RULES = { returnMoney: true, returnExchange: true, returnCredit: true, returnDays: null };
 const SAMPLE_ROW = {
   id: A, name: "Tea", categoryName: "Staples", unitName: "pcs", pieceUnitName: "pcs", packSize: "100",
@@ -333,7 +335,8 @@ const SAMPLES: Record<string, unknown> = {
   listsResponse: {
     categories: [{ id: A, name: "Tea", productCount: 1 }],
     units: [{ id: A, name: "pcs", allowsDecimals: false, productCount: 0 }],
-    reasons: [{ id: A, name: "Damaged", isLoss: true }],
+    reasons: [{ id: A, name: "Damaged", isLoss: true, isUse: false }],
+    assetCategories: [{ id: A, name: "Tools", assetCount: 2 }],
   },
   settingsResponse: { usesOptions: true, usesExpiry: true, usesPacks: true, pricesIncludeGst: true, lowStockLevel: "5", expiringSoonDays: 7,
     sellWithoutStock: true, showTiles: true, roundBills: true, receiptFooter: "Thank you", staffSeeOwn: true, ...RETURN_RULES, returnDays: 30,
@@ -352,7 +355,7 @@ const SAMPLES: Record<string, unknown> = {
   batchRow: { id: A, variantId: B, packs: "2", loose: "0", expiryDate: "2027-04-01", version: 1, cameOn: "2026-12-25" },
   movementRow: {
     id: A, variantLabel: "Tea", type: "out", qty: "1", inPieces: false, unitName: "pcs", reason: "Damaged", isLoss: true,
-    lossValue: "50.00", source: "Supplier", notes: "Broken", actorName: "Asha", billNumber: "MN/N2627/0004", createdAt: "2027-04-01T10:00:00Z",
+    lossValue: "50.00", left: "1", source: "Supplier", notes: "Broken", actorName: "Asha", billNumber: "MN/N2627/0004", createdAt: "2027-04-01T10:00:00Z",
   },
   stockChangeResponse: { variantId: A, stock: { packs: "2", loose: "40" }, status: "low" },
   batchesResponse: {
@@ -361,7 +364,7 @@ const SAMPLES: Record<string, unknown> = {
   historyResponse: {
     items: [{
       id: A, variantLabel: "Tea (M)", type: "out", qty: "1", inPieces: false, unitName: "pcs", reason: "Damaged", isLoss: true,
-      lossValue: "50.00", source: "", notes: "Broken", actorName: "Asha", billNumber: "MN/N2627/0004", createdAt: "2027-04-01T10:00:00.000Z",
+      lossValue: "50.00", left: "1", source: "", notes: "Broken", actorName: "Asha", billNumber: "MN/N2627/0004", createdAt: "2027-04-01T10:00:00.000Z",
     }],
     next: B,
   },
@@ -463,7 +466,7 @@ describe("stock route schemas", () => {
     expect(schemas.batchesResponse.parse({ items: [batch] }).items).toHaveLength(1);
     const row = {
       id: A, variantLabel: "Tea (M)", type: "in", qty: "2", inPieces: false, unitName: null, reason: null, isLoss: false,
-      source: "", notes: "", actorName: "Asha", billNumber: null, createdAt: "2027-04-01T10:00:00.000Z",
+      left: null, source: "", notes: "", actorName: "Asha", billNumber: null, createdAt: "2027-04-01T10:00:00.000Z",
     };
     expect(schemas.historyResponse.parse({ items: [row], next: null }).next).toBeNull();
     expect(schemas.historyResponse.parse({ items: [row], next: B }).next).toBe(B);

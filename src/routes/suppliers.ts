@@ -195,7 +195,7 @@ export function supplierRoutes(app: App): void {
       const out = {
         ...details,
         archived: archivedAt !== null,
-        products: await boughtFrom(tx, shopId, id, hasPermission(user, 'items.cost')),
+        products: await boughtFrom(tx, shopId, id, user),
         ...(owedGoods.length > 0 && { toCome: owedGoods }),
       };
       if (!hasPermission(user, 'suppliers.financial')) return out;

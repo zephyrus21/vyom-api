@@ -12,7 +12,7 @@ const MAX_PROBLEMS = 200;
 export const HEADINGS = [
   'Name', 'Category', 'Unit', 'Option 1', 'Value 1', 'Option 2', 'Value 2', 'Option 3', 'Value 3', 'Barcode', 'Cost price',
   'Sell price', 'Opening qty', 'Pack size', 'Piece unit', 'Piece price', 'HSN', 'GST rate', 'Low stock level', 'Tracks expiry', 'Expiry date', 'Count stock',
-  'Can be returned',
+  'Can be returned', 'For own use',
 ];
 // The limits productFields puts on a product: up to 10 details, each label up to 30 characters.
 const MAX_DETAILS = 10;
@@ -21,8 +21,8 @@ const MAX_COLUMNS = HEADINGS.length + MAX_DETAILS;
 const example = (values: Record<string, string>) => HEADINGS.map((h) => values[h] ?? '').join(',');
 export const IMPORT_TEMPLATE = [
   HEADINGS.join(','),
-  example({ Name: 'Sample item', Unit: 'pcs', 'Sell price': '100', 'Opening qty': '10', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes', 'Can be returned': 'Yes' }),
-  example({ Name: 'Sample weighed item', Unit: 'kg', 'Sell price': '150', 'Opening qty': '2.5', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes', 'Can be returned': 'Yes' }),
+  example({ Name: 'Sample item', Unit: 'pcs', 'Sell price': '100', 'Opening qty': '10', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes', 'Can be returned': 'Yes', 'For own use': 'No' }),
+  example({ Name: 'Sample weighed item', Unit: 'kg', 'Sell price': '150', 'Opening qty': '2.5', 'GST rate': '5', 'Tracks expiry': 'No', 'Count stock': 'Yes', 'Can be returned': 'Yes', 'For own use': 'No' }),
   '',
 ].join('\n');
 
@@ -191,7 +191,8 @@ export type ImportContext = {
   // Live names and barcodes in the shop.
   takenNames: string[];
   takenBarcodes: string[];
-  can: { lists: boolean; stockIn: boolean; cost: boolean };
+  // create and stockIn are of goods for sale, ownCreate and ownStockIn of what is for own use.
+  can: { lists: boolean; cost: boolean; create: boolean; stockIn: boolean; ownCreate: boolean; ownStockIn: boolean };
 };
 
 export type ImportProduct = { row: number; categoryName: string | null; fields: Omit<ProductFields, 'categoryId'> };
@@ -229,6 +230,7 @@ type Row = {
   tracks: string;
   counts: string;
   returnable: string;
+  own: string;
   expiry: string;
   expiryCell: string;
   extras: string[];
@@ -392,17 +394,19 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
       values: [1, 2, 3].map((n) => cell(`value ${n}`)),
       barcode,
       cost: price('Cost price', cell('cost price'), ''),
-      sell: price('Sell price', cell('sell price'), '1'),
+      // What is for own use has no selling price.
+      sell: key(cell('for own use')) === 'yes' ? '0' : price('Sell price', cell('sell price'), '1'),
       opening: quantity('Opening qty', cell('opening qty')),
       pack: quantity('Pack size', cell('pack size')),
       pieceUnit: cell('piece unit'),
-      piecePrice: price('Piece price', cell('piece price'), ''),
+      piecePrice: key(cell('for own use')) === 'yes' ? '' : price('Piece price', cell('piece price'), ''),
       hsn: cell('hsn'),
       gst: cell('gst rate'),
       low: quantity('Low stock level', cell('low stock level')),
       tracks: cell('tracks expiry'),
       counts: cell('count stock'),
       returnable: cell('can be returned'),
+      own: cell('for own use'),
       expiryCell: cell('expiry date'),
       expiry: expiryOf(cell('expiry date')),
       extras: detailCols.map((i) => (r.cells[i] ?? '').trim()),
@@ -453,6 +457,7 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
       ['Tracks expiry', (r) => r.tracks],
       ['Count stock', (r) => r.counts],
       ['Can be returned', (r) => r.returnable],
+      ['For own use', (r) => r.own],
       ...detailLabels.map((label, j): [string, (r: Row) => string] => [label, (r) => r.extras[j]!]),
     ];
     for (const r of members.slice(1)) {
@@ -508,6 +513,12 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
     const returnable = key(first.returnable) !== 'no';
     if (returnable && first.returnable !== '' && key(first.returnable) !== 'yes') errors.push({ row: first.row, message: 'Can be returned must be Yes or No, or left empty.' });
 
+    const ownUse = key(first.own) === 'yes';
+    if (!ownUse && first.own !== '' && key(first.own) !== 'no') errors.push({ row: first.row, message: 'For own use must be Yes or No, or left empty.' });
+    else if (ownUse && !ctx.can.ownCreate) errors.push({ row: first.row, message: "For own use: you can't add products for own use. Leave it empty, or ask the owner." });
+    else if (!ownUse && !ctx.can.create) errors.push({ row: first.row, message: 'For own use: you can only add products for own use. Set it to Yes, or ask the owner.' });
+    if (ownUse && !counts) errors.push({ row: first.row, message: 'For own use: only a product whose stock is counted can be. Set Count stock to Yes.' });
+
     const optionNames = first.options.filter((o) => o !== '');
     const optionCount = optionNames.length;
     const filledLabels = detailLabels.filter((_, j) => first.extras[j] !== '');
@@ -522,7 +533,7 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
       if (amount !== undefined && amount > 0n) {
         openingRows++;
         if (!counts) errors.push({ row: r.row, message: "Opening qty: stock isn't counted for this product. Leave it empty, or set Count stock to Yes." });
-        if (!ctx.can.stockIn) errors.push({ row: r.row, message: "Opening qty: you can't add opening stock. Leave it empty, or ask the owner." });
+        if (!(ownUse ? ctx.can.ownStockIn : ctx.can.stockIn)) errors.push({ row: r.row, message: "Opening qty: you can't add opening stock. Leave it empty, or ask the owner." });
         if (unit && (pack !== undefined || !unit.allowsDecimals) && !wholeUnits(amount)) {
           errors.push({ row: r.row, message: `Opening qty must be a whole number of ${pack !== undefined ? 'packs' : unit.name}.` });
         }
@@ -554,6 +565,7 @@ export function planImport(text: string, ctx: ImportContext): ImportPlan {
       tracksExpiry: tracks,
       countsStock: counts,
       returnable,
+      ownUse,
       lowStockLevel: first.low === '' ? null : first.low,
       packSize: first.pack === '' ? null : first.pack,
       pieceUnitId: first.pieceUnit === '' ? null : (pieceUnit?.id ?? NIL_UUID),

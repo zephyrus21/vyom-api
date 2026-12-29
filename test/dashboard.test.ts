@@ -273,3 +273,116 @@ describe('reading beside selling', () => {
     expect(running).toBe(11);
   });
 });
+
+describe('consumables', () => {
+  it('counts the uses with no known cost beside the worth, but not one put back whole', async () => {
+    const tape = await k.item('Tape', { price: '0', stock: null, ownUse: true });
+    await post('/stock/in', { variantId: tape.variant, qty: '9', inPieces: false, expiryDate: null, source: '', notes: '' }, 200);
+    for (const qty of ['1', '2', '3']) await post('/consumables/use', { variantId: tape.variant, qty, inPieces: false, notes: '' }, 200);
+    const [three] = await q("select id from stock_movement where type = 'used' and qty = 3");
+    await post(`/stock/uses/${three!.id}/put-back`, { requestKey: randomUUID(), qty: '3', notes: '' }, 200);
+    await q("update stock_movement set created_at = '2026-12-15T06:00:00Z'");
+
+    expect(await card('consumables', TODAY)).toMatchObject({ used: '0.00', usedWithoutCost: 2 });
+    const costless = await k.staff('costless', without('items.cost'));
+    expect(await card('consumables', TODAY, costless)).not.toHaveProperty('usedWithoutCost');
+  });
+
+  it('counts low, out, expiring and what was used this month, apart from goods for sale', async () => {
+    const own = (name: string, o: Body = {}) => k.item(name, { price: '0', stock: null, ownUse: true, lowStockLevel: '5', variant: { costPrice: '20' }, ...o });
+    const roll = await own('Till roll');
+    await own('Ink'); // out
+    await k.item('Glue', { price: '0', stock: '50', ownUse: true, tracksExpiry: true, variant: { openingExpiry: '2026-12-30', costPrice: '1' } });
+    await k.item('Low soap', { stock: '1', lowStockLevel: '5' });
+    await post('/stock/in', { variantId: roll.variant, qty: '7', inPieces: false, expiryDate: null, source: '', notes: '' }, 200);
+    await post('/consumables/use', { variantId: roll.variant, qty: '3', inPieces: false, notes: '' }, 200);
+    await q("update stock_movement set created_at = '2026-12-15T06:00:00Z'");
+
+    expect(await card('consumables', TODAY)).toEqual({ low: 1, out: 1, soon: 1, used: '60.00', usedWithoutCost: 0 });
+    const costless = await k.staff('costless', without('items.cost'));
+    expect(await card('consumables', TODAY, costless)).toEqual({ low: 1, out: 1, soon: 1 });
+    const none = await k.staff('none', without('consumables.view'));
+    refused(await none.get(`/dashboard/consumables${TODAY}`), 'FORBIDDEN');
+    // Needs attention is about goods for sale only: the card counts the rest.
+    expect((await card('attention', TODAY)).lines.filter((l: Body) => ['low_stock', 'expiry'].includes(l.kind))).toEqual([
+      { kind: 'low_stock', count: 1, branchId: k.shop.branchId, branchName: 'Main' },
+    ]);
+    // Consumables have lines of their own, which whoever sees only them gets.
+    const only = await k.staff('only', ['dashboard.view', 'consumables.view']);
+    expect((await card('attention', TODAY, only)).lines.map((l: Body) => [l.kind, l.count])).toEqual([['consumablesLow', 1], ['consumablesOut', 1]]);
+  });
+});
+
+const day = (n: number) => new Date(Date.parse('2026-12-28T00:00:00Z') + n * 86_400_000).toISOString().slice(0, 10);
+const here = () => ({ branchId: k.shop.branchId, branchName: 'Main' });
+const linesOf = async (kinds: string[], c: Client = k.owner) => (await card('attention', TODAY, c)).lines.filter((l: Body) => kinds.includes(l.kind));
+
+describe('consumables that need attention', () => {
+  const list = async (status: string) => ok(await k.owner.get(`/products?use=own&sort=name&offset=0&status=${status}`, k.at())).items.map((p: Body) => p.name);
+  const own = (name: string, stock: string | null) => k.item(name, { price: '0', stock, ownUse: true, lowStockLevel: '5', variant: { costPrice: '20' } });
+
+  it('has a line for low and one for out, and each opens a list of as many rows', async () => {
+    const kinds = ['consumablesLow', 'consumablesOut'];
+    await own('Plenty', '50');
+    expect(await linesOf(kinds)).toEqual([]);
+    expect([await list('low'), await list('out')]).toEqual([[], []]);
+
+    await own('Till roll', '1');
+    expect(await linesOf(kinds)).toEqual([{ kind: 'consumablesLow', count: 1, ...here() }]);
+    expect([await list('low'), await list('out')]).toEqual([['Till roll'], []]);
+
+    await own('Ink', null);
+    expect(await linesOf(kinds)).toEqual([{ kind: 'consumablesLow', count: 1, ...here() }, { kind: 'consumablesOut', count: 1, ...here() }]);
+    expect([await list('low'), await list('out')]).toEqual([['Till roll'], ['Ink']]);
+    expect(await card('consumables', TODAY)).toMatchObject({ low: 1, out: 1 });
+    expect(ok(await k.owner.get('/products/summary?use=own', k.at()))).toMatchObject({ lowOrOut: 2, out: 1 });
+
+    // Goods for sale keep "low or out" as their one filter, and have no line here.
+    const without_ = await k.staff('nocons', without('consumables.view'));
+    expect(await linesOf(kinds, without_)).toEqual([]);
+  });
+});
+
+describe('assets that need attention', () => {
+  const KINDS = ['serviceDue', 'warrantyEnds', 'awayLong'];
+  const add = async (name: string, o: Body = {}) => (await post('/assets', { branchId: k.shop.branchId, name, ...o })).assets[0].id as string;
+  const step = async (id: string, to: string, onDay: string, o: Body = {}) =>
+    post(`/assets/${id}/step`, { version: (await q('select version from asset where id = $1', [id]))[0]!.version, to, onDay, ...o }, 204);
+  const list = async (query: string) => (ok(await k.owner.get(`/assets?${query}`)).assets as Body[]).map((a) => a.name).sort();
+  const line = (kind: string, count: number) => ({ kind, count, ...here() });
+
+  it('counts each on its first and last day, one thing and none, and what is gone in no count', async () => {
+    // Just outside each limit.
+    await add('Service later', { nextService: day(15) });
+    await add('Warranty later', { warrantyUntil: day(31) });
+    await add('Warranty over', { warrantyUntil: day(-1) });
+    await step(await add('Away 14 days'), 'repair', day(-14));
+    expect(await linesOf(KINDS)).toEqual([]);
+    for (const due of ['service', 'warranty', 'away']) expect(await list(`due=${due}`)).toEqual([]);
+
+    await add('Service first', { nextService: day(14) });
+    await add('Warranty first', { warrantyUntil: day(30) });
+    await step(await add('Away 15 days'), 'repair', day(-15));
+    expect(await linesOf(KINDS)).toEqual([line('serviceDue', 1), line('warrantyEnds', 1), line('awayLong', 1)]);
+
+    await add('Service overdue', { nextService: day(-40) });
+    await add('Warranty last', { warrantyUntil: day(0) });
+    const gone = await add('Scrapped', { nextService: day(0), warrantyUntil: day(5) });
+    await step(gone, 'gone', day(0), { why: 'scrapped' });
+    expect(await linesOf(KINDS)).toEqual([line('serviceDue', 2), line('warrantyEnds', 2), line('awayLong', 1)]);
+    expect(await list('due=service')).toEqual(['Service first', 'Service overdue']);
+    expect(await list('due=warranty')).toEqual(['Warranty first', 'Warranty last']);
+    expect(await list('due=away')).toEqual(['Away 15 days']);
+    expect(await list('due=service&state=gone')).toEqual([]);
+
+    const ravi = (await post('/people', { name: 'Ravi', branchId: k.shop.branchId, firstDay: '2026-12-01', rate: { kind: 'daily', amount: '500', daysOff: '0', holidaysPaid: false } })).id;
+    await step(await add('Phone'), 'person', day(0), { personId: ravi });
+    expect(await card('assets', TODAY)).toEqual({ withPeople: 1, away: 2, serviceDue: 2 });
+    expect([(await list('state=person')).length, (await list('state=repair')).length]).toEqual([1, 2]);
+    expect(ok(await k.owner.get('/assets/tiles'))).toMatchObject({ person: 1, repair: 2, serviceDue: 2, warrantyEnds: 2 });
+
+    const none = await k.staff('noassets', without('assets.view'));
+    expect(await linesOf(KINDS, none)).toEqual([]);
+    refused(await none.get(`/dashboard/assets${TODAY}`), 'FORBIDDEN');
+  });
+});

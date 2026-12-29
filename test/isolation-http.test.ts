@@ -22,7 +22,7 @@ import {
 
 // Shop A's people act on the routes. Shop B is the victim: every id and every value below is its own.
 type Run = 'owner' | 'manager';
-type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return' | 'expense' | 'expenseCategory' | 'account' | 'cashLine' | 'bankCheck' | 'supplier' | 'purchase' | 'supplierPayment' | 'supplierReturn' | 'person' | 'payslip' | 'paySettled' | 'staffPayment' | 'letGo';
+type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return' | 'expense' | 'expenseCategory' | 'account' | 'cashLine' | 'bankCheck' | 'supplier' | 'purchase' | 'supplierPayment' | 'supplierReturn' | 'person' | 'payslip' | 'paySettled' | 'staffPayment' | 'letGo' | 'asset' | 'assetCategory' | 'assetJob' | 'assetSale' | 'use';
 
 type Case = {
   route: string;
@@ -43,6 +43,9 @@ const BOTH: Run[] = ['owner', 'manager'];
 const NAMES_NO_RECORD = ['POST /lists/:kind', 'GET /cashbook/counts/:no', 'POST /cashbook/counts/:no/note'];
 const OWNER_ONLY: Run[] = ['owner'];
 const MANAGER_PERMISSIONS: PermissionKey[] = [
+  'consumables.view',
+  'consumables.issue',
+  'consumables.adjust',
   'reports.view',
   'reports.export',
   'store.settings',
@@ -88,6 +91,12 @@ const MANAGER_PERMISSIONS: PermissionKey[] = [
   'attendance.view',
   'attendance.edit',
   'dashboard.view',
+  'assets.view',
+  'assets.create',
+  'assets.edit',
+  'assets.delete',
+  'assets.assign',
+  'assets.maintain',
 ];
 const LOGO = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -202,6 +211,10 @@ const moneyFor = (accountId: string | null) => ({ requestKey: randomUUID(), kind
 const moveFor = (to: Record<string, string>) => ({ requestKey: randomUUID(), from: { branchId: aBranchId }, to, amount: '1', date: aDay() });
 const countFor = () => ({ requestKey: randomUUID(), counted: '1', openedAt: new Date().toISOString() });
 
+// Shop A's own asset, so that shop B's person can be sent to it.
+let aAssetId = '';
+const assetFor = (extra: Record<string, unknown> = {}) => ({ requestKey: randomUUID(), branchId: aBranchId, name: 'Own thing', ...extra });
+const assetStepFor = (extra: Record<string, unknown> = {}) => ({ requestKey: randomUUID(), version: 1, to: 'broken', onDay: aDay(), ...extra });
 const personFor = (extra: Record<string, unknown>) => ({ requestKey: randomUUID(), name: 'Hand', branchId: aBranchId, firstDay: '2026-01-01', ...extra });
 const attendanceFor = (personId: string) => ({ date: '2026-01-05', marks: [{ personId, mark: 'off', was: null }] });
 
@@ -469,6 +482,23 @@ const CASES: Case[] = [
     code: 'NOT_FOUND',
     send: (c, _run, id) => c.post(`/stock/batches/${id}/write-off`, { version: 1 }, { 'x-branch-id': aBranchId }),
   },
+  ...(['use', 'put-back', 'count', 'uses'] as const).map((what): Case => ({
+    route: what === 'use' ? 'POST /consumables/use' : what === 'put-back' ? 'POST /stock/uses/:id/put-back' : what === 'count' ? 'POST /consumables/count' : 'GET /consumables/uses',
+    ...(what === 'uses' ? { label: 'B variant' } : {}),
+    runs: BOTH,
+    victim: what === 'put-back' ? 'use' : 'variant',
+    status: 404,
+    code: 'NOT_FOUND',
+    send: (c, _run, id) => {
+      const at = { 'x-branch-id': aBranchId };
+      if (what === 'use') return c.post('/consumables/use', { requestKey: randomUUID(), variantId: id, qty: '1', inPieces: false, notes: '' }, at);
+      if (what === 'put-back') return c.post(`/stock/uses/${id}/put-back`, { requestKey: randomUUID(), qty: '1', notes: '' }, at);
+      if (what === 'count') return c.post('/consumables/count', { requestKey: randomUUID(), lines: [{ variantId: id, seen: { packs: '0', loose: '0' }, found: { packs: '1', loose: '0' } }] }, at);
+      return c.get(`/consumables/uses?variantId=${id}`, at);
+    },
+  })),
+  { route: 'GET /consumables/count', runs: BOTH, status: 200, send: (c) => c.get('/consumables/count', { 'x-branch-id': aBranchId }) },
+  { route: 'GET /consumables/uses', runs: BOTH, status: 200, send: (c) => c.get('/consumables/uses', { 'x-branch-id': aBranchId }) },
   { route: 'GET /lists', runs: BOTH, status: 200, send: (c) => c.get('/lists') },
   { route: 'POST /lists/:kind', runs: OWNER_ONLY, status: 201, send: (c) => c.post('/lists/categories', { name: 'Hijacked' }) },
   {
@@ -917,6 +947,41 @@ const CASES: Case[] = [
       ['PUT /people/:id/opening', (c, id) => c.put(`/people/${id}/opening`, { due: '1', advance: '0', onDate: '2026-01-05' })],
     ] as [string, (c: Client, id: string) => Promise<Reply>][]
   ).map(([route, send]): Case => ({ route, runs: BOTH, victim: 'person', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => send(c, id) })),
+  { route: 'GET /assets', runs: BOTH, status: 200, send: (c) => c.get('/assets') },
+  { route: 'GET /assets', label: 'B branch, category and person', runs: BOTH, status: 200, send: (c) => c.get(`/assets?branch=${victimIds.branch}&category=${victimIds.assetCategory}&person=${victimIds.person}`) },
+  { route: 'GET /assets/tiles', runs: BOTH, status: 200, send: (c) => c.get(`/assets/tiles?branch=${victimIds.branch}`) },
+  { route: 'GET /assets/people', runs: BOTH, status: 200, send: (c) => c.get('/assets/people', { 'x-branch-id': aBranchId }) },
+  // The manager's login is a person's; the owner's is nobody's.
+  { route: 'GET /me/assets', label: 'linked', runs: ['manager'], status: 200, send: (c) => c.get('/me/assets') },
+  { route: 'GET /me/assets', label: 'owner', runs: OWNER_ONLY, status: 403, send: (c) => c.get('/me/assets') },
+  { route: 'POST /assets', label: 'own', runs: BOTH, status: 201, send: (c) => c.post('/assets', assetFor()) },
+  { route: 'POST /assets', label: 'branch', runs: BOTH, victim: 'branch', status: 403, code: 'BRANCH_NOT_ALLOWED', send: (c, _run, id) => c.post('/assets', assetFor({ branchId: id })) },
+  { route: 'POST /assets', label: 'category', runs: BOTH, victim: 'assetCategory', status: 400, code: 'VALIDATION', send: (c, _run, id) => c.post('/assets', assetFor({ categoryId: id })) },
+  ...(
+    [
+      ['GET /assets/:id', (c, id) => c.get(`/assets/${id}`)],
+      ['PATCH /assets/:id', (c, id) => c.patch(`/assets/${id}`, { version: 1, name: 'Hijacked' })],
+      ['DELETE /assets/:id', (c, id) => c.del(`/assets/${id}`)],
+      ['POST /assets/:id/step', (c, id) => c.post(`/assets/${id}/step`, assetStepFor())],
+      ['POST /assets/:id/branch', (c, id) => c.post(`/assets/${id}/branch`, { requestKey: randomUUID(), branchId: aBranchId, onDay: aDay() })],
+      ['PUT /assets/:id/files/:no', (c, id) => c.put(`/assets/${id}/files/1`, LOGO, { 'content-type': 'image/png' })],
+      ['GET /assets/:id/files/:no', (c, id) => c.get(`/assets/${id}/files/1`)],
+      ['DELETE /assets/:id/files/:no', (c, id) => c.del(`/assets/${id}/files/1`)],
+    ] as [string, (c: Client, id: string) => Promise<Reply>][]
+  ).map(([route, send]): Case => ({ route, runs: BOTH, victim: 'asset', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => send(c, id) })),
+  // The money side. What is named of shop B is not there, whatever else the body says.
+  { route: 'POST /assets/buy', label: 'B supplier', runs: BOTH, victim: 'supplier', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post('/assets/buy', { requestKey: randomUUID(), supplierId: id, billState: 'later', billDate: aDay(), assets: [{ name: 'Own thing', price: '1', gstRate: '0' }] }, { 'x-branch-id': aBranchId }) },
+  { route: 'PUT /assets/purchases/:id', runs: BOTH, victim: 'purchase', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.put(`/assets/purchases/${id}`, { requestKey: randomUUID(), version: 1, billState: 'later', billDate: aDay(), lines: [{ lineNo: 1, price: '1', gstRate: '0' }] }, { 'x-branch-id': aBranchId }) },
+  { route: 'POST /assets/purchases/:id/cancel', runs: BOTH, victim: 'purchase', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/assets/purchases/${id}/cancel`, { requestKey: randomUUID(), version: 1, reason: 'x' }, { 'x-branch-id': aBranchId }) },
+  { route: 'POST /assets/:id/jobs', runs: BOTH, victim: 'asset', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/assets/${id}/jobs`, { requestKey: randomUUID(), kind: 'service', sentOn: aDay() }, { 'x-branch-id': aBranchId }) },
+  { route: 'PATCH /assets/jobs/:id', runs: BOTH, victim: 'assetJob', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.patch(`/assets/jobs/${id}`, { requestKey: randomUUID(), done: 'Hijacked' }) },
+  { route: 'POST /assets/jobs/:id/expense', runs: BOTH, victim: 'assetJob', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/assets/jobs/${id}/expense`, { requestKey: randomUUID(), categoryId: randomUUID(), costDate: aDay(), amount: '1', pay: null }, { 'x-branch-id': aBranchId }) },
+  { route: 'POST /assets/:id/sell', runs: BOTH, victim: 'asset', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/assets/${id}/sell`, { requestKey: randomUUID(), version: 1, onDay: aDay(), amount: '1', way: 'cash' }, { 'x-branch-id': aBranchId }) },
+  { route: 'POST /assets/sales/:id/undo', runs: BOTH, victim: 'assetSale', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/assets/sales/${id}/undo`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': aBranchId }) },
+  { route: 'POST /assets/:id/step', label: 'B person', runs: BOTH, victim: 'person', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post(`/assets/${aAssetId}/step`, assetStepFor({ to: 'person', personId: id })) },
+  { route: 'POST /assets/:id/branch', label: 'B branch', runs: BOTH, victim: 'branch', status: 403, code: 'BRANCH_NOT_ALLOWED', send: (c, _run, id) => c.post(`/assets/${aAssetId}/branch`, { requestKey: randomUUID(), branchId: id, onDay: aDay() }) },
+  { route: 'PATCH /lists/:kind/:id', label: 'asset category', runs: BOTH, victim: 'assetCategory', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.patch(`/lists/asset-categories/${id}`, { name: 'Hijacked' }) },
+  { route: 'DELETE /lists/:kind/:id', label: 'asset category', runs: BOTH, victim: 'assetCategory', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.del(`/lists/asset-categories/${id}`) },
   { route: 'GET /expense-categories', runs: BOTH, status: 200, send: (c) => c.get('/expense-categories') },
   { route: 'POST /expense-categories', runs: BOTH, status: 201, send: (c, run) => c.post('/expense-categories', { name: `Kind of ${run}` }) },
   {
@@ -1077,6 +1142,14 @@ async function snapshotVictim(shopId: string) {
     expense: await q('select * from expense where shop_id = $1'),
     expense_category: await q('select * from expense_category where shop_id = $1 order by id'),
     expense_photo: await q('select * from expense_photo where shop_id = $1'),
+    asset_category: await q('select * from asset_category where shop_id = $1 order by id'),
+    asset: await q('select * from asset where shop_id = $1'),
+    asset_counter: await q('select * from asset_counter where shop_id = $1'),
+    asset_step: await q('select * from asset_step where shop_id = $1'),
+    asset_file: await q('select * from asset_file where shop_id = $1'),
+    purchase_asset: await q('select * from purchase_asset where shop_id = $1'),
+    asset_job: await q('select * from asset_job where shop_id = $1'),
+    asset_sale: await q('select * from asset_sale where shop_id = $1'),
     supplier: await q('select * from supplier where shop_id = $1'),
     supplier_entry: await q('select * from supplier_entry where shop_id = $1'),
     supplier_payment: await q('select * from supplier_payment where shop_id = $1'),
@@ -1229,6 +1302,11 @@ beforeAll(async () => {
   // A label of shop B's product, so a label list that leaked it would show.
   await asSuperuser(`update product set details = '[{"label": "Victim shelf", "value": "Hidden"}]' where id = $1`, [victimProduct]);
   victimIds.batch = victimBatch as string;
+  const [{ id: victimUse }] = await asSuperuser(
+    "insert into stock_movement (shop_id, branch_id, variant_id, type, qty, notes, actor_name) values ($1, $2, $3, 'used', 1, 'Victim use', 'Victim Owner') returning id",
+    [b.shopId, b.branchId, victimVariant],
+  );
+  victimIds.use = victimUse as string;
   // Shop B's customer, who owes it money.
   // Loyalty on in both shops, so that its routes and fields are really there to leak.
   await asSuperuser('update shop_settings set loyalty_enabled = true');
@@ -1345,6 +1423,19 @@ beforeAll(async () => {
   );
   const [{ id: aVariant }] = await asSuperuser('insert into variant (shop_id, product_id, price, sort_order) values ($1, $2, 1, 1) returning id', [a.shopId, aProduct]);
   aVariantId = aVariant as string;
+  // Shop B's asset, with a step and a photo, and one of shop A's own.
+  const [{ id: victimAssetKind }] = await asSuperuser("insert into asset_category (shop_id, name, sort_order) values ($1, 'Victim gear', 99) returning id", [b.shopId]);
+  victimIds.assetCategory = victimAssetKind as string;
+  const [{ id: victimAsset }] = await asSuperuser("insert into asset (shop_id, branch_id, no, name, category_id, serial, price) values ($1, $2, 1, 'Victim Crane', $3, 'VICTIM-SN', 8765.43) returning id", [b.shopId, b.branchId, victimAssetKind]);
+  victimIds.asset = victimAsset as string;
+  await asSuperuser('insert into asset_counter (shop_id, last) values ($1, 1)', [b.shopId]);
+  await asSuperuser("insert into asset_step (shop_id, asset_id, seq, kind, on_day, from_state, to_state, note, actor_name) values ($1, $2, 1, 'state', '2026-01-05', 'shop', 'broken', 'Victim bent', 'x')", [b.shopId, victimAsset]);
+  await asSuperuser("insert into asset_file (shop_id, asset_id, no, name, type, bytes, size) values ($1, $2, 1, 'Victim papers', 'image/png', $3, 1)", [b.shopId, victimAsset, VICTIM_PHOTO]);
+  const [{ id: victimJob }] = await asSuperuser("insert into asset_job (shop_id, asset_id, kind, sent_on, done_by, actor_name) values ($1, $2, 'service', '2026-01-05', 'Victim mender', 'x') returning id", [b.shopId, victimAsset]);
+  const [{ id: victimSale }] = await asSuperuser("insert into asset_sale (shop_id, asset_id, branch_id, on_day, amount, way, buyer, actor_name) values ($1, $2, $3, '2026-01-06', 4321.01, 'cash', 'Victim buyer', 'x') returning id", [b.shopId, victimAsset, b.branchId]);
+  [victimIds.assetJob, victimIds.assetSale] = [victimJob as string, victimSale as string];
+  const [{ id: ownAsset }] = await asSuperuser("insert into asset (shop_id, branch_id, no, name) values ($1, $2, 900, 'Own crate') returning id", [a.shopId, aBranchId]);
+  aAssetId = ownAsset as string;
   before = await snapshotVictim(b.shopId);
   victimTokens = [
     ['bank account id', victimAccount as string],
@@ -1354,6 +1445,10 @@ beforeAll(async () => {
     ['expense id', victimExpense as string],
     ['expense payee', 'Victim Vendor'],
     ['expense category', 'Victim outlay'],
+    ['asset id', victimAsset as string],
+    ['asset name', 'Victim Crane'],
+    ['asset serial', 'VICTIM-SN'],
+    ['asset category', 'Victim gear'],
     ['shop id', b.shopId],
     ['victim supplier id', victimIds.supplier],
     ['purchase id', victimPurchase as string],
@@ -1454,6 +1549,13 @@ const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply
     client.post('/stock/in', { requestKey: randomUUID(), variantId: randomUUID(), qty: '1', inPieces: false, expiryDate: null, source: '', notes: '' }, { 'x-branch-id': id }),
   'POST /stock/out': (client, id) =>
     client.post('/stock/out', { requestKey: randomUUID(), variantId: randomUUID(), qty: '1', inPieces: false, reasonId: randomUUID(), isLoss: false, notes: '' }, { 'x-branch-id': id }),
+  'POST /consumables/use': (client, id) => client.post('/consumables/use', { requestKey: randomUUID(), variantId: randomUUID(), qty: '1', inPieces: false, notes: '' }, { 'x-branch-id': id }),
+  'POST /stock/uses/:id/put-back': (client, id) => client.post(`/stock/uses/${randomUUID()}/put-back`, { requestKey: randomUUID(), qty: '1', notes: '' }, { 'x-branch-id': id }),
+  'GET /consumables/count': (client, id) => client.get('/consumables/count', { 'x-branch-id': id }),
+  'POST /consumables/count': (client, id) =>
+    client.post('/consumables/count', { requestKey: randomUUID(), lines: [{ variantId: randomUUID(), seen: { packs: '0', loose: '0' }, found: { packs: '1', loose: '0' } }] }, { 'x-branch-id': id }),
+  'GET /consumables/uses': (client, id) => client.get('/consumables/uses', { 'x-branch-id': id }),
+  'GET /assets/people': (client, id) => client.get('/assets/people', { 'x-branch-id': id }),
   'POST /stock/shortage/clear': (client, id) =>
     client.post('/stock/shortage/clear', { requestKey: randomUUID(), variantId: randomUUID(), notes: '', seen: { packs: '0', loose: '0' } }, { 'x-branch-id': id }),
   'GET /products/:id/batches': (client, id) => client.get(`/products/${randomUUID()}/batches`, { 'x-branch-id': id }),
@@ -1482,6 +1584,13 @@ const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply
   'GET /purchases/unpriced': (client, id) => client.get('/purchases/unpriced', { 'x-branch-id': id }),
   'GET /products/:id/deliveries': (client, id) => client.get(`/products/${randomUUID()}/deliveries`, { 'x-branch-id': id }),
   'PUT /purchases/:id': (client, id) => client.put(`/purchases/${randomUUID()}`, changeFor(), { 'x-branch-id': id }),
+  'POST /assets/buy': (client, id) => client.post('/assets/buy', { requestKey: randomUUID(), supplierId: randomUUID(), billState: 'later', billDate: aDay(), assets: [{ name: 'Own thing', price: '1', gstRate: '0' }] }, { 'x-branch-id': id }),
+  'PUT /assets/purchases/:id': (client, id) => client.put(`/assets/purchases/${randomUUID()}`, { requestKey: randomUUID(), version: 1, billState: 'later', billDate: aDay(), lines: [{ lineNo: 1, price: '1', gstRate: '0' }] }, { 'x-branch-id': id }),
+  'POST /assets/purchases/:id/cancel': (client, id) => client.post(`/assets/purchases/${randomUUID()}/cancel`, cancelFor(), { 'x-branch-id': id }),
+  'POST /assets/:id/jobs': (client, id) => client.post(`/assets/${randomUUID()}/jobs`, { requestKey: randomUUID(), kind: 'service', sentOn: aDay() }, { 'x-branch-id': id }),
+  'POST /assets/jobs/:id/expense': (client, id) => client.post(`/assets/jobs/${randomUUID()}/expense`, { requestKey: randomUUID(), categoryId: randomUUID(), costDate: aDay(), amount: '1', pay: null }, { 'x-branch-id': id }),
+  'POST /assets/:id/sell': (client, id) => client.post(`/assets/${randomUUID()}/sell`, { requestKey: randomUUID(), version: 1, onDay: aDay(), amount: '1', way: 'cash' }, { 'x-branch-id': id }),
+  'POST /assets/sales/:id/undo': (client, id) => client.post(`/assets/sales/${randomUUID()}/undo`, { requestKey: randomUUID(), reason: 'x' }, { 'x-branch-id': id }),
   'POST /purchases/:id/cancel': (client, id) => client.post(`/purchases/${randomUUID()}/cancel`, cancelFor(), { 'x-branch-id': id }),
   'POST /purchases/:id/returns': (client, id) => client.post(`/purchases/${randomUUID()}/returns`, goodsBackFor(), { 'x-branch-id': id }),
   'POST /supplier-returns/:id/arrived': (client, id) => client.post(`/supplier-returns/${randomUUID()}/arrived`, onReturnFor.arrived(), { 'x-branch-id': id }),
@@ -1612,7 +1721,7 @@ describe("stock routes act in the header's branch", () => {
       'insert into variant (shop_id, product_id, price, sort_order) values ($1, $2, 10, 1) returning id',
       [aShopId, tea],
     );
-    const [{ id: reason }] = await asSuperuser('select id from stock_reason where shop_id = $1 and not is_loss limit 1', [aShopId]);
+    const [{ id: reason }] = await asSuperuser('select id from stock_reason where shop_id = $1 and not is_loss and not is_use limit 1', [aShopId]);
     const [{ id: mainBatch }] = await asSuperuser(
       batchSql(5),
       [aShopId, aBranchId, variant, '2027-05-01'],

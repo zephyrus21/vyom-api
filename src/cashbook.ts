@@ -15,7 +15,7 @@ import { paise } from './customers.ts';
 
 export type Way = 'cash' | 'upi' | 'card' | 'transfer' | 'cheque';
 /** What a line belongs to. To accountFor and coverOfUndo, `undoes` names a line itself (and its "already counted" one). */
-export type Source = Partial<{ billId: string; returnId: string; entryId: string; expenseId: string; countNo: number; checkId: string; moveId: string; undoes: string; supplierPaymentId: string; supplierReturnId: string; staffPaymentId: string; sinceSeq: bigint }>;
+export type Source = Partial<{ billId: string; returnId: string; entryId: string; expenseId: string; countNo: number; checkId: string; moveId: string; undoes: string; supplierPaymentId: string; supplierReturnId: string; staffPaymentId: string; assetSaleId: string; sinceSeq: bigint }>;
 export type NewLine = {
   branchId: string;
   accountId: string | null; // null: the branch's drawer
@@ -177,6 +177,7 @@ function of(s: Source): SQL {
     s.moveId ? eq(cashLine.moveId, s.moveId) : undefined,
     s.supplierPaymentId ? eq(cashLine.supplierPaymentId, s.supplierPaymentId) : undefined,
     s.supplierReturnId ? eq(cashLine.supplierReturnId, s.supplierReturnId) : undefined,
+    s.assetSaleId ? eq(cashLine.assetSaleId, s.assetSaleId) : undefined,
     s.undoes ? or(eq(cashLine.id, s.undoes), eq(cashLine.covers, s.undoes)) : undefined,
     s.staffPaymentId ? eq(cashLine.staffPaymentId, s.staffPaymentId) : undefined,
     // Only narrows one of the above: lines from there on.

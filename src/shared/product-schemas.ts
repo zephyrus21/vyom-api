@@ -67,12 +67,15 @@ export const hsnBody = z.strictObject({ hsn: hsn.refine((s) => s !== "", "Enter 
 
 // ─── Lists: categories, units, stock-out reasons ───────────────────────────
 
-export const listKind = z.enum(["categories", "units", "reasons"]);
+export const listKind = z.enum(["categories", "units", "reasons", "asset-categories"]);
 export type ListKind = z.infer<typeof listKind>;
 
 export const categoryBody = z.strictObject({ name: text(60, "category name") });
 export const unitBody = z.strictObject({ name: text(20, "unit name"), allowsDecimals: z.boolean() });
-export const reasonBody = z.strictObject({ name: text(60, "reason name"), isLoss: z.boolean() });
+// A reason is a loss, used in the shop (isUse), or not counted. isUse left out: as stored; a new reason is not a use.
+export const reasonBody = z
+  .strictObject({ name: text(60, "reason name"), isLoss: z.boolean(), isUse: z.boolean().optional() })
+  .refine((r) => !(r.isLoss && r.isUse), "A reason is a loss or used in the shop, not both.");
 export const orderBody = z.strictObject({
   ids: z.array(requestId).refine((ids) => new Set(ids).size === ids.length, "Each item can appear only once."),
 });
@@ -80,7 +83,8 @@ export const orderBody = z.strictObject({
 export const listsResponse = z.object({
   categories: z.array(z.object({ id: z.uuid(), name: z.string(), productCount: z.int().min(0) })),
   units: z.array(z.object({ id: z.uuid(), name: z.string(), allowsDecimals: z.boolean(), productCount: z.int().min(0) })),
-  reasons: z.array(z.object({ id: z.uuid(), name: z.string(), isLoss: z.boolean() })),
+  reasons: z.array(z.object({ id: z.uuid(), name: z.string(), isLoss: z.boolean(), isUse: z.boolean() })),
+  assetCategories: z.array(z.object({ id: z.uuid(), name: z.string(), assetCount: z.int().min(0) })),
 });
 
 // ─── Shop settings ─────────────────────────────────────────────────────────
@@ -168,6 +172,8 @@ const productShape = z.strictObject({
   asksPrice: z.boolean().optional(),
   // Left out: as stored; a new product can be returned.
   returnable: z.boolean().optional(),
+  // For the shop's own use, not for sale. Left out: as stored; a new product is for sale.
+  ownUse: z.boolean().optional(),
   lowStockLevel: level.nullable(),
   packSize: packSize.nullable(),
   pieceUnitId: requestId.nullable(),
@@ -250,10 +256,15 @@ export type ProductFields = z.infer<typeof productFields>;
 export const productCreateBody = productShape.extend({ requestKey: requestId }).superRefine(checkProduct);
 export const productUpdateBody = productShape.extend({ version: z.int().min(0) }).superRefine(checkProduct);
 
+// Goods for sale, or what the shop keeps for its own use: the list and its counts are of one of them.
+const use = z.enum(["sale", "own"]).default("sale");
+export const productSummaryQuery = z.object({ use });
+
 export const productListQuery = z.strictObject({
+  use,
   search: z.string().trim().max(120, "Use up to 120 characters for the search.").optional(),
   categoryId: requestId.optional(),
-  status: z.enum(["low", "expiring", "short"]).optional(),
+  status: z.enum(["low", "out", "expiring", "short"]).optional(),
   sort: z.enum(["added", "name", "stock", "expiry"]),
   offset: z.string().regex(/^[0-9]{1,9}$/, "Use a page number of 0 or more.").transform(Number),
 });
@@ -284,6 +295,7 @@ export const productRow = z.object({
   tracksExpiry: z.boolean(),
   countsStock: z.boolean(),
   asksPrice: z.boolean(),
+  ownUse: z.boolean(),
   photoVersion: z.string().nullable(),
   optionNames: z.array(z.string()),
   lowCount: z.int().min(0),
@@ -308,6 +320,7 @@ export const productDetail = z.strictObject({
   countsStock: z.boolean(),
   asksPrice: z.boolean(),
   returnable: z.boolean(),
+  ownUse: z.boolean(),
   lowStockLevel: z.string().nullable(),
   packSize: z.string().nullable(),
   pieceUnitId: z.uuid().nullable(),
@@ -327,6 +340,7 @@ export const summaryResponse = z.object({
   products: z.int().min(0),
   stockValue: moneyText,
   lowOrOut: z.int().min(0),
+  out: z.int().min(0).optional(), // for own use only, where "low" and "out" are shown apart
   expiring: z.int().min(0),
   short: z.int().min(0),
 });
@@ -377,7 +391,7 @@ export const batchRow = z.object({
   cameOn: z.string(), // the day its delivery came
 });
 
-export const movementType = z.enum(["opening", "in", "out", "write_off", "expiry_change", "sale", "sale_cancel", "count", "sale_return"]);
+export const movementType = z.enum(["opening", "in", "out", "write_off", "expiry_change", "sale", "sale_cancel", "count", "sale_return", "used", "used_back"]);
 export type MovementType = z.infer<typeof movementType>;
 
 export const movementRow = z.object({
@@ -390,6 +404,7 @@ export const movementRow = z.object({
   reason: z.string().nullable(),
   isLoss: z.boolean(),
   lossValue: moneyText.optional(),
+  left: z.string().nullable(), // of a use: still to put back, in the same unit
   source: z.string(),
   notes: z.string(),
   actorName: z.string(),

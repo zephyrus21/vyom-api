@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EXPENSE_CATEGORIES, STARTER_KEYS, STARTER_LISTS, STARTER_REASONS } from "./starter-lists.ts";
+import { ASSET_CATEGORIES, EXPENSE_CATEGORIES, STARTER_KEYS, STARTER_LISTS, STARTER_REASONS } from "./starter-lists.ts";
 
 // The design's full table, written out again here so a change to starter-lists.ts shows up.
 const u = (name: string, d = false) => ({ name, allowsDecimals: d });
@@ -36,12 +36,16 @@ describe("starter lists", () => {
     ]);
   });
 
+  it("starts every shop with the design's asset categories, in order", () => {
+    expect(ASSET_CATEGORIES).toEqual(["Machines", "Furniture", "Devices", "Vehicles", "Tools", "Other"]);
+  });
+
   it("lists the stock-out reasons, with the three losses first", () => {
     expect(STARTER_REASONS).toEqual([
       { name: "Damaged", isLoss: true },
       { name: "Expired", isLoss: true },
       { name: "Lost or stolen", isLoss: true },
-      { name: "Used in the shop", isLoss: false },
+      { name: "Used in the shop", isLoss: false, isUse: true },
       { name: "Given away", isLoss: false },
       { name: "Correction", isLoss: false },
     ]);

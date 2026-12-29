@@ -2,7 +2,7 @@
 import { sql, type SQL } from 'drizzle-orm';
 import type { Tx } from '../db/client.ts';
 import { formatSignedMoney, parseMoney } from '../shared/decimal.ts';
-import type { PermissionKey } from '../shared/permissions.ts';
+import { hasPermission, type PermissionKey } from '../shared/permissions.ts';
 import type { Cell, Choice, Column, Group, Summary } from '../shared/report-schemas.ts';
 import type { Actor } from '../shared/staff-rules.ts';
 
@@ -15,6 +15,8 @@ export type Ask = {
   to: string;
   month: string; // YYYY-MM
   gstin: string;
+  use: 'all' | 'sale' | 'own';
+  show: 'all' | 'goods' | 'assets';
   today: string; // the shop's
   timezone: string;
 };
@@ -29,18 +31,32 @@ export type Table = {
   note?: string;
 };
 
-export type Made = { summary: Summary[]; tables: Table[] };
+// `only`: said after the title when a kind of goods is left out.
+export type Made = { summary: Summary[]; tables: Table[]; only?: string };
 
 export type Report = {
   key: string;
   group: Group;
   title: string;
   needs: PermissionKey[];
+  any?: PermissionKey[]; // besides `needs`, one of these
   choices: Choice[];
   // For choice "gstin": the GSTINs to choose from. With none, the report is not offered.
   gstins?: (tx: Tx, shopId: string, branchIds: string[]) => Promise<string[]>;
   make: (tx: Tx, a: Ask) => Promise<Made>;
 };
+
+/**
+ * Which kinds of goods a report shows: those this person may see, less what was not asked for. `where` is a condition on
+ * the product aliased `p`; `only` says which kind is left out.
+ */
+export function goodsShown(a: Ask, seesSale: boolean) {
+  const sale = seesSale && a.use !== 'own';
+  const own = a.use !== 'sale' && (hasPermission(a.access, 'consumables.view') || hasPermission(a.access, 'consumables.reports'));
+  const where = sale && own ? sql`true` : sale ? sql`not p.own_use` : own ? sql`p.own_use` : sql`false`;
+  const only = sale && own ? undefined : own || a.use === 'own' ? 'For own use only' : 'Goods for sale only';
+  return { sale, own, where, only };
+}
 
 export const col = (key: string, label: string, kind: Column['kind'] = 'text'): Column => ({ key, label, kind });
 

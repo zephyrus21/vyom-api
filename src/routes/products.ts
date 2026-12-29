@@ -20,6 +20,7 @@ import {
   productFields,
   productListQuery,
   productListResponse,
+  productSummaryQuery,
   productUpdateBody,
   summaryResponse,
   type ProductFields,
@@ -29,6 +30,7 @@ import type { Actor } from '../shared/staff-rules.ts';
 import { sellable, stockStatus, todayIn, wholeUnits, type BatchQty } from '../shared/stock-rules.ts';
 import { addStock, lockForStock, type StockTarget } from '../stock.ts';
 import { once } from '../request-key.ts';
+import { eitherRight, need, rightFor, seesProduct } from '../own-use.ts';
 import { priceUnknown } from '../deliveries.ts';
 import { PHOTO_BODY_LIMIT, deletePhoto, getPhoto, photoOf, photoVersionColumn, photoVersionOfListRow, putPhoto, removePhoto } from '../photos.ts';
 
@@ -142,6 +144,12 @@ function checkAsksPrice(countsStock: boolean, asksPrice: boolean): void {
   }
 }
 
+function checkOwnUse(countsStock: boolean, ownUse: boolean): void {
+  if (ownUse && !countsStock) {
+    throw new AppError('VALIDATION', "Only a product whose stock is counted can be for own use. Count its stock, or keep it for sale.");
+  }
+}
+
 // Variants with stock movements, on a bill or on a purchase. Their history must stay, so they are archived, not deleted.
 async function variantsWithHistory(tx: Tx, variantIds: string[]): Promise<Set<string>> {
   if (variantIds.length === 0) return new Set();
@@ -182,6 +190,9 @@ async function removeVariants(tx: Tx, ids: string[]): Promise<void> {
   }
 }
 
+// What is written about products for own use is read with consumables.view only (routes/activity.ts).
+export const logType = (ownUse: boolean) => (ownUse ? 'consumable' : 'product');
+
 // Creates the product, its variants and any opening stock, in the caller's transaction. The route has already checked the
 // branch and the person's permissions. The import calls this for each product in one transaction, so it opens no transaction
 // and reads no request. `access` says whether the person may set cost and opening stock.
@@ -191,11 +202,13 @@ export async function createProduct(tx: Tx, t: StockTarget, body: ProductFields,
   const countsStock = body.countsStock ?? true;
   const asksPrice = body.asksPrice ?? false;
   checkAsksPrice(countsStock, asksPrice);
+  const ownUse = body.ownUse ?? false;
+  checkOwnUse(countsStock, ownUse);
   const ids = body.variants.map(() => randomUUID());
   const openings = body.variants
     .map((v, i) => ({ id: ids[i]!, v }))
     .filter(({ v }) => v.openingQty !== undefined && parseQty(v.openingQty) > 0n);
-  if (openings.length > 0 && !hasPermission(access, 'stock.in')) throw new AppError('FORBIDDEN');
+  if (openings.length > 0) need(access, ownUse, 'in');
   if (openings.length > 0 && !countsStock) {
     throw new AppError('VALIDATION', "Stock isn't counted for this product. Leave the opening stock empty.");
   }
@@ -215,6 +228,7 @@ export async function createProduct(tx: Tx, t: StockTarget, body: ProductFields,
         countsStock,
         asksPrice,
         returnable: body.returnable,
+        ownUse,
         lowStockLevel: body.lowStockLevel,
         packSize: body.packSize,
         pieceUnitId: body.pieceUnitId,
@@ -228,9 +242,10 @@ export async function createProduct(tx: Tx, t: StockTarget, body: ProductFields,
         shopId: t.shopId,
         productId,
         optionValues: v.optionValues,
-        price: v.price,
+        // What is for own use has no selling price.
+        price: ownUse ? '0' : v.price,
         costPrice: v.costPrice ?? null,
-        piecePrice: v.piecePrice,
+        piecePrice: ownUse ? null : v.piecePrice,
         barcode: barcodeOf(v.barcode),
         sortOrder: i + 1,
       })),
@@ -248,7 +263,7 @@ export async function createProduct(tx: Tx, t: StockTarget, body: ProductFields,
         });
       }
     }
-    await logActivity(tx, { shopId: t.shopId, actor: t.actor.id, type: 'product', notes: `Added ${body.name}.` });
+    await logActivity(tx, { shopId: t.shopId, actor: t.actor.id, type: logType(ownUse), notes: `Added ${body.name}.` });
     return productId;
   } catch (error) {
     throw mapWriteError(error);
@@ -265,6 +280,10 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
 
   const [current] = await tx.select().from(product).where(eq(product.id, id)).for('update');
   if (!current || current.archivedAt !== null) throw new AppError('NOT_FOUND');
+  // A change of the mark needs the right of both.
+  const ownUse = body.ownUse ?? current.ownUse;
+  need(actor, current.ownUse, 'edit');
+  need(actor, ownUse, 'edit');
   if (current.version !== body.version) throw new AppError('PRODUCT_CHANGED');
   const live = await tx
     .select()
@@ -281,9 +300,22 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
   const asksPrice = body.asksPrice ?? current.asksPrice;
   checkAsksPrice(countsStock, asksPrice);
   const returnable = body.returnable ?? current.returnable;
+  checkOwnUse(countsStock, ownUse);
+  if (current.ownUse && !ownUse && body.variants.some((v) => parseMoney(v.price) === 0n)) {
+    throw new AppError('VALIDATION', 'Enter a selling price, to sell this again.');
+  }
+  // While it is for own use, a selling price is not shown, so what is sent back is not it: the stored one stays.
+  const priced = (v: VariantInput, old: (typeof live)[number] | undefined) =>
+    ownUse ? { price: old?.price ?? '0', piecePrice: body.packSize === null ? null : (old?.piecePrice ?? null) } : { price: v.price, piecePrice: v.piecePrice };
 
   // Stock is read only now, after the locks above.
   const liveIds = live.map((v) => v.id);
+  if (ownUse && !current.ownUse) {
+    const short = await branchesShort(tx, liveIds);
+    if (short.length > 0) {
+      throw new AppError('HAS_STOCK', `Can't mark this for own use while something is sold without stock at ${await stockWhere(tx, actor, short)}. Correct the count first.`);
+    }
+  }
   const unitChanges: [string, boolean][] = [
     ['unit', current.unitId !== body.unitId],
     ['pack size', qtyOf(current.packSize) !== qtyOf(body.packSize)],
@@ -327,6 +359,7 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
     ['stock counting', current.countsStock !== countsStock],
     ['price on the bill', current.asksPrice !== asksPrice],
     ['can be returned', current.returnable !== returnable],
+    ['for own use', current.ownUse !== ownUse],
     ['low stock level', qtyOf(current.lowStockLevel) !== qtyOf(body.lowStockLevel)],
     ['options', JSON.stringify(current.optionNames) !== JSON.stringify(body.optionNames)],
     ['extra details', JSON.stringify(current.details) !== JSON.stringify(body.details)],
@@ -347,6 +380,7 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
         countsStock,
         asksPrice,
         returnable,
+        ownUse,
         lowStockLevel: body.lowStockLevel,
         packSize: body.packSize,
         pieceUnitId: body.pieceUnitId,
@@ -373,10 +407,9 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
             shopId,
             productId: id,
             optionValues: v.optionValues,
-            price: v.price,
+            ...priced(v, old),
             // Left out: the stored cost stays, read under this transaction's lock.
             costPrice: v.costPrice !== undefined ? v.costPrice : (old?.costPrice ?? null),
-            piecePrice: v.piecePrice,
             barcode: barcodeOf(v.barcode),
             sortOrder: i + 1,
           };
@@ -409,34 +442,37 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
       : [];
   });
 
+  // About own use when it is that now or was until now.
+  const type = logType(ownUse || current.ownUse);
   // The log names prices and piece prices as they were and are. A cost change is recorded without its amounts.
   for (const v of body.variants) {
     const old = v.id === undefined ? undefined : stored.get(v.id);
     if (!old) continue;
     const label = labelOf(body.name, v.optionValues);
-    if (parseMoney(old.price) !== parseMoney(v.price)) {
+    const now = priced(v, old);
+    if (parseMoney(old.price) !== parseMoney(now.price)) {
       await logActivity(tx, {
         shopId,
         actor: actor.id,
-        type: 'product',
-        notes: `Changed the price of ${label} from ${formatMoney(parseMoney(old.price))} to ${v.price}.`,
+        type,
+        notes: `Changed the price of ${label} from ${formatMoney(parseMoney(old.price))} to ${now.price}.`,
       });
     }
     const oldPiece = old.piecePrice === null ? null : parseMoney(old.piecePrice);
-    const newPiece = v.piecePrice === null ? null : parseMoney(v.piecePrice);
+    const newPiece = now.piecePrice === null ? null : parseMoney(now.piecePrice);
     if (oldPiece !== newPiece) {
       const shown = (paise: bigint | null) => (paise === null ? 'none' : formatMoney(paise));
       await logActivity(tx, {
         shopId,
         actor: actor.id,
-        type: 'product',
+        type,
         notes: `Changed the piece price of ${label} from ${shown(oldPiece)} to ${shown(newPiece)}.`,
       });
     }
     const oldCost = old.costPrice === null ? null : parseMoney(old.costPrice);
     const newCost = v.costPrice === undefined ? oldCost : v.costPrice === null ? null : parseMoney(v.costPrice);
     if (oldCost !== newCost) {
-      await logActivity(tx, { shopId, actor: actor.id, type: 'product', notes: `Cost changed for ${label}.` });
+      await logActivity(tx, { shopId, actor: actor.id, type, notes: `Cost changed for ${label}.` });
       // A figure typed by hand no longer follows a purchase.
       await tx.update(variant).set({ costFrom: null }).where(eq(variant.id, old.id));
     }
@@ -452,7 +488,7 @@ async function updateProduct(tx: Tx, shopId: string, actor: Actor, id: string, b
     ...removed.map((v) => `removed ${labelOf(current.name, v.optionValues)}`),
   ];
   if (parts.length > 0) {
-    await logActivity(tx, { shopId, actor: actor.id, type: 'product', notes: `Edited ${body.name}: ${parts.join(', ')}.` });
+    await logActivity(tx, { shopId, actor: actor.id, type, notes: `Edited ${body.name}: ${parts.join(', ')}.` });
   }
 }
 
@@ -504,6 +540,7 @@ async function detailOf(tx: Tx, shopId: string, actor: Actor, branchId: string, 
       countsStock: product.countsStock,
       asksPrice: product.asksPrice,
       returnable: product.returnable,
+      ownUse: product.ownUse,
       lowStockLevel: product.lowStockLevel,
       packSize: product.packSize,
       pieceUnitId: product.pieceUnitId,
@@ -523,6 +560,7 @@ async function detailOf(tx: Tx, shopId: string, actor: Actor, branchId: string, 
     .where(eq(product.id, id))
     .limit(1);
   if (!p || p.archivedAt !== null) throw new AppError('NOT_FOUND');
+  need(actor, p.ownUse, 'view');
 
   const vs = await tx
     .select()
@@ -568,8 +606,9 @@ async function detailOf(tx: Tx, shopId: string, actor: Actor, branchId: string, 
       short: { packs: formatQty(parseQty(short?.packs ?? '0')), loose: formatQty(parseQty(short?.loose ?? '0')) },
       id: v.id,
       optionValues: v.optionValues,
-      price: formatMoney(parseMoney(v.price)),
-      piecePrice: v.piecePrice === null ? null : formatMoney(parseMoney(v.piecePrice)),
+      // What is for own use keeps the price it had, unshown.
+      price: formatMoney(p.ownUse ? 0n : parseMoney(v.price)),
+      piecePrice: p.ownUse || v.piecePrice === null ? null : formatMoney(parseMoney(v.piecePrice)),
       barcode: v.barcode ?? '',
       ...stockView(batches, p, settings!.level, today),
       ...(p.countsStock ? {} : { status: null }),
@@ -603,6 +642,7 @@ async function detailOf(tx: Tx, shopId: string, actor: Actor, branchId: string, 
     countsStock: p.countsStock,
     asksPrice: p.asksPrice,
     returnable: p.returnable,
+    ownUse: p.ownUse,
     lowStockLevel: p.lowStockLevel === null ? null : formatQty(parseQty(p.lowStockLevel)),
     packSize: packSize === null ? null : formatQty(packSize),
     pieceUnitId: p.pieceUnitId,
@@ -648,13 +688,14 @@ export async function listContext(tx: Tx, shopId: string): Promise<ListContext> 
   return { today: todayIn(s!.timezone), soon: s!.soon, level: s!.level };
 }
 
-// One row per live variant of a live product, in this branch. `status` is judged on sellable stock, `stock_key` is the
+// One row per live variant of a live product that `which` (a condition on product p) takes, in this branch. `status` is judged on sellable stock, `stock_key` is the
 // on-hand amount in packs in millionths (loose pieces counted as part of a pack), `value_p` the on-hand value in paise.
 // Each variant's value is rounded once, as lineValue does. The CTEs end in `vcalc` and `prodagg`.
-function stockCtes(shopId: string, branchId: string, ctx: ListContext): SQL {
+function stockCtes(shopId: string, branchId: string, ctx: ListContext, which: SQL): SQL {
   return sql`
     vagg as (
-      select v.id as variant_id, p.id as pid, v.sort_order, v.option_values, v.price, v.piece_price, v.barcode,
+      select v.id as variant_id, p.id as pid, v.sort_order, v.option_values, v.barcode,
+        case when p.own_use then 0.00 else v.price end as price, case when p.own_use then null else v.piece_price end as piece_price,
         coalesce(sum(b.qty), 0) as packs,
         coalesce(sum(b.loose_qty), 0) as loose,
         coalesce(sum(b.qty) filter (where not coalesce(p.tracks_expiry and b.expiry_date < ${ctx.today}::date, false)), 0) as s_packs,
@@ -669,7 +710,7 @@ function stockCtes(shopId: string, branchId: string, ctx: ListContext): SQL {
       join product p on p.id = v.product_id and p.shop_id = v.shop_id
       left join stock_batch b on b.variant_id = v.id and b.shop_id = v.shop_id and b.branch_id = ${branchId}::uuid
       left join stock s on s.variant_id = v.id and s.shop_id = v.shop_id and s.branch_id = ${branchId}::uuid
-      where v.shop_id = ${shopId}::uuid and v.archived_at is null and p.archived_at is null
+      where v.shop_id = ${shopId}::uuid and v.archived_at is null and p.archived_at is null and ${which}
       group by v.id, p.id
     ),
     vcalc as (
@@ -697,7 +738,8 @@ function stockCtes(shopId: string, branchId: string, ctx: ListContext): SQL {
     )`;
 }
 
-type ListFilters = { categoryId: string | null; status: ProductListQuery['status'] | null; search: string | null; sort: ProductListQuery['sort'] };
+type ListFilters = { categoryId: string | null; status: ProductListQuery['status'] | null; search: string | null; sort: ProductListQuery['sort']; which: SQL };
+const ofUse = (use: ProductListQuery['use']) => (use === 'own' ? sql`p.own_use` : sql`not p.own_use`);
 type ProductListQuery = z.infer<typeof productListQuery>;
 
 // Every product that matches, numbered in the requested order. `rk` is the best kind of search match (0 exact barcode, 1 name with
@@ -712,7 +754,9 @@ export function matchingCtes(shopId: string, branchId: string, ctx: ListContext,
   const everyWord = (matches: (word: string) => SQL) => (words.length === 0 ? sql`false` : sql`(${sql.join(words.map(matches), sql` and `)})`);
   const conds: SQL[] = [sql`true`];
   if (f.categoryId !== null) conds.push(sql`p.category_id = ${f.categoryId}::uuid`);
-  if (f.status === 'low') conds.push(sql`pa.low_count + pa.out_count > 0`);
+  // For own use "low" and "out" are two, as on its tiles and cards; a product for sale that is out is low too.
+  if (f.status === 'low') conds.push(sql`pa.low_count + pa.out_count > 0 and not (p.own_use and pa.out_count > 0)`);
+  if (f.status === 'out') conds.push(sql`pa.out_count > 0`);
   if (f.status === 'short') conds.push(sql`pa.short_count > 0`);
   if (f.status === 'expiring') conds.push(sql`pa.earliest <= ${ctx.today}::date + ${ctx.soon}::int`);
   if (pat !== null) {
@@ -734,7 +778,7 @@ export function matchingCtes(shopId: string, branchId: string, ctx: ListContext,
     expiry: sql`earliest asc nulls last`,
   }[f.sort];
   return sql`
-    ${stockCtes(shopId, branchId, ctx)},
+    ${stockCtes(shopId, branchId, ctx, f.which)},
     base as (
       select p.id, p.name, p.created_at, p.tracks_expiry, p.counts_stock, p.asks_price, trim_scale(p.pack_size)::text as pack_size, p.option_names,
         c.name as category_name, u.name as unit_name, pu.name as piece_unit_name, ${photoVersionOfListRow} as photo_version,
@@ -776,6 +820,7 @@ async function productList(tx: Tx, shopId: string, branchId: string, input: Prod
     status: input.status ?? null,
     search: input.search || null,
     sort: input.sort,
+    which: ofUse(input.use),
   });
   // The page and its variants come back in one statement: variants are aggregated for the page's products only.
   const { rows } = await tx.execute(sql`
@@ -813,6 +858,7 @@ async function productList(tx: Tx, shopId: string, branchId: string, input: Prod
       tracksExpiry: r.tracks_expiry as boolean,
       countsStock: r.counts_stock as boolean,
       asksPrice: r.asks_price as boolean,
+      ownUse: input.use === 'own',
       photoVersion: r.photo_version === null ? null : String(r.photo_version),
       optionNames: r.option_names as string[],
       lowCount: r.low_count as number,
@@ -830,15 +876,16 @@ async function countMatching(tx: Tx, ctes: SQL): Promise<number> {
   return rows[0]!.total as number;
 }
 
-export async function summaryOf(tx: Tx, shopId: string, branchId: string) {
+export async function summaryOf(tx: Tx, shopId: string, branchId: string, which: SQL) {
   await planWholeShop(tx);
   const ctx = await listContext(tx, shopId);
   const { rows } = await tx.execute(sql`
-    with ${stockCtes(shopId, branchId, ctx)}
+    with ${stockCtes(shopId, branchId, ctx, which)}
     select
-      (select count(*)::int from product where shop_id = ${shopId}::uuid and archived_at is null) as products,
+      (select count(*)::int from product p where p.shop_id = ${shopId}::uuid and p.archived_at is null and ${which}) as products,
       (select coalesce(sum(value_p), 0) from vcalc) as value_p,
       (select count(*) filter (where low_count + out_count > 0)::int from prodagg) as low_or_out,
+      (select count(*) filter (where out_count > 0)::int from prodagg) as out,
       (select count(*) filter (where earliest <= ${ctx.today}::date + ${ctx.soon}::int)::int from prodagg) as expiring,
       (select count(*) filter (where short_count > 0)::int from prodagg) as short`);
   const row = rows[0]!;
@@ -846,19 +893,20 @@ export async function summaryOf(tx: Tx, shopId: string, branchId: string) {
     products: row.products as number,
     stockValue: formatMoney(BigInt(row.value_p as string)),
     lowOrOut: row.low_or_out as number,
+    out: row.out as number,
     expiring: row.expiring as number,
     short: row.short as number,
   };
 }
 
 // Labels in use on live products: grouped ignoring case, spelled as most often, most used first, ties by name.
-async function detailLabels(tx: Tx, shopId: string): Promise<{ items: string[] }> {
+async function detailLabels(tx: Tx, shopId: string, who: Access): Promise<{ items: string[] }> {
   await planWholeShop(tx);
   const { rows } = await tx.execute(sql`
     with raw as (
       select d.elem->>'label' as label
       from product p, jsonb_array_elements(p.details) as d(elem)
-      where p.shop_id = ${shopId}::uuid and p.archived_at is null
+      where p.shop_id = ${shopId}::uuid and p.archived_at is null and ${seesProduct(who)}
     ),
     spelled as (select lower(label) as key, label, count(*) as n from raw group by lower(label), label),
     totals as (select lower(label) as key, count(*) as total from raw group by lower(label)),
@@ -876,7 +924,7 @@ export function productRoutes(app: App): void {
     '/products',
     { config: { access: 'shop', branch: true }, schema: { querystring: productListQuery, response: { 200: productListResponse } } },
     async (req) => {
-      requirePermission(req, 'stock.view');
+      requirePermission(req, rightFor(req.query.use === 'own', 'view'));
       const { shopId } = req.shop;
       return withShop(shopId, (tx) => productList(tx, shopId, req.branchId, req.query));
     },
@@ -884,11 +932,12 @@ export function productRoutes(app: App): void {
 
   app.get(
     '/products/summary',
-    { config: { access: 'shop', branch: true }, schema: { response: { 200: summaryResponse } } },
+    { config: { access: 'shop', branch: true }, schema: { querystring: productSummaryQuery, response: { 200: summaryResponse } } },
     async (req) => {
-      requirePermission(req, 'stock.view');
+      requirePermission(req, rightFor(req.query.use === 'own', 'view'));
       const { shopId } = req.shop;
-      return withShop(shopId, (tx) => summaryOf(tx, shopId, req.branchId));
+      const { out, ...summary } = await withShop(shopId, (tx) => summaryOf(tx, shopId, req.branchId, ofUse(req.query.use)));
+      return req.query.use === 'own' ? { ...summary, out } : summary;
     },
   );
 
@@ -896,9 +945,9 @@ export function productRoutes(app: App): void {
     '/product-details/labels',
     { config: { access: 'shop', branch: true }, schema: { response: { 200: detailLabelsResponse } } },
     async (req) => {
-      requirePermission(req, 'stock.view');
-      const { shopId } = req.shop;
-      return withShop(shopId, (tx) => detailLabels(tx, shopId));
+      requirePermission(req, eitherRight('view'));
+      const { shopId, user } = req.shop;
+      return withShop(shopId, (tx) => detailLabels(tx, shopId, user));
     },
   );
 
@@ -910,16 +959,18 @@ export function productRoutes(app: App): void {
       const { requestKey, ...fields } = req.body;
       const hasOpening = fields.variants.some((v) => v.openingQty !== undefined && parseQty(v.openingQty) > 0n);
       // Opening stock writes to the branch, so it needs an open branch and stock.in. Without it, the shop's catalogue works while the branch is closed.
-      if (hasOpening) requirePermission(req, 'stock.in');
+      const ownUse = fields.ownUse ?? false;
+      if (hasOpening) requirePermission(req, rightFor(ownUse, 'in'));
       const create = (tx: Tx, branchId: string, actor: Actor) =>
         once(tx, shopId, requestKey, `POST /products ${user.id} ${branchId}`, async () => {
           // Inside `once`: a repeated request must not find its own barcodes. The import checks its own, so this stays out of createProduct.
           await checkBarcodes(tx, shopId, fields.variants);
           return { id: await createProduct(tx, { shopId, branchId, actor: { id: actor.id, name: actor.name } }, fields, actor) };
         });
+      const right = rightFor(ownUse, 'create');
       const result = hasOpening
-        ? await branchWrite(req, 'items.create', (tx, actor, branchId) => create(tx, branchId, actor))
-        : await shopWrite(req, 'items.create', (tx, actor) => create(tx, req.branchId, actor));
+        ? await branchWrite(req, right, (tx, actor, branchId) => create(tx, branchId, actor))
+        : await shopWrite(req, right, (tx, actor) => create(tx, req.branchId, actor));
       return reply.code(201).send(result);
     },
   );
@@ -928,7 +979,7 @@ export function productRoutes(app: App): void {
     '/products/:id',
     { config: { access: 'shop', branch: true }, schema: { params, response: { 200: productDetail } } },
     async (req) => {
-      requirePermission(req, 'stock.view');
+      requirePermission(req, eitherRight('view'));
       const id = productIdParam(req.params.id);
       const { shopId, user } = req.shop;
       return withShop(shopId, (tx) => detailOf(tx, shopId, user, req.branchId, id));
@@ -942,7 +993,7 @@ export function productRoutes(app: App): void {
     async (req, reply) => {
       const id = productIdParam(req.params.id);
       const { shopId } = req.shop;
-      await shopWrite(req, 'items.edit', (tx, actor) => updateProduct(tx, shopId, actor, id, req.body));
+      await shopWrite(req, eitherRight('edit'), (tx, actor) => updateProduct(tx, shopId, actor, id, req.body));
       return reply.code(204).send();
     },
   );
@@ -951,12 +1002,13 @@ export function productRoutes(app: App): void {
   app.patch('/products/:id/hsn', { config: { access: 'shop' }, schema: { params, body: hsnBody } }, async (req, reply) => {
     const id = productIdParam(req.params.id);
     const { shopId } = req.shop;
-    await shopWrite(req, 'items.edit', async (tx, actor) => {
+    await shopWrite(req, eitherRight('edit'), async (tx, actor) => {
       const [current] = await tx.select().from(product).where(eq(product.id, id)).for('update');
       if (!current || current.archivedAt !== null) throw new AppError('NOT_FOUND');
+      need(actor, current.ownUse, 'edit');
       if (current.hsn === req.body.hsn) return;
       await tx.update(product).set({ hsn: req.body.hsn, version: current.version + 1 }).where(eq(product.id, id));
-      await logActivity(tx, { shopId, actor: actor.id, type: 'product', notes: `Edited ${current.name}: HSN.` });
+      await logActivity(tx, { shopId, actor: actor.id, type: logType(current.ownUse), notes: `Edited ${current.name}: HSN.` });
     });
     return reply.code(204).send();
   });
@@ -964,9 +1016,10 @@ export function productRoutes(app: App): void {
   app.delete('/products/:id', { config: { access: 'shop', branch: true }, schema: { params } }, async (req, reply) => {
     const id = productIdParam(req.params.id);
     const { shopId, user } = req.shop;
-    await shopWrite(req, 'items.delete', async (tx, actor) => {
+    await shopWrite(req, eitherRight('delete'), async (tx, actor) => {
       const [current] = await tx.select().from(product).where(eq(product.id, id)).for('update');
       if (!current || current.archivedAt !== null) throw new AppError('NOT_FOUND');
+      need(actor, current.ownUse, 'delete');
       const all = await tx.select({ id: variant.id }).from(variant).where(eq(variant.productId, id)).orderBy(asc(variant.id)).for('update');
       const ids = all.map((v) => v.id);
       await refuseShort(tx, actor, ids, "Can't delete this product");
@@ -982,11 +1035,11 @@ export function productRoutes(app: App): void {
           .set({ archivedAt: new Date(), categoryId: null, unitId: null, packSize: null, pieceUnitId: null, version: current.version + 1 })
           .where(eq(product.id, id));
         await deletePhoto(tx, id);
-        await logActivity(tx, { shopId, actor: user.id, type: 'product', notes: `Archived ${current.name}.` });
+        await logActivity(tx, { shopId, actor: user.id, type: logType(current.ownUse), notes: `Archived ${current.name}.` });
       } else {
         await tx.delete(stockBatch).where(inArray(stockBatch.variantId, ids));
         await tx.delete(product).where(eq(product.id, id));
-        await logActivity(tx, { shopId, actor: user.id, type: 'product', notes: `Deleted ${current.name}.` });
+        await logActivity(tx, { shopId, actor: user.id, type: logType(current.ownUse), notes: `Deleted ${current.name}.` });
       }
     });
     return reply.code(204).send();
@@ -999,11 +1052,11 @@ export function productRoutes(app: App): void {
     scope.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
 
     scope.put('/products/:id/photo', { config: { access: 'shop' }, bodyLimit: PHOTO_BODY_LIMIT, schema: { params } }, async (req, reply) => {
-      requirePermission(req, 'items.edit');
+      requirePermission(req, eitherRight('edit'));
       const id = productIdParam((req.params as { id: string }).id);
       const { shopId } = req.shop;
       const photo = photoOf(Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0));
-      await shopWrite(req, 'items.edit', (tx, actor) => putPhoto(tx, shopId, actor.id, id, photo));
+      await shopWrite(req, eitherRight('edit'), (tx, actor) => putPhoto(tx, shopId, actor, id, photo));
       return reply.code(204).send();
     });
   });
@@ -1011,18 +1064,23 @@ export function productRoutes(app: App): void {
   app.delete('/products/:id/photo', { config: { access: 'shop' }, schema: { params } }, async (req, reply) => {
     const id = productIdParam(req.params.id);
     const { shopId } = req.shop;
-    await shopWrite(req, 'items.edit', (tx, actor) => removePhoto(tx, shopId, actor.id, id));
+    await shopWrite(req, eitherRight('edit'), (tx, actor) => removePhoto(tx, shopId, actor, id));
     return reply.code(204).send();
   });
 
   // Only a URL naming the current version may be kept for a year. Any other URL gets the default no-store.
-  // The billing tiles show the photo too, so bill.create reads it as well.
-  const PHOTO_READ: PermissionKey[] = ['stock.view', 'bill.create'];
+  // The billing tiles show the photo too, so bill.create reads it as well: of goods for sale, which are all they show.
+  const PHOTO_READ: PermissionKey[] = [...eitherRight('view'), 'bill.create'];
   app.get('/products/:id/photo', { config: { access: 'shop' }, schema: { params } }, async (req, reply) => {
-    if (!PHOTO_READ.some((key) => hasPermission(req.shop.user, key))) throw new AppError('FORBIDDEN');
+    requirePermission(req, PHOTO_READ);
     const id = productIdParam(req.params.id);
-    const { shopId } = req.shop;
-    const photo = await withShop(shopId, (tx) => getPhoto(tx, id));
+    const { shopId, user } = req.shop;
+    const photo = await withShop(shopId, async (tx) => {
+      const [p] = await tx.select({ ownUse: product.ownUse }).from(product).where(eq(product.id, id));
+      if (p?.ownUse) need(user, true, 'view');
+      else if (p && !hasPermission(user, 'bill.create')) need(user, false, 'view');
+      return getPhoto(tx, id);
+    });
     if (!photo) throw new AppError('NOT_FOUND');
     const { v } = req.query as { v?: unknown };
     if (v === String(photo.version)) reply.header('cache-control', 'private, max-age=31536000, immutable');

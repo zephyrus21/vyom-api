@@ -67,7 +67,7 @@ async function setup(slug = 'stock-a'): Promise<Ctx> {
     seeded.shopId,
   ]);
   const [{ id: plainReason }] = await asSuperuser(
-    'select id from stock_reason where shop_id = $1 and not is_loss order by sort_order limit 1',
+    'select id from stock_reason where shop_id = $1 and not is_loss and not is_use order by sort_order limit 1',
     [seeded.shopId],
   );
   const [{ id: pcs }] = await asSuperuser("select id from unit where shop_id = $1 and name = 'pcs'", [seeded.shopId]);

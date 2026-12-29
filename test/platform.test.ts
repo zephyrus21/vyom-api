@@ -12,7 +12,7 @@ import { config } from '../src/config.ts';
 import { authDb, closeDb, withPlatform } from '../src/db/client.ts';
 import { appUser, authSession, authUser, branch, platformAdmin, platformLog, shop } from '../src/db/schema.ts';
 import { DEFAULT_THEME } from '../src/shared/theme.ts';
-import { STARTER_KEYS, STARTER_LISTS, STARTER_REASONS, type StarterKey } from '../src/shared/starter-lists.ts';
+import { ASSET_CATEGORIES, STARTER_KEYS, STARTER_LISTS, STARTER_REASONS, type StarterKey } from '../src/shared/starter-lists.ts';
 import { AppError, ERROR_MESSAGES } from '../src/shared/errors.ts';
 import {
   OWNER_PASSWORD,
@@ -891,8 +891,9 @@ describe('platform shops with a starter list', () => {
       'select name, allows_decimals from unit where shop_id = $1 order by sort_order', [shopId],
     );
     const reasons = await asSuperuser(
-      'select name, is_loss from stock_reason where shop_id = $1 order by sort_order', [shopId],
+      'select name, is_loss, is_use from stock_reason where shop_id = $1 order by sort_order', [shopId],
     );
+    const assets = await asSuperuser('select name from asset_category where shop_id = $1 order by sort_order', [shopId]);
     const [settings] = await asSuperuser(
       `select uses_options, uses_expiry, uses_packs, prices_include_gst, low_stock_level::text as low_stock_level,
               expiring_soon_days from shop_settings where shop_id = $1`,
@@ -900,8 +901,9 @@ describe('platform shops with a starter list', () => {
     );
     return {
       categories: categories.map((r) => r.name),
+      assetCategories: assets.map((r) => r.name),
       units: units.map((r) => ({ name: r.name, allowsDecimals: r.allows_decimals })),
-      reasons: reasons.map((r) => ({ name: r.name, isLoss: r.is_loss })),
+      reasons: reasons.map((r) => ({ name: r.name, isLoss: r.is_loss, isUse: r.is_use })),
       settings: {
         usesOptions: settings.uses_options,
         usesExpiry: settings.uses_expiry,
@@ -917,8 +919,9 @@ describe('platform shops with a starter list', () => {
     const list = STARTER_LISTS[key];
     return {
       categories: list.categories,
+      assetCategories: ASSET_CATEGORIES,
       units: list.units,
-      reasons: STARTER_REASONS,
+      reasons: STARTER_REASONS.map((r) => ({ ...r, isUse: r.isUse ?? false })),
       settings: {
         usesOptions: list.usesOptions,
         usesExpiry: list.usesExpiry,

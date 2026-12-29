@@ -59,7 +59,7 @@ const RIGHTS: PermissionKey[] = ['expense.view', 'expense.create', 'expense.pay'
 function reader(req: FastifyRequest, also: PermissionKey[] = []): Reader {
   const { user } = req.shop;
   if (![...RIGHTS, ...also].some((key) => hasPermission(user, key))) throw new AppError('FORBIDDEN');
-  return { userId: user.id, own: !hasPermission(user, 'expense.view') };
+  return { userId: user.id, own: !hasPermission(user, 'expense.view'), assets: hasPermission(user, 'assets.view') };
 }
 
 // The right a recorder's own change needs: without expense.pay, the one they recorded it with.
@@ -145,7 +145,7 @@ export function expenseRoutes(app: App): void {
     const { shopId, user } = req.shop;
     return withShop(shopId, async (tx) => {
       await checkVisible(tx, req, id);
-      return expenseDetailOf(tx, shopId, id, user.id);
+      return expenseDetailOf(tx, shopId, id, user);
     });
   });
 
@@ -168,12 +168,12 @@ export function expenseRoutes(app: App): void {
       const id = idParam(req.params.id);
       return inBranch(req, 'expense.pay', async (tx, who) => {
         await setMonths(tx, who, id, req.body);
-        return expenseDetailOf(tx, who.shopId, id, who.actor.id);
+        return expenseDetailOf(tx, who.shopId, id, who.actor);
       });
     },
   );
 
-  const answer = (tx: Tx, who: Who, id: string) => expenseDetailOf(tx, who.shopId, id, who.actor.id);
+  const answer = (tx: Tx, who: Who, id: string) => expenseDetailOf(tx, who.shopId, id, who.actor);
   const inOne = { access: 'shop', branch: true } as const;
 
   app.post('/expenses/:id/pay', { config: inOne, schema: { params, body: expensePayBody, response: { 200: expensePaid } } }, async (req) => {

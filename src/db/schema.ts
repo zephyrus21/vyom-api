@@ -274,9 +274,12 @@ export const stockReason = pgTable(
     shopId: uuid('shop_id').notNull().references(() => shop.id),
     name: text('name').notNull(),
     isLoss: boolean('is_loss').notNull(),
+    // Used in the shop. Neither: not counted.
+    isUse: boolean('is_use').notNull().default(false),
     sortOrder: integer('sort_order').notNull(),
   },
   (t) => [
+    check('stock_reason_kind_check', sql`not (${t.isLoss} and ${t.isUse})`),
     unique('stock_reason_shop_id_id_key').on(t.shopId, t.id),
     uniqueIndex('stock_reason_shop_name_key').on(t.shopId, sql`lower(${t.name})`),
   ],
@@ -304,6 +307,8 @@ export const product = pgTable(
     countsStock: boolean('counts_stock').notNull().default(true),
     asksPrice: boolean('asks_price').notNull().default(false),
     returnable: boolean('returnable').notNull().default(true),
+    // For the shop's own use, not for sale: kept apart everywhere (own-use.ts).
+    ownUse: boolean('own_use').notNull().default(false),
     version: integer('version').notNull().default(1),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: now(),
@@ -316,6 +321,7 @@ export const product = pgTable(
     foreignKey({ columns: [t.shopId, t.categoryId], foreignColumns: [category.shopId, category.id] }),
     foreignKey({ columns: [t.shopId, t.unitId], foreignColumns: [unit.shopId, unit.id] }),
     foreignKey({ columns: [t.shopId, t.pieceUnitId], foreignColumns: [unit.shopId, unit.id] }),
+    check('product_own_use_check', sql`not ${t.ownUse} or ${t.countsStock}`),
     check('product_unit_check', sql`${t.unitId} is not null or ${t.archivedAt} is not null`),
     check('product_gst_rate_check', sql`${t.gstRate} between 0 and 40`),
     check('product_pack_size_check', sql`${t.packSize} is null or (${t.packSize} > 1 and ${t.packSize} <> 'NaN'::numeric)`),
@@ -389,6 +395,7 @@ export const stock = pgTable(
     variantId: uuid('variant_id').notNull(),
     shortQty: qty('short_qty').notNull().default('0'),
     shortLoose: qty('short_loose').notNull().default('0'),
+    countedAt: timestamp('counted_at', { withTimezone: true }), // when the branch last counted it
   },
   (t) => [
     check(
@@ -453,6 +460,11 @@ export const stockMovement = pgTable(
     notes: text('notes').notNull().default(''),
     // The bill's number on a sale or its cancellation, copied.
     billNumber: text('bill_number'),
+    // Of 'used_back', and only there: the use it puts back.
+    givesBack: uuid('gives_back'),
+    // Who took it, from the Staff list. Only on 'used'.
+    personId: uuid('person_id'),
+    byCount: boolean('by_count').notNull().default(false),
     actor: uuid('actor'),
     actorName: text('actor_name').notNull(),
     createdAt: now(),
@@ -460,12 +472,16 @@ export const stockMovement = pgTable(
   (t) => [
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
     foreignKey({ columns: [t.shopId, t.variantId], foreignColumns: [variant.shopId, variant.id] }),
+    foreignKey({ columns: [t.shopId, t.givesBack], foreignColumns: [t.shopId, t.id] }),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    check('stock_movement_gives_back_check', sql`(${t.type} = 'used_back') = (${t.givesBack} is not null)`),
+    check('stock_movement_person_check', sql`${t.personId} is null or ${t.type} = 'used'`),
     unique('stock_movement_shop_id_id_key').on(t.shopId, t.id),
     check('stock_movement_loss_each_check', sql`${t.lossEach} >= 0 and ${t.lossEach} <> 'NaN'::numeric`),
     index('stock_movement_shop_variant_created_at_idx').on(t.shopId, t.variantId, t.createdAt),
     check(
       'stock_movement_type_check',
-      sql`${t.type} in ('opening', 'in', 'out', 'write_off', 'expiry_change', 'sale', 'sale_cancel', 'count', 'sale_return')`,
+      sql`${t.type} in ('opening', 'in', 'out', 'write_off', 'expiry_change', 'sale', 'sale_cancel', 'count', 'sale_return', 'used', 'used_back')`,
     ),
     check('stock_movement_qty_check', sql`(${t.qty} > 0 or ${t.type} = 'expiry_change') and ${t.qty} <> 'NaN'::numeric`),
     check('stock_movement_loss_value_check', sql`${t.lossValue} >= 0 and ${t.lossValue} <> 'NaN'::numeric`),
@@ -1010,6 +1026,7 @@ export const cashLine = pgTable(
     supplierPaymentId: uuid('supplier_payment_id'),
     supplierReturnId: uuid('supplier_return_id'),
     staffPaymentId: uuid('staff_payment_id'),
+    assetSaleId: uuid('asset_sale_id'),
   },
   (t): PgTableExtraConfigValue[] => [
     unique('cash_line_shop_id_id_key').on(t.shopId, t.id),
@@ -1026,6 +1043,8 @@ export const cashLine = pgTable(
     foreignKey({ columns: [t.shopId, t.supplierPaymentId], foreignColumns: [supplierPayment.shopId, supplierPayment.id] }),
     foreignKey({ columns: [t.shopId, t.supplierReturnId], foreignColumns: [supplierReturn.shopId, supplierReturn.id] }),
     foreignKey({ columns: [t.shopId, t.staffPaymentId], foreignColumns: [staffPayment.shopId, staffPayment.id] }),
+    foreignKey({ columns: [t.shopId, t.assetSaleId], foreignColumns: [assetSale.shopId, assetSale.id] }),
+    index('cash_line_shop_asset_sale_idx').on(t.shopId, t.assetSaleId).where(sql`${t.assetSaleId} is not null`),
     index('cash_line_shop_staff_payment_idx').on(t.shopId, t.staffPaymentId).where(sql`${t.staffPaymentId} is not null`),
     index('cash_line_shop_supplier_payment_idx').on(t.shopId, t.supplierPaymentId).where(sql`${t.supplierPaymentId} is not null`),
     index('cash_line_shop_supplier_return_idx').on(t.shopId, t.supplierReturnId).where(sql`${t.supplierReturnId} is not null`),
@@ -1045,7 +1064,7 @@ export const cashLine = pgTable(
     check('cash_line_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque')`),
     check(
       'cash_line_kind_check',
-      sql`${t.kind} in ('bill', 'cancel', 'return', 'payment', 'reversal', 'refund', 'expense', 'expense_undone', 'owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move', 'undo', 'start', 'count', 'bank_difference', 'already_counted', 'supplier', 'supplier_undone', 'supplier_back', 'supplier_back_undone', 'staff_pay', 'staff_pay_undone', 'staff_advance', 'staff_advance_undone', 'staff_back', 'staff_back_undone')`,
+      sql`${t.kind} in ('bill', 'cancel', 'return', 'payment', 'reversal', 'refund', 'expense', 'expense_undone', 'owner_in', 'loan_in', 'other_in', 'owner_out', 'loan_out', 'move', 'undo', 'start', 'count', 'bank_difference', 'already_counted', 'supplier', 'supplier_undone', 'supplier_back', 'supplier_back_undone', 'staff_pay', 'staff_pay_undone', 'staff_advance', 'staff_advance_undone', 'staff_back', 'staff_back_undone', 'asset_sold', 'asset_sold_undone')`,
     ),
   ],
 );
@@ -1092,14 +1111,24 @@ export const expense = pgTable(
     decidedByName: text('decided_by_name'),
     version: integer('version').notNull().default(1),
     createdAt: now(),
+    // The asset it was for, and the job whose cost it is.
+    assetId: uuid('asset_id'),
+    assetJobId: uuid('asset_job_id'),
   },
-  (t) => [
+  (t): PgTableExtraConfigValue[] => [
     unique('expense_shop_id_id_key').on(t.shopId, t.id),
     unique('expense_shop_number_key').on(t.shopId, t.number),
     index('expense_shop_branch_date_idx').on(t.shopId, t.branchId, t.costDate),
     index('expense_shop_branch_waiting_idx').on(t.shopId, t.branchId).where(sql`${t.state} = 'waiting'`),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
     foreignKey({ columns: [t.shopId, t.categoryId], foreignColumns: [expenseCategory.shopId, expenseCategory.id] }),
+    foreignKey({ columns: [t.shopId, t.assetId], foreignColumns: [asset.shopId, asset.id] }),
+    // The job is one of that asset's.
+    foreignKey({ columns: [t.shopId, t.assetJobId, t.assetId], foreignColumns: [assetJob.shopId, assetJob.id, assetJob.assetId] }),
+    index('expense_shop_asset_idx').on(t.shopId, t.assetId).where(sql`${t.assetId} is not null`),
+    // A job's cost is one expense; a refused or cancelled one leaves room for another.
+    uniqueIndex('expense_shop_asset_job_key').on(t.shopId, t.assetJobId).where(sql`${t.state} in ('waiting', 'paid')`),
+    check('expense_asset_job_check', sql`${t.assetJobId} is null or ${t.assetId} is not null`),
     check('expense_state_check', sql`${t.state} in ('waiting', 'paid', 'refused', 'cancelled')`),
     check('expense_months_check', sql`${t.months} between 2 and 120`),
     check('expense_money_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric and ${t.gst} >= 0 and ${t.gst} < ${t.amount}`),
@@ -1210,7 +1239,9 @@ export const purchase = pgTable(
     index('purchase_shop_supplier_idx').on(t.shopId, t.supplierId, t.billDate),
     foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
     foreignKey({ columns: [t.shopId, t.supplierId], foreignColumns: [supplier.shopId, supplier.id] }),
-    check('purchase_kind_check', sql`${t.kind} in ('purchase', 'made')`),
+    check('purchase_kind_check', sql`${t.kind} in ('purchase', 'made', 'assets')`),
+    // A bill of assets has no discount, charges or total of its own, so nothing of it can reach profit.
+    check('purchase_assets_check', sql`${t.kind} <> 'assets' or (${t.pricesWithGst} and ${t.discount} = 0 and ${t.charges} = 0 and ${t.typedTotal} is null)`),
     check('purchase_supplier_check', sql`(${t.supplierId} is null) = (${t.kind} = 'made')`),
     check('purchase_bill_state_check', sql`${t.billState} in ('has', 'later', 'none')`),
     check('purchase_state_check', sql`${t.state} in ('live', 'cancelled')`),
@@ -1785,5 +1816,209 @@ export const personEntry = pgTable(
       sql`${t.kind} in ('opening', 'payslip', 'payslip_undone', 'pay', 'pay_undone', 'advance', 'advance_undone', 'back', 'back_undone', 'let_go', 'let_go_undone', 'overpaid', 'overpaid_undone')`,
     ),
     check('person_entry_amounts_check', sql`${t.due} <> 'NaN'::numeric and ${t.advance} <> 'NaN'::numeric and (${t.due} <> 0 or ${t.advance} <> 0)`),
+  ],
+);
+
+// ─── The asset register ─────────────────────────────────────────────────────
+
+export const assetCategory = pgTable(
+  'asset_category',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    name: text('name').notNull(),
+    sortOrder: integer('sort_order').notNull(),
+  },
+  (t) => [
+    unique('asset_category_shop_id_id_key').on(t.shopId, t.id),
+    uniqueIndex('asset_category_shop_name_key').on(t.shopId, sql`lower(${t.name})`),
+  ],
+);
+
+// One thing the shop owns. Its state and who has it change only in assets.ts, with a step.
+export const asset = pgTable(
+  'asset',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    branchId: uuid('branch_id').notNull(),
+    no: integer('no').notNull(),
+    name: text('name').notNull(),
+    categoryId: uuid('category_id'),
+    place: text('place').notNull().default(''),
+    make: text('make').notNull().default(''),
+    serial: text('serial').notNull().default(''),
+    condition: text('condition').$type<'new' | 'good' | 'worn' | 'poor'>(),
+    state: text('state').notNull().default('shop').$type<'shop' | 'person' | 'repair' | 'broken' | 'lost' | 'gone'>(),
+    personId: uuid('person_id'),
+    awaySince: date('away_since', { mode: 'string' }),
+    warrantyUntil: date('warranty_until', { mode: 'string' }),
+    serviceMonths: integer('service_months'),
+    nextService: date('next_service', { mode: 'string' }),
+    note: text('note').notNull().default(''),
+    price: money('price'), // only without a purchase, which otherwise holds it
+    boughtOn: date('bought_on', { mode: 'string' }),
+    purchaseId: uuid('purchase_id'),
+    lineNo: integer('line_no'),
+    version: integer('version').notNull().default(1),
+  },
+  (t) => [
+    unique('asset_shop_id_id_key').on(t.shopId, t.id),
+    unique('asset_shop_no_key').on(t.shopId, t.no),
+    index('asset_shop_branch_idx').on(t.shopId, t.branchId),
+    index('asset_shop_person_idx').on(t.shopId, t.personId),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.categoryId], foreignColumns: [assetCategory.shopId, assetCategory.id] }),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId, t.lineNo], foreignColumns: [purchaseAsset.shopId, purchaseAsset.purchaseId, purchaseAsset.lineNo] }),
+    index('asset_shop_purchase_idx').on(t.shopId, t.purchaseId).where(sql`${t.purchaseId} is not null`),
+    check('asset_state_check', sql`${t.state} in ('shop', 'person', 'repair', 'broken', 'lost', 'gone')`),
+    // One person per asset, so one open stretch with a person.
+    check('asset_person_check', sql`(${t.state} = 'person') = (${t.personId} is not null)`),
+    check('asset_condition_check', sql`${t.condition} in ('new', 'good', 'worn', 'poor')`),
+    check('asset_service_months_check', sql`${t.serviceMonths} between 1 and 120`),
+    check('asset_price_check', sql`${t.price} >= 0 and ${t.price} <> 'NaN'::numeric and (${t.price} is null or ${t.purchaseId} is null)`),
+  ],
+);
+
+// A line of a purchase of assets: `howMany` alike at one price, with GST. Never removed.
+export const purchaseAsset = pgTable(
+  'purchase_asset',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    purchaseId: uuid('purchase_id').notNull(),
+    lineNo: integer('line_no').notNull(),
+    name: text('name').notNull(),
+    howMany: integer('how_many').notNull(),
+    price: money('price').notNull(), // of one
+    gstRate: numeric('gst_rate', { precision: 4, scale: 2 }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.purchaseId, t.lineNo] }),
+    foreignKey({ columns: [t.shopId, t.purchaseId], foreignColumns: [purchase.shopId, purchase.id] }),
+    check('purchase_asset_how_many_check', sql`${t.howMany} between 1 and 50`),
+    check('purchase_asset_money_check', sql`${t.price} >= 0 and ${t.price} <> 'NaN'::numeric and ${t.gstRate} between 0 and 40`),
+  ],
+);
+
+// A repair, a service or a yearly contract of an asset. Its cost is an expense that names it.
+export const assetJob = pgTable(
+  'asset_job',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    assetId: uuid('asset_id').notNull(),
+    kind: text('kind').notNull().$type<'repair' | 'service' | 'contract'>(),
+    sentOn: date('sent_on', { mode: 'string' }).notNull(),
+    backOn: date('back_on', { mode: 'string' }),
+    doneBy: text('done_by').notNull().default(''),
+    problem: text('problem').notNull().default(''),
+    done: text('done').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('asset_job_shop_id_id_asset_key').on(t.shopId, t.id, t.assetId),
+    index('asset_job_shop_asset_idx').on(t.shopId, t.assetId),
+    // One repair at a time: it is closed when the asset leaves 'repair' (assets.ts).
+    uniqueIndex('asset_job_shop_open_repair_key').on(t.shopId, t.assetId).where(sql`${t.kind} = 'repair' and ${t.backOn} is null`),
+    foreignKey({ columns: [t.shopId, t.assetId], foreignColumns: [asset.shopId, asset.id] }),
+    check('asset_job_kind_check', sql`${t.kind} in ('repair', 'service', 'contract')`),
+    check('asset_job_days_check', sql`${t.backOn} >= ${t.sentOn}`),
+  ],
+);
+
+// What an asset was sold for, and where the money went. Undone, never deleted.
+export const assetSale = pgTable(
+  'asset_sale',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    assetId: uuid('asset_id').notNull(),
+    branchId: uuid('branch_id').notNull(), // whose drawer or books the money went into
+    onDay: date('on_day', { mode: 'string' }).notNull(),
+    amount: money('amount').notNull(),
+    way: text('way').notNull(),
+    accountId: uuid('account_id'),
+    buyer: text('buyer').notNull().default(''),
+    undoneAt: timestamp('undone_at', { withTimezone: true }),
+    undoneReason: text('undone_reason').notNull().default(''),
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    unique('asset_sale_shop_id_id_key').on(t.shopId, t.id),
+    index('asset_sale_shop_branch_day_idx').on(t.shopId, t.branchId, t.onDay),
+    uniqueIndex('asset_sale_shop_live_key').on(t.shopId, t.assetId).where(sql`${t.undoneAt} is null`),
+    foreignKey({ columns: [t.shopId, t.assetId], foreignColumns: [asset.shopId, asset.id] }),
+    foreignKey({ columns: [t.shopId, t.branchId], foreignColumns: [branch.shopId, branch.id] }),
+    foreignKey({ columns: [t.shopId, t.accountId], foreignColumns: [moneyAccount.shopId, moneyAccount.id] }),
+    check('asset_sale_way_check', sql`${t.way} in ('cash', 'upi', 'card', 'transfer', 'cheque') and (${t.way} = 'cash') = (${t.accountId} is null)`),
+    check('asset_sale_amount_check', sql`${t.amount} > 0 and ${t.amount} <> 'NaN'::numeric`),
+  ],
+);
+
+// The last asset number the shop has given. Taken last.
+export const assetCounter = pgTable('asset_counter', {
+  shopId: uuid('shop_id').primaryKey().references(() => shop.id),
+  last: integer('last').notNull(),
+});
+
+// What happened to an asset, in order. Never changed or deleted.
+export const assetStep = pgTable(
+  'asset_step',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    assetId: uuid('asset_id').notNull(),
+    seq: integer('seq').notNull(),
+    kind: text('kind').notNull().$type<'state' | 'branch'>(), // 'branch': a move to another branch, which leaves the state
+    onDay: date('on_day', { mode: 'string' }).notNull(),
+    fromState: text('from_state').notNull().$type<'shop' | 'person' | 'repair' | 'broken' | 'lost' | 'gone'>(),
+    toState: text('to_state').notNull().$type<'shop' | 'person' | 'repair' | 'broken' | 'lost' | 'gone'>(),
+    personId: uuid('person_id'), // who it was given to
+    personName: text('person_name').notNull().default(''),
+    toBranchId: uuid('to_branch_id'),
+    condition: text('condition').$type<'new' | 'good' | 'worn' | 'poor'>(),
+    note: text('note').notNull().default(''),
+    why: text('why').$type<'sold' | 'scrapped' | 'given' | 'stolen' | 'cancelled'>(), // of 'gone'
+    actor: uuid('actor'),
+    actorName: text('actor_name').notNull(),
+  },
+  (t) => [
+    unique('asset_step_shop_asset_seq_key').on(t.shopId, t.assetId, t.seq),
+    index('asset_step_shop_person_idx').on(t.shopId, t.personId),
+    foreignKey({ columns: [t.shopId, t.assetId], foreignColumns: [asset.shopId, asset.id] }),
+    foreignKey({ columns: [t.shopId, t.personId], foreignColumns: [person.shopId, person.id] }),
+    foreignKey({ columns: [t.shopId, t.toBranchId], foreignColumns: [branch.shopId, branch.id] }),
+    check('asset_step_kind_check', sql`${t.kind} in ('state', 'branch')`),
+    check('asset_step_states_check', sql`${t.fromState} in ('shop', 'person', 'repair', 'broken', 'lost', 'gone') and ${t.toState} in ('shop', 'person', 'repair', 'broken', 'lost', 'gone')`),
+    check('asset_step_person_check', sql`(${t.personId} is not null) = (${t.kind} = 'state' and ${t.toState} = 'person')`),
+    check('asset_step_why_check', sql`(${t.why} is not null) = (${t.kind} = 'state' and ${t.toState} = 'gone')`),
+    check('asset_step_why_word_check', sql`${t.why} in ('sold', 'scrapped', 'given', 'stolen', 'cancelled')`),
+    check('asset_step_branch_check', sql`(${t.toBranchId} is not null) = (${t.kind} = 'branch')`),
+    check('asset_step_condition_check', sql`${t.condition} in ('new', 'good', 'worn', 'poor')`),
+  ],
+);
+
+export const assetFile = pgTable(
+  'asset_file',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    assetId: uuid('asset_id').notNull(),
+    no: integer('no').notNull(),
+    name: text('name').notNull(),
+    type: text('type').notNull(),
+    bytes: bytea('bytes').notNull(),
+    size: integer('size').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.assetId, t.no] }),
+    foreignKey({ columns: [t.shopId, t.assetId], foreignColumns: [asset.shopId, asset.id] }),
+    check('asset_file_no_check', sql`${t.no} between 1 and 10`),
+    check('asset_file_type_check', sql`${t.type} in ('image/png', 'image/jpeg', 'image/webp', 'application/pdf')`),
   ],
 );

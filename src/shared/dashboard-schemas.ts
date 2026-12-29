@@ -5,7 +5,7 @@ import type { PermissionKey } from "./permissions.ts";
 import { date } from "./product-schemas.ts";
 
 /** Every card, in the order a person first sees them. A new one goes at the end. */
-export const CARDS = ["figures", "earned", "attention", "days", "best", "categories", "bills", "money", "udhaar", "dues", "attendance"] as const;
+export const CARDS = ["figures", "earned", "attention", "days", "best", "categories", "bills", "money", "udhaar", "dues", "attendance", "consumables", "assets"] as const;
 export type Card = (typeof CARDS)[number];
 
 /** What a card needs, besides `dashboard.view`. Each line of "attention" has its own right. */
@@ -21,6 +21,8 @@ export const CARD_NEEDS: Record<Card, PermissionKey[]> = {
   udhaar: ["customers.view"],
   dues: ["suppliers.financial"],
   attendance: ["attendance.view"],
+  consumables: ["consumables.view"],
+  assets: ["assets.view"],
 };
 
 export type CardPrefs = { hidden: Card[]; order: Card[] };
@@ -64,6 +66,7 @@ export const dashboardResponses = {
     earned: z.string(),
     profit: z.string(),
     losses: z.string(),
+    used: z.string(),
     expenses: z.string(),
     charges: z.string(),
     staff: z.string(),
@@ -71,12 +74,19 @@ export const dashboardResponses = {
     notCounted: z.string(),
     unknownSales: z.string(),
     notFinal: z.string(), // of the goods' cost, what a delivery's price can still change
-    open: z.object({ monthOver: z.boolean(), unpaidPeople: z.number(), waitingExpenses: z.number(), lossesWithoutCost: z.number() }),
+    // Beside `earned`, never part of it; only with items.cost.
+    assetsBought: z.string().optional(),
+    assetsSold: z.string().optional(),
+    open: z.object({ monthOver: z.boolean(), unpaidPeople: z.number(), waitingExpenses: z.number(), lossesWithoutCost: z.number(), usedWithoutCost: z.number() }),
   }),
   attention: z.object({
     lines: z.array(
       z.object({
-        kind: z.enum(["low_stock", "expiry", "expenses_waiting", "purchases_unpriced", "supplier_overdue", "attendance", "drawer"]),
+        kind: z.enum([
+          "low_stock", "expiry", "expenses_waiting", "purchases_unpriced", "supplier_overdue", "attendance", "drawer",
+          // Of own use, and of assets: each opens its list, narrowed to as many rows.
+          "consumablesLow", "consumablesOut", "serviceDue", "warrantyEnds", "awayLong",
+        ]),
         count: z.number(),
         branchId: z.string().nullable(), // null: of the whole shop
         branchName: z.string().nullable(),
@@ -123,5 +133,8 @@ export const dashboardResponses = {
     holiday: z.number(),
     notMarked: z.number(),
   }),
+  // Of products for own use. `used`: this month, only with items.cost.
+  consumables: z.object({ low: z.number(), out: z.number(), soon: z.number(), used: z.string().optional(), usedWithoutCost: z.number().int().optional() }),
+  assets: z.object({ withPeople: z.number(), away: z.number(), serviceDue: z.number() }),
 } satisfies Record<Card, z.ZodType>;
 export type DashboardResponse<C extends Card> = z.infer<(typeof dashboardResponses)[C]>;

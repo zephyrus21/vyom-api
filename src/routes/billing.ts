@@ -16,6 +16,7 @@ import {
   scanResponse,
   type BillingProduct,
 } from '../shared/billing-schemas.ts';
+import { refuseSale } from '../own-use.ts';
 import { formatMoney, formatQty, parseMoney, parseQty, piecePrice } from '../shared/decimal.ts';
 import { AppError } from '../shared/errors.ts';
 import { listContext, matchingCtes, planWholeShop, type ListContext } from './products.ts';
@@ -73,7 +74,7 @@ async function billingRows(tx: Tx, shopId: string, branchId: string, productIds:
     from product p
     left join unit u on u.shop_id = p.shop_id and u.id = p.unit_id
     left join unit pu on pu.shop_id = p.shop_id and pu.id = p.piece_unit_id
-    where p.shop_id = ${shopId}::uuid and p.id in (${ids}) and p.archived_at is null`);
+    where p.shop_id = ${shopId}::uuid and p.id in (${ids}) and p.archived_at is null and not p.own_use`);
   const found = new Map((rows as unknown as Row[]).map((r) => [r.id, r]));
   return productIds.flatMap((id) => {
     const r = found.get(id);
@@ -116,7 +117,7 @@ async function billingRows(tx: Tx, shopId: string, branchId: string, productIds:
 // comes first, then by name.
 async function pageOfProducts(tx: Tx, shopId: string, branchId: string, ctx: ListContext, search: string | null, categoryId: string | null, offset: number) {
   await planWholeShop(tx);
-  const ctes = matchingCtes(shopId, branchId, ctx, { search, categoryId, status: null, sort: 'name' });
+  const ctes = matchingCtes(shopId, branchId, ctx, { search, categoryId, status: null, sort: 'name', which: sql`not p.own_use` });
   const sold = sql`(
     select v.product_id, count(distinct l.bill_id) as n
     from bill_line l
@@ -166,11 +167,12 @@ export function billingRoutes(app: App): void {
       return withShop(shopId, async (tx) => {
         const [v] = (
           await tx.execute(sql`
-            select v.id, v.product_id from variant v
+            select v.id, v.product_id, p.name, p.own_use from variant v
             join product p on p.shop_id = v.shop_id and p.id = v.product_id and p.archived_at is null
             where v.shop_id = ${shopId}::uuid and v.barcode = ${req.query.barcode} and v.archived_at is null`)
         ).rows;
         if (!v) throw new AppError('NOT_FOUND', 'No product has this barcode. Search for it by name instead.');
+        refuseSale(v.name as string, v.own_use as boolean);
         const [item] = await billingRows(tx, shopId, branchId, [v.product_id as string], await listContext(tx, shopId));
         return { product: item!, variantId: v.id as string };
       });

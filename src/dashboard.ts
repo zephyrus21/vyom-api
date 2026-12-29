@@ -1,8 +1,10 @@
 // What each card of the dashboard answers. Reading only; the route has checked the card's right and the branches.
 import { sql, type SQL } from 'drizzle-orm';
+import { assetCounts } from './assets.ts';
 import { dayOf } from './attendance.ts';
 import { accountBalance, drawerNow, shopToday } from './cashbook.ts';
 import type { Tx } from './db/client.ts';
+import { putBacks, usedValues } from './deliveries.ts';
 import { goodsProfit, reallyEarned, type Goods } from './profit.ts';
 import { unpricedCount } from './purchases.ts';
 import { searchBills } from './routes/bills.ts';
@@ -73,6 +75,7 @@ async function earned(tx: Tx, a: Asked): Promise<DashboardResponse<'earned'>> {
     earned: signed(e.earned),
     profit: signed(e.goods.knownSales - e.goods.cost),
     losses: signed(stock + letGo + cash + suppliers + advances),
+    used: signed(e.used),
     expenses: signed(e.expenses.reduce((n, x) => n + x.amount, 0n)),
     charges: signed(e.charges),
     staff: signed(e.staff),
@@ -81,6 +84,7 @@ async function earned(tx: Tx, a: Asked): Promise<DashboardResponse<'earned'>> {
     unknownSales: signed(e.goods.unknownSales),
     notFinal: signed(e.goods.notFinal),
     open: e.open,
+    ...(hasPermission(a.user, 'items.cost') && { assetsBought: signed(e.assetsBought), assetsSold: signed(e.assetsSold) }),
   };
 }
 
@@ -93,10 +97,23 @@ async function attention(tx: Tx, a: Asked): Promise<DashboardResponse<'attention
     const add = (kind: (typeof lines)[number]['kind'], count: number) => {
       if (count > 0) lines.push({ kind, count, ...b });
     };
+    // Goods for sale only: what is for own use is on the consumables card.
     if (may('stock.view')) {
-      const stock = await summaryOf(tx, a.shopId, b.branchId);
+      const stock = await summaryOf(tx, a.shopId, b.branchId, sql`not p.own_use`);
       add('low_stock', stock.lowOrOut);
       add('expiry', stock.expiring);
+    }
+    if (may('consumables.view')) {
+      // As the card: a product with an option out is out, else low.
+      const own = await summaryOf(tx, a.shopId, b.branchId, sql`p.own_use`);
+      add('consumablesLow', own.lowOrOut - own.out);
+      add('consumablesOut', own.out);
+    }
+    if (may('assets.view')) {
+      const assets = await assetCounts(tx, a.shopId, [b.branchId]);
+      add('serviceDue', assets.serviceDue);
+      add('warrantyEnds', assets.warrantyEnds);
+      add('awayLong', assets.awayLong);
     }
     if (may('expense.view')) {
       const { rows } = await tx.execute<{ n: number }>(sql`
@@ -238,6 +255,39 @@ async function attendance(tx: Tx, a: Asked): Promise<DashboardResponse<'attendan
   return out;
 }
 
+// Of products for own use. A product with an option out is out, else low; counted in each branch, and added up.
+async function consumables(tx: Tx, a: Asked): Promise<DashboardResponse<'consumables'>> {
+  const out = { low: 0, out: 0, soon: 0 };
+  for (const branchId of a.now) {
+    const s = await summaryOf(tx, a.shopId, branchId, sql`p.own_use`);
+    out.low += s.lowOrOut - s.out;
+    out.out += s.out;
+    out.soon += s.expiring;
+  }
+  if (!hasPermission(a.user, 'items.cost')) return out;
+  // Used this month, less what was put back. What has no known cost is left out of the worth and counted, as in profit.ts.
+  const month = (await shopToday(tx, a.shopId)).slice(0, 7);
+  const { rows } = await tx.execute<{ id: string; qty: string; inPieces: boolean; lossEach: string | null; packSize: string | null; stillOut: boolean }>(sql`
+    select m.id, m.qty::text as qty, m.in_pieces as "inPieces", m.loss_each::text as "lossEach", p.pack_size::text as "packSize",
+      m.type = 'used' and m.qty > coalesce(b.qty, 0) as "stillOut"
+    from stock_movement m
+    join shop s on s.id = m.shop_id
+    join variant v on v.shop_id = m.shop_id and v.id = m.variant_id
+    join product p on p.shop_id = v.shop_id and p.id = v.product_id
+    left join ${putBacks(a.shopId)} on b.use_id = m.id
+    where m.shop_id = ${a.shopId}::uuid and m.branch_id = any(${uuids(a.history)}) and m.type in ('used', 'used_back') and p.own_use
+      and to_char(m.created_at at time zone s.timezone, 'YYYY-MM') = ${month}`);
+  const cost = await usedValues(tx, a.shopId, rows);
+  const used = [...cost.values()].reduce<bigint>((n, v) => n + (v ?? 0n), 0n);
+  return { ...out, used: signed(used), usedWithoutCost: rows.filter((r) => r.stillOut && (cost.get(r.id) ?? null) === null).length };
+}
+
+// Over archived branches too, as the list it opens.
+async function assets(tx: Tx, a: Asked): Promise<DashboardResponse<'assets'>> {
+  const n = await assetCounts(tx, a.shopId, a.history);
+  return { withPeople: n.person, away: n.repair, serviceDue: n.serviceDue };
+}
+
 export const CARD_ANSWERS: { [C in Card]: (tx: Tx, a: Asked) => Promise<DashboardResponse<C>> } = {
-  figures, earned, attention, days, best, categories, bills, money, udhaar, dues, attendance,
+  figures, earned, attention, days, best, categories, bills, money, udhaar, dues, attendance, consumables, assets,
 };

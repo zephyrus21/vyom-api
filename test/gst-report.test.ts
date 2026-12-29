@@ -17,7 +17,7 @@ const before = new Date(Date.parse(`${month}-01`) - 86_400_000).toISOString().sl
 const MINE = '27ABCDE1234F1Z5';
 const COMPOSITION = '29BBBBB0000B1Z5';
 const NEEDS: PermissionKey[] = ['reports.view', 'suppliers.reports', 'items.cost'];
-const NAMES = ['Summary', 'B2B', 'B2C', 'Credit notes', 'HSN', 'By rate', 'Bills without GST', 'Numbers', 'Purchases', 'Goods returned to suppliers', 'Expenses with GST'];
+const NAMES = ['Summary', 'B2B', 'B2C', 'Credit notes', 'HSN', 'By rate', 'Bills without GST', 'Numbers', 'Purchases', 'Goods returned to suppliers', 'Expenses with GST', 'Assets sold'];
 
 let app: App;
 let k: Kit;

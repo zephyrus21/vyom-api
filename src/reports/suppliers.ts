@@ -6,15 +6,19 @@ import { formatQty, parseQty } from '../shared/decimal.ts';
 import { hasPermission } from '../shared/permissions.ts';
 import type { Cell, Column } from '../shared/report-schemas.ts';
 import { standingsOf } from '../suppliers.ts';
-import { addUp, col, money, paiseOf, rowsOf, uuids, type Ask, type Report } from './index.ts';
+import { addUp, col, goodsShown, money, paiseOf, rowsOf, uuids, type Ask, type Report } from './index.ts';
 import { variantsOf } from './stock.ts';
 
 const seesCost = (a: Ask) => hasPermission(a.access, 'items.cost');
+/** Of the deliveries `d`, those of the kinds shown. Goods for sale are shown to whoever may open these reports. */
+const ofShown = (a: Ask, where: SQL) => sql`d.variant_id in (
+  select v.id from variant v join product p on p.shop_id = v.shop_id and p.id = v.product_id where v.shop_id = ${a.shopId}::uuid and ${where})`;
 const priced = (a: Ask, columns: Column[]) => (seesCost(a) ? columns : []);
 const period = (a: Ask, day: SQL) => sql`${day} between ${a.from}::date and ${a.to}::date`;
 
 async function purchases(tx: Tx, a: Ask) {
-  const where = sql`p.shop_id = ${a.shopId}::uuid and p.branch_id = any(${uuids(a.branchIds)}) and p.kind = 'purchase' and p.state = 'live'
+  const shown = { all: sql`p.kind <> 'made'`, goods: sql`p.kind = 'purchase'`, assets: sql`p.kind = 'assets'` }[a.show];
+  const where = sql`p.shop_id = ${a.shopId}::uuid and p.branch_id = any(${uuids(a.branchIds)}) and ${shown} and p.state = 'live'
     and ${period(a, sql`p.bill_date`)}`;
   const from = sql`from purchase p
     join supplier s on s.shop_id = p.shop_id and s.id = p.supplier_id
@@ -27,23 +31,24 @@ async function purchases(tx: Tx, a: Ask) {
   );
   const cost = seesCost(a);
   const total = money(paiseOf(all!.total));
-  type Row = { billDate: string; number: string; supplier: string; billNo: string; branch: string; total: string; missing: boolean };
+  type Row = { billDate: string; number: string; supplier: string; billNo: string; branch: string; total: string; missing: boolean; asset: boolean };
   return {
+    only: { all: undefined, goods: 'Goods only', assets: 'Assets only' }[a.show],
     summary: [
       { label: 'Purchases', value: String(all!.n), kind: 'count' as const },
       ...(cost ? [{ label: 'Total', value: total, kind: 'money' as const }] : []),
     ],
     tables: [{
       name: 'Purchases',
-      columns: [col('billDate', 'Bill date', 'date'), col('number', 'Number'), col('supplier', 'Supplier'), col('billNo', 'Their bill number'), col('branch', 'Branch'), col('missing', 'Prices'), ...priced(a, [col('total', 'Total', 'money')])],
+      columns: [col('billDate', 'Bill date', 'date'), col('number', 'Number'), col('supplier', 'Supplier'), col('billNo', 'Their bill number'), col('branch', 'Branch'), col('asset', 'Asset'), col('missing', 'Prices'), ...priced(a, [col('total', 'Total', 'money')])],
       rows: rowsOf<Row>(
         tx,
         sql`select p.bill_date::text as "billDate", p.number, s.name as supplier, p.bill_no as "billNo", br.name as branch,
-          coalesce(e.amount, 0)::numeric(20,2)::text as total, u.purchase_id is not null as missing ${from} order by p.bill_date, p.created_at, p.id`,
-        (r) => [r.billDate, r.number, r.supplier, r.billNo, r.branch, r.missing ? 'Missing' : '', ...(cost ? [r.total] : [])],
+          coalesce(e.amount, 0)::numeric(20,2)::text as total, u.purchase_id is not null as missing, p.kind = 'assets' as asset ${from} order by p.bill_date, p.created_at, p.id`,
+        (r) => [r.billDate, r.number, r.supplier, r.billNo, r.branch, r.asset ? 'Asset' : '', r.missing ? 'Missing' : '', ...(cost ? [r.total] : [])],
       ),
       count: all!.n,
-      ...(cost ? { total: ['Total', null, null, null, null, null, total] } : {}),
+      ...(cost ? { total: ['Total', null, null, null, null, null, null, total] } : {}),
       note: `Purchases by their bill date. Goods made here and cancelled purchases are left out.${cost && all!.unpriced > 0 ? ' A purchase with a price missing has only what is priced in its total.' : ''}`,
     }],
   };
@@ -51,18 +56,20 @@ async function purchases(tx: Tx, a: Ask) {
 
 async function byProduct(tx: Tx, a: Ask) {
   const variants = await variantsOf(tx, a.shopId);
+  const shown = goodsShown(a, true);
   const { rows } = await tx.execute<{ variantId: string; qty: string; times: number; cost: string; unpriced: number }>(sql`
     select d.variant_id as "variantId", sum(d.size)::text as qty, count(distinct p.id)::int as times, coalesce(sum(d.value), 0)::text as cost,
       count(*) filter (where d.value is null)::int as unpriced
     from purchase p
     join delivery d on d.shop_id = p.shop_id and d.purchase_id = p.id and d.kind = 'purchase' and d.size > 0
     where p.shop_id = ${a.shopId}::uuid and p.branch_id = any(${uuids(a.branchIds)}) and p.kind = 'purchase' and p.state = 'live'
-      and ${period(a, sql`p.bill_date`)}
+      and ${period(a, sql`p.bill_date`)} and ${ofShown(a, shown.where)}
     group by d.variant_id`);
   const list = rows.map((r) => ({ ...r, ...variants.get(r.variantId)! })).sort((x, y) => x.label.localeCompare(y.label));
   const cost = seesCost(a);
   const total = money(addUp(list, (r) => paiseOf(r.cost)));
   return {
+    only: shown.only,
     summary: cost ? [{ label: 'Cost', value: total, kind: 'money' as const }] : [],
     tables: [{
       name: 'By product',
@@ -126,6 +133,7 @@ async function payments(tx: Tx, a: Ask) {
 const SETTLE: Record<string, string> = { less: 'Less to pay', money: 'Money back', replacement: 'Replacement' };
 
 async function returns(tx: Tx, a: Ask) {
+  const shown = goodsShown(a, true);
   const { rows } = await tx.execute<{ onDate: string; number: string; supplier: string; purchase: string; branch: string; variantId: string; qty: string; inPieces: boolean; packSize: string | null; unit: string | null; pieceName: string | null; settle: string; value: string | null }>(sql`
     select r.on_date::text as "onDate", r.number, s.name as supplier, p.number as purchase, br.name as branch, d.variant_id as "variantId", l.qty::text as qty,
       l.in_pieces as "inPieces", d.pack_size::text as "packSize", d.unit_name as unit, d.piece_name as "pieceName", r.settle, l.value::text as value
@@ -135,12 +143,13 @@ async function returns(tx: Tx, a: Ask) {
     join branch br on br.shop_id = r.shop_id and br.id = r.branch_id
     join supplier_return_line l on l.shop_id = r.shop_id and l.return_id = r.id
     join delivery d on d.shop_id = l.shop_id and d.id = l.delivery_id
-    where r.shop_id = ${a.shopId}::uuid and r.branch_id = any(${uuids(a.branchIds)}) and r.undone_at is null and ${period(a, sql`r.on_date`)}
+    where r.shop_id = ${a.shopId}::uuid and r.branch_id = any(${uuids(a.branchIds)}) and r.undone_at is null and ${period(a, sql`r.on_date`)} and ${ofShown(a, shown.where)}
     order by r.on_date, r.created_at, r.id, l.line_no`);
   const variants = await variantsOf(tx, a.shopId);
   const cost = seesCost(a);
   const total = money(addUp(rows, (r) => paiseOf(r.value)));
   return {
+    only: shown.only,
     summary: cost ? [{ label: 'Worth of the goods', value: total, kind: 'money' as const }] : [],
     tables: [{
       name: 'Returns',
@@ -161,8 +170,8 @@ const supplier = (key: string, title: string, choices: Report['choices'], make: 
   ({ key: `suppliers-${key}`, group: 'Suppliers', title, needs: ['suppliers.reports', ...(money ? (['suppliers.financial'] as const) : [])], choices, make });
 
 export const supplierReports: Report[] = [
-  supplier('purchases', 'Purchases', ['period', 'branch'], purchases),
-  supplier('products', 'Purchases by product', ['period', 'branch'], byProduct),
+  supplier('purchases', 'Purchases', ['period', 'branch', 'show'], purchases),
+  supplier('products', 'Purchases by product', ['period', 'branch', 'use'], byProduct),
   // No choice of branch: an account is of the whole shop.
   supplier('dues', 'Supplier dues', [], dues, true),
   supplier('payments', 'Payments to suppliers', ['period', 'branch'], payments, true),

@@ -21,8 +21,10 @@ import {
   writeOffBody,
   type MovementType,
 } from '../shared/product-schemas.ts';
+import { logUse } from '../consumables.ts';
+import { eitherRight, need, rightFor } from '../own-use.ts';
 import { once } from '../request-key.ts';
-import { addStock, changeBatchExpiry, clearShortage, lockForStock, removeStock, writeOffBatch, type LockedVariant, batchOrder, type StockTarget } from '../stock.ts';
+import { addStock, changeBatchExpiry, clearShortage, lockForStock, removeStock, useStock, writeOffBatch, type LockedVariant, batchOrder, type StockTarget } from '../stock.ts';
 import { productIdParam, variantStockOf } from './products.ts';
 
 const params = z.object({ id: z.string() });
@@ -36,10 +38,11 @@ export function stockRoutes(app: App): void {
     async (req) => {
       const { shopId, user } = req.shop;
       const b = req.body;
-      return branchWrite(req, 'stock.in', (tx, actor, branchId) =>
+      return branchWrite(req, eitherRight('in'), (tx, actor, branchId) =>
         once(tx, shopId, b.requestKey, `POST /stock/in ${user.id} ${branchId}`, async () => {
           const t: StockTarget = { shopId, branchId, actor: { id: actor.id, name: actor.name } };
           const v = (await lockForStock(tx, t, [b.variantId])).get(b.variantId)!;
+          need(actor, v.ownUse, 'in');
           await addStock(tx, t, v, {
             qty: parseQty(b.qty),
             inPieces: b.inPieces,
@@ -60,14 +63,22 @@ export function stockRoutes(app: App): void {
     async (req) => {
       const { shopId, user } = req.shop;
       const b = req.body;
-      return branchWrite(req, 'stock.out', (tx, actor, branchId) =>
+      // consumables.issue too: what is for own use is used by the right to use it.
+      return branchWrite(req, [...eitherRight('out'), rightFor(true, 'in')], (tx, actor, branchId) =>
         once(tx, shopId, b.requestKey, `POST /stock/out ${user.id} ${branchId}`, async () => {
           const t: StockTarget = { shopId, branchId, actor: { id: actor.id, name: actor.name } };
           const v = (await lockForStock(tx, t, [b.variantId])).get(b.variantId)!;
           // The reason's name is copied into the movement, so the history keeps it after a rename or delete.
-          const [reason] = await tx.select({ name: stockReason.name }).from(stockReason).where(eq(stockReason.id, b.reasonId)).limit(1);
+          const [reason] = await tx.select({ name: stockReason.name, isUse: stockReason.isUse }).from(stockReason).where(eq(stockReason.id, b.reasonId)).limit(1);
           if (!reason) throw new AppError('VALIDATION', 'Choose a reason from the list. It may have been removed.');
-          await removeStock(tx, t, v, { qty: parseQty(b.qty), inPieces: b.inPieces, reason: reason.name, isLoss: b.isLoss, notes: b.notes });
+          // A use-reason marked a loss by hand stays a loss.
+          const use = reason.isUse && !b.isLoss;
+          need(actor, v.ownUse, use && v.ownUse ? 'in' : 'out');
+          const out = { qty: parseQty(b.qty), inPieces: b.inPieces, reason: reason.name, notes: b.notes };
+          if (use) {
+            await useStock(tx, t, v, { ...out, personId: null, byCount: false });
+            if (v.ownUse) await logUse(tx, t, v, out.qty, out.inPieces);
+          } else await removeStock(tx, t, v, { ...out, isLoss: b.isLoss });
           return { variantId: b.variantId, ...(await variantStockOf(tx, shopId, branchId, b.variantId)) };
         }),
       );
@@ -81,10 +92,11 @@ export function stockRoutes(app: App): void {
     async (req) => {
       const { shopId, user } = req.shop;
       const b = req.body;
-      return branchWrite(req, 'stock.out', (tx, actor, branchId) =>
+      return branchWrite(req, eitherRight('out'), (tx, actor, branchId) =>
         once(tx, shopId, b.requestKey, `POST /stock/shortage/clear ${user.id} ${branchId}`, async () => {
           const t: StockTarget = { shopId, branchId, actor: { id: actor.id, name: actor.name } };
           const v = (await lockForStock(tx, t, [b.variantId])).get(b.variantId)!;
+          need(actor, v.ownUse, 'out');
           await clearShortage(tx, t, v, b.notes, { packs: parseQty(b.seen.packs), loose: parseQty(b.seen.loose) });
           return { variantId: b.variantId, ...(await variantStockOf(tx, shopId, branchId, b.variantId)) };
         }),
@@ -96,13 +108,14 @@ export function stockRoutes(app: App): void {
     '/products/:id/batches',
     { config: { access: 'shop', branch: true }, schema: { params, response: { 200: batchesResponse } } },
     async (req) => {
-      requirePermission(req, 'stock.view');
+      requirePermission(req, eitherRight('view'));
       const id = productIdParam(req.params.id);
-      const { shopId } = req.shop;
+      const { shopId, user } = req.shop;
       const branchId = req.branchId;
       return withShop(shopId, async (tx) => {
-        const [p] = await tx.select({ archivedAt: product.archivedAt, tracksExpiry: product.tracksExpiry }).from(product).where(eq(product.id, id)).limit(1);
+        const [p] = await tx.select({ archivedAt: product.archivedAt, tracksExpiry: product.tracksExpiry, ownUse: product.ownUse }).from(product).where(eq(product.id, id)).limit(1);
         if (!p || p.archivedAt !== null) throw new AppError('NOT_FOUND');
+        need(user, p.ownUse, 'view');
         const rows = await tx
           .select({
             id: stockBatch.id,
@@ -148,8 +161,9 @@ export function stockRoutes(app: App): void {
       const before = req.query.before;
       const showCost = hasPermission(user, 'items.cost');
       return withShop(shopId, async (tx) => {
-        const [p] = await tx.select({ name: product.name, archivedAt: product.archivedAt }).from(product).where(eq(product.id, id)).limit(1);
+        const [p] = await tx.select({ name: product.name, archivedAt: product.archivedAt, ownUse: product.ownUse }).from(product).where(eq(product.id, id)).limit(1);
         if (!p || p.archivedAt !== null) throw new AppError('NOT_FOUND');
+        if (p.ownUse) need(user, true, 'view');
         // Every variant of the product, removed ones included: their movements stay in the history.
         const ofProduct = inArray(stockMovement.variantId, tx.select({ id: variant.id }).from(variant).where(eq(variant.productId, id)));
         const scope = and(eq(stockMovement.shopId, shopId), eq(stockMovement.branchId, branchId), ofProduct);
@@ -177,6 +191,8 @@ export function stockRoutes(app: App): void {
             actorName: stockMovement.actorName,
             billNumber: stockMovement.billNumber,
             createdAt: stockMovement.createdAt,
+            left: sql<string | null>`case when stock_movement.type = 'used' then (stock_movement.qty - coalesce((select sum(g.qty) from stock_movement g
+              where g.shop_id = stock_movement.shop_id and g.variant_id = stock_movement.variant_id and g.gives_back = stock_movement.id), 0))::text end`,
           })
           .from(stockMovement)
           .innerJoin(variant, and(eq(variant.shopId, stockMovement.shopId), eq(variant.id, stockMovement.variantId)))
@@ -210,6 +226,7 @@ export function stockRoutes(app: App): void {
             reason: r.reason,
             isLoss: r.isLoss,
             ...(showCost && lossValueOf(r) !== null ? { lossValue: lossValueOf(r)! } : {}),
+            left: r.left === null ? null : formatQty(parseQty(r.left)),
             source: r.source,
             notes: r.notes,
             actorName: r.actorName,
@@ -230,9 +247,12 @@ export function stockRoutes(app: App): void {
       const id = productIdParam(req.params.id);
       const { shopId } = req.shop;
       const b = req.body;
-      await branchWrite(req, 'stock.expiry', (tx, actor, branchId) => {
+      await branchWrite(req, eitherRight('expiry'), (tx, actor, branchId) => {
         const t: StockTarget = { shopId, branchId, actor: { id: actor.id, name: actor.name } };
-        return onBatch(tx, t, id, (v) => changeBatchExpiry(tx, t, v, id, b.version, b.expiryDate));
+        return onBatch(tx, t, id, (v) => {
+          need(actor, v.ownUse, 'expiry');
+          return changeBatchExpiry(tx, t, v, id, b.version, b.expiryDate);
+        });
       });
       return reply.code(204).send();
     },
@@ -245,9 +265,12 @@ export function stockRoutes(app: App): void {
       const id = productIdParam(req.params.id);
       const { shopId } = req.shop;
       const b = req.body;
-      await branchWrite(req, 'stock.expiry', (tx, actor, branchId) => {
+      await branchWrite(req, eitherRight('expiry'), (tx, actor, branchId) => {
         const t: StockTarget = { shopId, branchId, actor: { id: actor.id, name: actor.name } };
-        return onBatch(tx, t, id, (v) => writeOffBatch(tx, t, v, id, b.version));
+        return onBatch(tx, t, id, (v) => {
+          need(actor, v.ownUse, 'expiry');
+          return writeOffBatch(tx, t, v, id, b.version);
+        });
       });
       return reply.code(204).send();
     },

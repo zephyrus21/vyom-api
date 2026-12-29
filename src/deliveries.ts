@@ -469,30 +469,77 @@ export function byMovement(uses: Use[]): Map<string, Use[]> {
   return out;
 }
 
+type Valued = { id: string; qty: string; inPieces: boolean; lossEach: string | null; packSize?: string | null };
+
+// What `m` is worth, given where its goods are.
+function valueOf(m: Valued, own: Use[]): bigint | null {
+  // The pack as it was: from a delivery it took from, else the product's now.
+  // ponytail: a loss in pieces that never met a delivery is valued with today's pack size; a column would keep it.
+  const size = own.find((u) => u.delivery)?.delivery!.packSize ?? (m.packSize ? parseQty(m.packSize) : null);
+  const per = perPack(size);
+  const qty = parseQty(m.qty);
+  // A delivery of size 0 is one whose purchase was cancelled after these goods came back: it has no price any more.
+  const priced = own
+    .filter((u) => u.delivery?.value != null && u.delivery.size > 0n)
+    .map((u) => ({ qty: u.qty, size: u.delivery!.size, value: u.delivery!.value, final: true }));
+  const rest = (m.inPieces ? qty : divideRound(qty * per, 1000n)) - priced.reduce((n, p) => n + p.qty, 0n);
+  const each = { figure: m.lossEach === null ? null : parseMoney(m.lossEach), per };
+  return costOf([...priced, { qty: rest, size: per, value: null, final: false }], each).cost;
+}
+
 /**
  * What losses are worth now: what their deliveries cost, and `lossEach` (of one pack or unit) for what has no price or no
  * delivery. Not for rows with lossSaved. null: unknown.
  */
-export async function lossValues(
-  tx: Tx,
-  shopId: string,
-  losses: { id: string; qty: string; inPieces: boolean; lossEach: string | null; packSize?: string | null }[],
-): Promise<Map<string, bigint | null>> {
+export async function lossValues(tx: Tx, shopId: string, losses: Valued[]): Promise<Map<string, bigint | null>> {
   const uses = byMovement(await usesOf(tx, shopId, { movementIds: losses.map((m) => m.id) }));
-  return new Map(
-    losses.map((m) => {
-      const own = uses.get(m.id) ?? [];
-      // The pack as it was: from a delivery it took from, else the product's now.
-      // ponytail: a loss in pieces that never met a delivery is valued with today's pack size; a column would keep it.
-      const size = own.find((u) => u.delivery)?.delivery!.packSize ?? (m.packSize ? parseQty(m.packSize) : null);
-      const per = perPack(size);
-      const qty = parseQty(m.qty);
-      const priced = own
-        .filter((u) => u.delivery?.value != null)
-        .map((u) => ({ qty: u.qty, size: u.delivery!.size, value: u.delivery!.value, final: true }));
-      const rest = (m.inPieces ? qty : divideRound(qty * per, 1000n)) - priced.reduce((n, p) => n + p.qty, 0n);
-      const each = { figure: m.lossEach === null ? null : parseMoney(m.lossEach), per };
-      return [m.id, costOf([...priced, { qty: rest, size: per, value: null, final: false }], each).cost];
-    }),
-  );
+  return new Map(losses.map((m) => [m.id, valueOf(m, uses.get(m.id) ?? [])]));
+}
+
+/**
+ * To join as `left join ... on b.use_id = m.id`: what has been put back of each use of the shop. Asked once, not once a
+ * use, as the latter reads a much-used thing's movements as often as it was used.
+ */
+export const putBacks = (shopId: string) =>
+  sql`(select gives_back as use_id, sum(qty) as qty from stock_movement where shop_id = ${shopId}::uuid and type = 'used_back' group by gives_back) as b`;
+
+/**
+ * What uses and put-backs are worth now; of a put-back below zero. A put-back is the difference of what is left of its use
+ * before and after it, each rounded once, so that a use and its put-backs add up to what stayed used. null: no known cost,
+ * then its put-backs have none either.
+ */
+export async function usedValues(tx: Tx, shopId: string, moves: Valued[]): Promise<Map<string, bigint | null>> {
+  if (moves.length === 0) return new Map();
+  // Each use named, or whose put-back is, with all its put-backs: the use first, then in the order they were made.
+  const { rows } = await tx.execute<Valued & { useId: string; type: string }>(sql`
+    with asked as (
+      select distinct variant_id, coalesce(gives_back, id) as use_id from stock_movement
+      where shop_id = ${shopId}::uuid and id = any(${sql.param(moves.map((m) => m.id))}::uuid[])
+    )
+    select m.id, a.use_id as "useId", m.type, m.qty::text as qty, m.in_pieces as "inPieces", m.loss_each::text as "lossEach",
+      p.pack_size::text as "packSize"
+    from asked a
+    join stock_movement m on m.shop_id = ${shopId}::uuid and m.variant_id = a.variant_id
+      -- One equality, so that it can be hashed: with an "or", one much-used thing was read once for each of its uses.
+      and coalesce(m.gives_back, m.id) = a.use_id
+    join variant v on v.shop_id = m.shop_id and v.id = m.variant_id
+    join product p on p.shop_id = v.shop_id and p.id = v.product_id
+    order by a.use_id, m.type <> 'used', m.created_at, m.id`);
+  const uses = byMovement(await usesOf(tx, shopId, { movementIds: rows.map((r) => r.id) }));
+  const all = new Map<string, bigint | null>();
+  for (const [use, ...backs] of Map.groupBy(rows, (r) => r.useId).values()) {
+    let left = parseQty(use!.qty);
+    let gone = [...(uses.get(use!.id) ?? [])];
+    let value = valueOf(use!, gone);
+    all.set(use!.id, value);
+    for (const back of backs) {
+      // A put-back's own rows are negative.
+      gone = gone.concat(uses.get(back.id) ?? []);
+      left -= parseQty(back.qty);
+      const after = value === null ? null : valueOf({ ...use!, qty: formatQty(left) }, gone);
+      all.set(back.id, value === null || after === null ? null : after - value);
+      value = after;
+    }
+  }
+  return new Map(moves.map((m) => [m.id, all.get(m.id) ?? null]));
 }

@@ -26,7 +26,7 @@ export async function adminWrite<T>(
 // Catalogue writes: same checks, no shop lock.
 export async function shopWrite<T>(
   req: FastifyRequest,
-  required: PermissionKey,
+  required: PermissionKey | PermissionKey[],
   fn: (tx: Tx, actor: Actor) => Promise<T>,
 ): Promise<T> {
   requirePermission(req, required);
@@ -38,7 +38,7 @@ export async function shopWrite<T>(
 // write allows a closed branch (an udhaar payment).
 export async function branchWrite<T>(
   req: FastifyRequest,
-  required: PermissionKey,
+  required: PermissionKey | PermissionKey[],
   fn: (tx: Tx, actor: Actor, branchId: string) => Promise<T>,
   options: { allowClosed?: boolean; closedMessage?: string } = {},
 ): Promise<T> {

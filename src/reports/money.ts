@@ -12,6 +12,7 @@ const WHAT: Record<LineKind, string> = {
   expense: 'Expense', expense_undone: 'Expense undone', supplier: 'Paid to supplier', supplier_undone: 'Supplier payment undone',
   supplier_back: 'Money back from supplier', supplier_back_undone: 'Money back undone', staff_pay: 'Pay', staff_pay_undone: 'Pay undone',
   staff_advance: 'Advance', staff_advance_undone: 'Advance undone', staff_back: 'Advance paid back', staff_back_undone: 'Advance paid back undone',
+  asset_sold: 'Asset sold', asset_sold_undone: 'Asset sale undone',
   owner_in: 'Owner put in', loan_in: 'Loan received', other_in: 'Other money in', owner_out: 'Owner took out', loan_out: 'Loan paid back',
   move: 'Moved', undo: 'Undone', start: 'First count', count: 'Count difference', bank_difference: 'Bank difference', already_counted: 'Already counted',
 };

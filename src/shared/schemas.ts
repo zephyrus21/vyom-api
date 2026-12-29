@@ -206,6 +206,7 @@ export const meResponse = z.object({
   }),
   shop: shopResponse,
   branches: z.array(z.object({ id: z.uuid(), name: z.string(), code: z.string(), isOpen: z.boolean() })),
+  linked: z.boolean(), // their login is a person on the staff: what they hold is theirs to see
   ownPay: z.boolean(), // whether "My attendance and pay" is there for them
   dashboard: z.object({ hidden: z.array(z.string()), order: z.array(z.string()) }).nullable(), // their cards, see cardPrefs; null: as they come
 });

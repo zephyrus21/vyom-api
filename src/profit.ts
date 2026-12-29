@@ -2,7 +2,7 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { paise } from './customers.ts';
 import type { Tx } from './db/client.ts';
-import { byMovement, lossValues, usesOf } from './deliveries.ts';
+import { byMovement, lossValues, putBacks, usedValues, usesOf } from './deliveries.ts';
 import { factsOf } from './people.ts';
 import { costOf } from './shared/deliveries.ts';
 import { divideRound, formatQty, parseMoney, parseQty } from './shared/decimal.ts';
@@ -207,13 +207,16 @@ const lastDayOf = (month: string) => new Date(Date.UTC(Number(month.slice(0, 4))
 const nothing = (monthOver: boolean): Earned => ({
   goods: { sales: 0n, knownSales: 0n, cost: 0n, unknownSales: 0n, notFinal: 0n, qty: '0' },
   losses: { stock: 0n, letGo: 0n, cash: 0n, suppliers: 0n, advances: 0n },
+  used: 0n,
   expenses: [],
   charges: 0n,
   staff: 0n,
   otherIncome: 0n,
   earned: 0n,
   notCounted: 0n,
-  open: { monthOver, unpaidPeople: 0, waitingExpenses: 0, lossesWithoutCost: 0 },
+  assetsBought: 0n,
+  assetsSold: 0n,
+  open: { monthOver, unpaidPeople: 0, waitingExpenses: 0, lossesWithoutCost: 0, usedWithoutCost: 0 },
 });
 
 /**
@@ -251,7 +254,9 @@ export async function reallyEarned(tx: Tx, shopId: string, branchIds: string[], 
     from stock_movement m
     join variant v on v.shop_id = m.shop_id and v.id = m.variant_id
     join product p on p.shop_id = v.shop_id and p.id = v.product_id
-    where m.shop_id = ${shop} and m.branch_id = any(${branches}) and m.type in ('out', 'write_off') and ${within(dayOf(sql`m.created_at`))}`);
+    where m.shop_id = ${shop} and m.branch_id = any(${branches}) and m.type in ('out', 'write_off') and ${within(dayOf(sql`m.created_at`))}
+      -- By count, 'out' is what a count found by mistake, going again: it never was stock that left.
+      and not (m.type = 'out' and m.by_count)`);
   const losses = moved.filter((m) => m.isLoss);
   const worth = await lossValues(tx, shopId, losses.filter((m) => !m.lossSaved));
   for (const m of losses) {
@@ -267,6 +272,24 @@ export async function reallyEarned(tx: Tx, shopId: string, branchIds: string[], 
       u.delivery?.value == null ? [] : [{ qty: u.qty, size: u.delivery.size, value: u.delivery.value, final: true }],
     );
     at(m.month, m.branch).notCounted += costOf(priced, { figure: null, per: 1000n }).cost!;
+  }
+
+  // ─── Used in the shop: uses less what was put back, each in the month of its own day
+  const uses = await rows<{ id: string; month: string; branch: string; type: string; qty: string; inPieces: boolean; lossEach: string | null; packSize: string | null; stillOut: boolean }>(sql`
+    select m.id, ${monthOf(dayOf(sql`m.created_at`))} as month, m.branch_id as branch, m.type, m.qty::text as qty, m.in_pieces as "inPieces",
+      m.loss_each::text as "lossEach", p.pack_size::text as "packSize",
+      -- A use with something still out: one put back whole has no cost to know.
+      m.type = 'used' and m.qty > coalesce(b.qty, 0) as "stillOut"
+    from stock_movement m
+    join variant v on v.shop_id = m.shop_id and v.id = m.variant_id
+    join product p on p.shop_id = v.shop_id and p.id = v.product_id
+    left join ${putBacks(shopId)} on b.use_id = m.id
+    where m.shop_id = ${shop} and m.branch_id = any(${branches}) and m.type in ('used', 'used_back') and ${within(dayOf(sql`m.created_at`))}`);
+  const cost = await usedValues(tx, shopId, uses);
+  for (const m of uses) {
+    const value = cost.get(m.id) ?? null;
+    if (value !== null) at(m.month, m.branch).used += value;
+    else if (m.stillOut) at(m.month, m.branch).open.usedWithoutCost++;
   }
 
   // ─── Let go: on bills, and udhaar written off; less what was reversed and what returns gave back
@@ -293,6 +316,12 @@ export async function reallyEarned(tx: Tx, shopId: string, branchIds: string[], 
     select ${monthOf(sql`day`)} as month, branch_id as branch, (-sum(amount))::text as amount from (
       select case when kind = 'already_counted' then ${dayOf(sql`created_at`)} else on_date end as day, branch_id, amount from cash_line
       where shop_id = ${shop} and branch_id = any(${branches}) and kind in ('count', 'bank_difference', 'already_counted')
+        -- A cover meets what a count booked. The first count of a drawer books nothing, so there the cover of an asset sale
+        -- or of its undo would stand alone, and an asset is never part of profit. Which count: the one the sale's money
+        -- first met, the last one before it where it was entered as from before that.
+        and not (kind = 'already_counted' and asset_sale_id is not null and exists (
+          select 1 from cash_line s where s.shop_id = cash_line.shop_id and s.asset_sale_id = cash_line.asset_sale_id and s.kind = 'asset_sold'
+            and s.period + (not exists (select 1 from cash_line v where v.shop_id = s.shop_id and v.covers = s.id))::int = 1))
     ) x where ${within(sql`day`)} group by 1, 2`);
   for (const r of cash) at(r.month, r.branch).losses.cash += paise(r.amount);
   const income = await rows<{ month: string; branch: string; amount: string }>(sql`
@@ -330,11 +359,25 @@ export async function reallyEarned(tx: Tx, shopId: string, branchIds: string[], 
   await expenses();
   await unpaidPeople();
 
+  // ─── Assets bought and sold: beside the figures, not in them
+  // What the shop owes for a purchase, which is its prices times how many: they are with GST, with nothing beside them.
+  const bought = await rows<{ month: string; branch: string; amount: string }>(sql`
+    select ${monthOf(sql`p.bill_date`)} as month, p.branch_id as branch, sum(l.price * l.how_many)::text as amount
+    from purchase p join purchase_asset l on l.shop_id = p.shop_id and l.purchase_id = p.id
+    where p.shop_id = ${shop} and p.branch_id = any(${branches}) and p.kind = 'assets' and p.state = 'live' and ${within(sql`p.bill_date`)}
+    group by 1, 2`);
+  for (const r of bought) at(r.month, r.branch).assetsBought += paise(r.amount);
+  const sold = await rows<{ month: string; branch: string; amount: string }>(sql`
+    select ${monthOf(sql`on_day`)} as month, branch_id as branch, sum(amount)::text as amount from asset_sale
+    where shop_id = ${shop} and branch_id = any(${branches}) and undone_at is null and ${within(sql`on_day`)}
+    group by 1, 2`);
+  for (const r of sold) at(r.month, r.branch).assetsSold += paise(r.amount);
+
   for (const e of out.values()) {
     const { stock, letGo, cash, suppliers, advances } = e.losses;
     e.expenses.sort((a, b) => a.name.localeCompare(b.name));
     e.earned =
-      e.goods.knownSales - e.goods.cost - (stock + letGo + cash + suppliers + advances) -
+      e.goods.knownSales - e.goods.cost - (stock + letGo + cash + suppliers + advances) - e.used -
       e.expenses.reduce((n, x) => n + x.amount, 0n) - e.charges - e.staff + e.otherIncome;
   }
   return out;

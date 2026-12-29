@@ -6,7 +6,7 @@ import { requirePermission } from '../auth/guard.ts';
 import { adminWrite } from '../auth/shop-write.ts';
 import { withShop, type Tx } from '../db/client.ts';
 import { uniqueViolation } from '../db/constraints.ts';
-import { category, product, stockReason, unit } from '../db/schema.ts';
+import { asset, assetCategory, category, product, stockReason, unit } from '../db/schema.ts';
 import { AppError } from '../shared/errors.ts';
 import {
   categoryBody,
@@ -20,14 +20,14 @@ import {
 import { idResponse } from '../shared/schemas.ts';
 import { plainIssue } from '../plain-issue.ts';
 
-type Input = { name: string; allowsDecimals?: boolean; isLoss?: boolean };
+type Input = { name: string; allowsDecimals?: boolean; isLoss?: boolean; isUse?: boolean };
 type Entry = Input & { id: string; sortOrder: number };
 
 const kindParams = z.object({ kind: listKind });
 const entryParams = z.object({ kind: listKind, id: z.string() });
-const BODY = { categories: categoryBody, units: unitBody, reasons: reasonBody } as const;
-const WORD: Record<ListKind, string> = { categories: 'category', units: 'unit', reasons: 'reason' };
-const TABLE = { categories: category, units: unit, reasons: stockReason } as const;
+const BODY = { categories: categoryBody, units: unitBody, reasons: reasonBody, 'asset-categories': categoryBody } as const;
+const WORD: Record<ListKind, string> = { categories: 'category', units: 'unit', reasons: 'reason', 'asset-categories': 'asset category' };
+const TABLE = { categories: category, units: unit, reasons: stockReason, 'asset-categories': assetCategory } as const;
 
 // A malformed id cannot name an entry, so it gets the same NOT_FOUND as an unknown one.
 function entryId(raw: string): string {
@@ -55,15 +55,20 @@ function nameError(error: unknown): unknown {
   return uniqueViolation(error) === undefined ? error : new AppError('LIST_NAME_TAKEN');
 }
 
-function inUse(count: number, word: string): AppError {
+function inUse(count: number, kind: ListKind): AppError {
+  const [what, word] = kind === 'asset-categories' ? ['asset', 'category'] : ['product', WORD[kind]];
   return count === 1
-    ? new AppError('IN_USE', `1 product uses this ${word}. Change it first, then try again.`)
-    : new AppError('IN_USE', `${count} products use this ${word}. Change those products first, then try again.`);
+    ? new AppError('IN_USE', `1 ${what} uses this ${word}. Change it first, then try again.`)
+    : new AppError('IN_USE', `${count} ${what}s use this ${word}. Change those ${what}s first, then try again.`);
 }
 
 // Products that use the entry: a category by its category; a unit as its unit or its piece unit. Archived products hold neither.
 async function usesOf(tx: Tx, kind: ListKind, id: string): Promise<number> {
   if (kind === 'reasons') return 0;
+  if (kind === 'asset-categories') {
+    const [row] = await tx.select({ n: count() }).from(asset).where(eq(asset.categoryId, id));
+    return row.n;
+  }
   const [row] = await tx
     .select({ n: count() })
     .from(product)
@@ -77,6 +82,9 @@ async function lockEntries(tx: Tx, kind: ListKind, id?: string): Promise<Entry[]
   if (kind === 'categories') {
     return tx.select({ id: category.id, name: category.name, sortOrder: category.sortOrder }).from(category).where(where).orderBy(asc(category.id)).for('update');
   }
+  if (kind === 'asset-categories') {
+    return tx.select({ id: assetCategory.id, name: assetCategory.name, sortOrder: assetCategory.sortOrder }).from(assetCategory).where(where).orderBy(asc(assetCategory.id)).for('update');
+  }
   if (kind === 'units') {
     return tx
       .select({ id: unit.id, name: unit.name, sortOrder: unit.sortOrder, allowsDecimals: unit.allowsDecimals })
@@ -86,7 +94,7 @@ async function lockEntries(tx: Tx, kind: ListKind, id?: string): Promise<Entry[]
       .for('update');
   }
   return tx
-    .select({ id: stockReason.id, name: stockReason.name, sortOrder: stockReason.sortOrder, isLoss: stockReason.isLoss })
+    .select({ id: stockReason.id, name: stockReason.name, sortOrder: stockReason.sortOrder, isLoss: stockReason.isLoss, isUse: stockReason.isUse })
     .from(stockReason)
     .where(where)
     .orderBy(asc(stockReason.id))
@@ -100,6 +108,10 @@ async function insertEntry(tx: Tx, shopId: string, kind: ListKind, input: Input)
     const [row] = await tx.insert(category).values({ shopId, name: input.name, sortOrder }).returning({ id: category.id });
     return row.id;
   }
+  if (kind === 'asset-categories') {
+    const [row] = await tx.insert(assetCategory).values({ shopId, name: input.name, sortOrder }).returning({ id: assetCategory.id });
+    return row.id;
+  }
   if (kind === 'units') {
     const [row] = await tx
       .insert(unit)
@@ -109,15 +121,16 @@ async function insertEntry(tx: Tx, shopId: string, kind: ListKind, input: Input)
   }
   const [row] = await tx
     .insert(stockReason)
-    .values({ shopId, name: input.name, isLoss: input.isLoss ?? false, sortOrder })
+    .values({ shopId, name: input.name, isLoss: input.isLoss ?? false, isUse: input.isUse ?? false, sortOrder })
     .returning({ id: stockReason.id });
   return row.id;
 }
 
 async function updateEntry(tx: Tx, kind: ListKind, id: string, input: Input): Promise<void> {
   if (kind === 'categories') await tx.update(category).set({ name: input.name }).where(eq(category.id, id));
+  else if (kind === 'asset-categories') await tx.update(assetCategory).set({ name: input.name }).where(eq(assetCategory.id, id));
   else if (kind === 'units') await tx.update(unit).set({ name: input.name, allowsDecimals: input.allowsDecimals }).where(eq(unit.id, id));
-  else await tx.update(stockReason).set({ name: input.name, isLoss: input.isLoss }).where(eq(stockReason.id, id));
+  else await tx.update(stockReason).set({ name: input.name, isLoss: input.isLoss, isUse: input.isUse }).where(eq(stockReason.id, id));
 }
 
 // List order: sort order, then id, as GET /lists reads it.
@@ -135,7 +148,7 @@ export function listRoutes(app: App): void {
         .groupBy(unit.id, unit.name, unit.allowsDecimals, unit.sortOrder)
         .orderBy(asc(unit.sortOrder), asc(unit.id));
       const reasons = await tx
-        .select({ id: stockReason.id, name: stockReason.name, isLoss: stockReason.isLoss })
+        .select({ id: stockReason.id, name: stockReason.name, isLoss: stockReason.isLoss, isUse: stockReason.isUse })
         .from(stockReason)
         .orderBy(asc(stockReason.sortOrder), asc(stockReason.id));
       const used = await tx
@@ -144,7 +157,14 @@ export function listRoutes(app: App): void {
         .where(isNotNull(product.categoryId))
         .groupBy(product.categoryId);
       const counts = new Map(used.map((r) => [r.id, r.n]));
+      const assetCategories = await tx
+        .select({ id: assetCategory.id, name: assetCategory.name, assetCount: count(asset.id) })
+        .from(assetCategory)
+        .leftJoin(asset, eq(asset.categoryId, assetCategory.id))
+        .groupBy(assetCategory.id, assetCategory.name, assetCategory.sortOrder)
+        .orderBy(asc(assetCategory.sortOrder), asc(assetCategory.id));
       return {
+        assetCategories,
         categories: categories.map((c) => ({ ...c, productCount: counts.get(c.id) ?? 0 })),
         units,
         reasons,
@@ -189,11 +209,15 @@ export function listRoutes(app: App): void {
         if (current.name !== input.name) notes.push(`Renamed ${WORD[kind]} ${current.name} to ${input.name}.`);
         if (kind === 'units' && current.allowsDecimals !== input.allowsDecimals) {
           const uses = await usesOf(tx, kind, id);
-          if (uses > 0) throw inUse(uses, WORD[kind]);
+          if (uses > 0) throw inUse(uses, kind);
           notes.push(`Changed unit ${input.name}: ${input.allowsDecimals ? 'decimals allowed' : 'whole numbers only'}.`);
         }
-        if (kind === 'reasons' && current.isLoss !== input.isLoss) {
-          notes.push(`Changed reason ${input.name}: ${input.isLoss ? 'a loss' : 'not a loss'}.`);
+        if (kind === 'reasons') {
+          // Left out: as stored, but a loss is no use.
+          input.isUse ??= input.isLoss ? false : current.isUse;
+          if (current.isLoss !== input.isLoss || current.isUse !== input.isUse) {
+            notes.push(`Changed reason ${input.name}: ${input.isLoss ? 'a loss' : input.isUse ? 'used in the shop' : 'not counted'}.`);
+          }
         }
         if (notes.length === 0) return;
         try {
@@ -225,7 +249,7 @@ export function listRoutes(app: App): void {
         for (const [i, id] of ids.entries()) {
           await tx.update(TABLE[kind]).set({ sortOrder: i + 1 }).where(eq(TABLE[kind].id, id));
         }
-        await logActivity(tx, { shopId, actor: user.id, type: 'list', notes: `Changed the order of the ${kind}.` });
+        await logActivity(tx, { shopId, actor: user.id, type: 'list', notes: `Changed the order of the ${kind.replace('-', ' ')}.` });
       });
       return reply.code(204).send();
     },
@@ -245,7 +269,7 @@ export function listRoutes(app: App): void {
         throw new AppError('VALIDATION', 'Keep at least one unit. Add another before you delete this one.');
       }
       const uses = await usesOf(tx, kind, id);
-      if (uses > 0) throw inUse(uses, WORD[kind]);
+      if (uses > 0) throw inUse(uses, kind);
       await tx.delete(TABLE[kind]).where(and(eq(TABLE[kind].shopId, shopId), eq(TABLE[kind].id, id)));
       await logActivity(tx, { shopId, actor: user.id, type: 'list', notes: `Removed ${WORD[kind]} ${current.name}.` });
     });

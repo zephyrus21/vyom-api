@@ -1,4 +1,4 @@
-// The GST set for the accountant: one month, one GSTIN, eleven sheets. Bills and their returns belong to the GSTIN
+// The GST set for the accountant: one month, one GSTIN, twelve sheets. Bills and their returns belong to the GSTIN
 // printed on the bill. Purchases and expenses carry no copy of one, so they follow the branch's present GSTIN.
 import { sql } from 'drizzle-orm';
 import type { Tx } from '../db/client.ts';
@@ -6,6 +6,8 @@ import { divideRound, formatQty, parseQty } from '../shared/decimal.ts';
 import { AppError } from '../shared/errors.ts';
 import { stateText } from '../shared/gst-states.ts';
 import { purchaseTotals } from '../shared/purchases.ts';
+import { assetNo } from '../shared/asset-rules.ts';
+import { hasPermission } from '../shared/permissions.ts';
 import type { Cell } from '../shared/report-schemas.ts';
 import { addUp, col, money, paiseOf, uuids, type Ask, type Report, type Table } from './index.ts';
 
@@ -229,15 +231,18 @@ const yesNo = (yes: boolean) => (yes ? 'Yes' : 'No');
 async function purchases(tx: Tx, a: Ask) {
   const { rows } = await tx.execute<{
     id: string; supplier: string; gstin: string; state: string; number: string; billNo: string; billState: string; billDate: string;
-    charged: boolean; pricesWithGst: boolean; discount: string; price: string | null; qty: string; rate: string;
+    charged: boolean; pricesWithGst: boolean; discount: string; price: string | null; qty: string; rate: string; asset: boolean;
   }>(sql`
     select p.id, s.name as supplier, s.gstin, s.state_code as state, p.number, p.bill_no as "billNo", p.bill_state as "billState",
       p.bill_date::text as "billDate", not p.cost_with_gst as charged, p.prices_with_gst as "pricesWithGst", p.discount::text as discount,
-      l.price::text as price, l.qty::text as qty, l.gst_rate::text as rate
+      l.price::text as price, l.qty::text as qty, l.gst_rate::text as rate, p.kind = 'assets' as asset
     from purchase p
     join supplier s on s.shop_id = p.shop_id and s.id = p.supplier_id
-    join purchase_line l on l.shop_id = p.shop_id and l.purchase_id = p.id and not l.removed
-    where p.shop_id = ${a.shopId}::uuid and p.branch_id in ${ofGstin(a)} and p.kind = 'purchase' and p.state = 'live' and ${inMonth(a, sql`p.bill_date`)}
+    join (
+      select shop_id, purchase_id, line_no, price, qty, gst_rate from purchase_line where not removed
+      union all select shop_id, purchase_id, line_no, price, how_many, gst_rate from purchase_asset
+    ) l on l.shop_id = p.shop_id and l.purchase_id = p.id
+    where p.shop_id = ${a.shopId}::uuid and p.branch_id in ${ofGstin(a)} and p.kind <> 'made' and p.state = 'live' and ${inMonth(a, sql`p.bill_date`)}
     order by p.bill_date, p.number, l.line_no`);
   return byKey(rows, (r) => r.id).flatMap((lines) => {
     const p = lines[0]!;
@@ -257,7 +262,7 @@ async function purchases(tx: Tx, a: Ask) {
           priced.length < g.length && 'Price missing',
           p.state === '' && priced.length > 0 && 'Supplier state missing',
         ].filter(Boolean).join(', ');
-        return { doc: p.id, head: [p.supplier, p.gstin, p.number, p.billNo, p.billDate, yesNo(p.charged), g[0]!.rate] as Cell[], tax, marks };
+        return { doc: p.id, head: [p.supplier, p.gstin, p.number, p.billNo, p.billDate, yesNo(p.charged), g[0]!.rate, p.asset ? 'Asset' : ''] as Cell[], tax, marks };
       });
   });
 }
@@ -317,6 +322,22 @@ async function expenses(tx: Tx, a: Ask) {
     }`,
   };
   return { table, taxable, gst, count: figured.length };
+}
+
+// Sales that stand, into a branch of this GSTIN. The accountant decides what GST they carry.
+async function assetsSold(tx: Tx, a: Ask): Promise<Table> {
+  const { rows } = await tx.execute<{ day: string; no: number; name: string; buyer: string; amount: string }>(sql`
+    select s.on_day::text as day, x.no, x.name, s.buyer, s.amount::text as amount
+    from asset_sale s join asset x on x.shop_id = s.shop_id and x.id = s.asset_id
+    where s.shop_id = ${a.shopId}::uuid and s.branch_id in ${ofGstin(a)} and s.undone_at is null and ${inMonth(a, sql`s.on_day`)}
+    order by s.on_day, x.no`);
+  const named = hasPermission(a.access, 'assets.view');
+  return {
+    name: 'Assets sold',
+    columns: [col('date', 'Date', 'date'), col('number', 'Asset'), col('name', 'Name'), col('buyer', 'Buyer'), col('amount', 'Amount', 'money')],
+    rows: rows.map((r) => [r.day, assetNo(r.no), named ? r.name : '', r.buyer, r.amount]),
+    total: ['Total', null, null, null, money(addUp(rows, (r) => paiseOf(r.amount)))],
+  };
 }
 
 /** The GSTINs of these branches: those they have now and those printed on their bills. */
@@ -386,7 +407,7 @@ async function make(tx: Tx, asked: Ask) {
     boughtTable(
       'Purchases',
       [col('supplier', 'Supplier'), col('gstin', 'GSTIN'), col('number', 'Purchase'), col('billNo', 'Bill number'), col('date', 'Bill date', 'date'),
-        col('claimed', 'Branch charged GST then'), col('rate', 'Rate %', 'percent')],
+        col('claimed', 'Branch charged GST then'), col('rate', 'Rate %', 'percent'), col('asset', 'Asset')],
       bought,
       "CGST and SGST, or IGST, follow from the supplier's state today. Transport and other charges are not in these figures. Cancelled purchases are left out.",
     ),
@@ -398,6 +419,7 @@ async function make(tx: Tx, asked: Ask) {
       'What the goods were worth, also where the supplier gives less or replaces them. Undone returns are left out.',
     ),
     spent.table,
+    await assetsSold(tx, a),
   ];
   if (hidden) {
     for (const t of tables) t.note = ['Not complete: this GSTIN also has branches that you can\'t see.', t.note].filter(Boolean).join(' ');

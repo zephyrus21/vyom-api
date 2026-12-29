@@ -1,6 +1,8 @@
-// Everything adds up. Random records through the routes for two branches without GST over fourteen months; after every
+// Everything adds up. Random records through the routes for two branches without GST over fourteen months, using up,
+// putting back and counting included, and assets bought, paid in parts, corrected, cancelled, repaired and sold; after every
 // 100 steps what the shop really earned, over all months, must be what the shop has more than before. That side is
-// worked out here from the stored rows alone, in fractions of a paisa, never through src/profit.ts.
+// worked out here from the stored rows alone, in fractions of a paisa, never through src/profit.ts. What assets cost and
+// brought in is set apart on that side: they are in neither figure.
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -96,10 +98,12 @@ const random = async (text: string) => {
 
 type Product = Item & { pack: boolean; unknown: boolean };
 const products: Product[] = [];
+const owns: Product[] = []; // for own use: bought and used, never sold
 const suppliers: string[] = [];
 const people: string[] = [];
 let lossReason = '';
 let plainReason = '';
+let useReason = '';
 let bank = '';
 const customers = [['9800000001', 'Asha'], ['9800000002', 'Bilal'], ['9800000003', 'Chitra']] as const;
 
@@ -211,7 +215,7 @@ const terms = (lines: { price: string | null; qty: string }[]) => {
 };
 
 async function buy(): Promise<void> {
-  const chosen = [...new Set(Array.from({ length: int(1, 3) }, () => pick(products.filter((p) => !p.unknown))))];
+  const chosen = [...new Set(Array.from({ length: int(1, 3) }, () => pick([...products, ...owns].filter((p) => !p.unknown))))];
   const lines = chosen.map(boughtLine);
   await post('purchase', '/purchases', { kind: 'purchase', supplierId: pick(suppliers), billNo: '', billState: 'none', billDate: daysAgo(int(0, 40)), pricesWithGst: false, lines: lines.map((l) => ({ ...l, gstRate: '0' })), ...terms(lines), note: '' });
 }
@@ -231,7 +235,7 @@ async function correctPurchase(): Promise<void> {
     gstRate: l.gstRate,
     price: l.price === null ? (chance(0.7) ? rupees(40, 140) : null) : chance(0.4) ? rupees(4, 140) : l.price,
   }));
-  if (chance(0.15)) lines.push({ ...boughtLine(pick(products.filter((x) => !x.unknown))), gstRate: '0' });
+  if (chance(0.15)) lines.push({ ...boughtLine(pick([...products, ...owns].filter((x) => !x.unknown))), gstRate: '0' });
   if (lines.length > 1 && chance(0.1)) lines = lines.slice(1);
   const total = chance(0.5) ? terms(lines as { price: string | null; qty: string }[]) : { charges: p.charges, typedTotal: p.typedTotal, typedAnyway: true };
   await put('purchase change', `/purchases/${p.id}`, { kind: 'purchase', version: p.version, supplierId: p.supplierId, billNo: '', billState: 'none', billDate: chance(0.1) ? daysAgo(int(0, 40)) : p.billDate, pricesWithGst: false, lines, ...total, note: '' }, p.branch);
@@ -306,13 +310,131 @@ async function stockOut(isLoss: boolean): Promise<void> {
   await post(isLoss ? 'loss' : 'taken out', '/stock/out', { variantId: p.variant, qty: String(int(1, inPieces ? 6 : 2)), inPieces, reasonId: isLoss ? lossReason : plainReason, isLoss, notes: '' });
 }
 
-async function stockIn(p = pick(products), branch = pick(branches)): Promise<void> {
+async function stockIn(p = pick([...products, ...owns]), branch = pick(branches)): Promise<void> {
   await post('stock in', '/stock/in', { variantId: p.variant, qty: String(int(1, 8)), inPieces: false, expiryDate: null, source: '', notes: '' }, branch);
 }
 
 async function clearShortage(): Promise<void> {
   const s = await random(`select s.variant_id, s.branch_id as branch, short_qty::text as packs, short_loose::text as loose from stock s join variant v on v.id = s.variant_id join product p on p.id = v.product_id join branch b on b.id = s.branch_id where short_qty > 0 or short_loose > 0 order by p.name, b.name`);
   if (s) await post('count corrected', '/stock/shortage/clear', { variantId: s.variant_id, notes: '', seen: { packs: s.packs, loose: s.loose } }, s.branch);
+}
+
+// ─── Using up ──────────────────────────────────────────────────────────────
+
+// What is for own use by its own route; goods for sale by a reason that is a use.
+async function use(): Promise<void> {
+  const own = chance(0.7);
+  const p = pick(own ? owns : products);
+  const inPieces = p.pack && chance(0.5);
+  const body = { variantId: p.variant, qty: String(int(1, inPieces ? 8 : 3)), inPieces, notes: '' };
+  if (own) await post('used', '/consumables/use', body);
+  else await post('used from goods for sale', '/stock/out', { ...body, reasonId: useReason, isLoss: false });
+}
+
+const USED = `select id, branch_id as branch, left_of::text as left from (
+  select m.id, m.branch_id, m.created_at, m.qty - coalesce((select sum(g.qty) from stock_movement g where g.gives_back = m.id), 0) as left_of
+  from stock_movement m where m.type = 'used') x where left_of > 0 order by created_at desc limit 20`;
+
+async function putBack(): Promise<void> {
+  const u = await random(USED);
+  if (!u) return;
+  const whole = signedQty(u.left) / 1000n;
+  await post('put back', `/stock/uses/${u.id}/put-back`, { qty: String(chance(0.5) || whole < 1n ? whole : BigInt(int(1, Number(whole)))), notes: '' }, u.branch);
+}
+
+async function stocktake(): Promise<void> {
+  const branch = pick(branches);
+  const list = await get('/consumables/count', branch);
+  // Now and then one is typed far too high, and counted again: the same day, or some days later.
+  const typo = chance(0.3) && (list!.items as Body[]).length > 0 ? pick(list!.items as Body[]) : null;
+  if (typo) {
+    const real = { packs: typo.packs, loose: typo.loose };
+    const high = { packs: String(Number(typo.packs) + 40), loose: typo.loose };
+    const of = [typo.variantId, branch];
+    const byCount = async (type: string) => (await one('select count(*)::int as n from stock_movement where variant_id = $1 and branch_id = $2 and type = $3 and by_count', [...of, type]))!.n as number;
+    const found = await byCount('count');
+    await post('stock counted', '/consumables/count', { lines: [{ variantId: typo.variantId, seen: real, found: high }] }, branch);
+    // All of it went into putting uses back.
+    if ((await byCount('count')) === found) return;
+    const later = chance(0.5);
+    if (later) {
+      await q("update stock_movement set created_at = created_at - interval '2 days' where variant_id = $1 and branch_id = $2 and type = 'count' and by_count", of);
+      await q("update stock set counted_at = counted_at - interval '2 days' where variant_id = $1 and branch_id = $2", of);
+    }
+    const takenBack = await byCount('out');
+    const item = ((await get('/consumables/count', branch))!.items as Body[]).find((i) => i.variantId === typo.variantId)!;
+    await post('stock counted', '/consumables/count', { lines: [{ variantId: typo.variantId, seen: { packs: item.packs, loose: item.loose }, found: real }] }, branch);
+    expect((await byCount('out')) > takenBack, `step ${step}: taken back ${later ? 'days later' : 'the same day'}`).toBe(!later);
+    const what = later ? 'found counted lower on a later day' : 'found corrected the same day';
+    done[what] = (done[what] ?? 0) + 1;
+    return;
+  }
+  const lines = (list!.items as Body[]).filter(() => chance(0.6)).map((i) => {
+    const seen = { packs: i.packs, loose: i.loose };
+    return { variantId: i.variantId, seen, found: { packs: String(Math.max(0, Number(i.packs) + int(-3, 3))), loose: i.pieceName && chance(0.5) ? String(int(0, 11)) : i.loose } };
+  });
+  if (lines.length > 0) await post('stock counted', '/consumables/count', { lines }, branch);
+}
+
+// ─── Assets ────────────────────────────────────────────────────────────────
+
+const LIVE_ASSETS = `select p.id, p.branch_id as branch, p.version, p.supplier_id as "supplierId", p.bill_date::text as "billDate"
+  from purchase p where p.state = 'live' and p.kind = 'assets' order by p.created_at desc limit 12`;
+
+async function buyAsset(): Promise<void> {
+  const assets = Array.from({ length: int(1, 2) }, () => ({ name: pick(['Fridge', 'Phone', 'Chair']), howMany: int(1, 2), price: rupees(100, 900), gstRate: pick(['0', '5', '18']) }));
+  const total = assets.reduce((n, a) => n + signed(a.price) * BigInt(a.howMany), 0n);
+  const amount = formatMoney(chance(0.5) ? total : BigInt(int(1, Number(total))));
+  const paid = chance(0.4);
+  await post(paid ? 'asset bought and paid' : 'asset bought', '/assets/buy', { supplierId: pick(suppliers), billNo: '', billState: 'none', billDate: daysAgo(int(0, 40)), assets, ...(paid && { pay: { ...money(amount), amount } }) });
+}
+
+async function payAsset(): Promise<void> {
+  const p = await random(LIVE_ASSETS);
+  if (!p) return;
+  const amount = rupees(10, 300);
+  await post('asset part payment', `/suppliers/${p.supplierId}/payments`, { picks: [p.id], note: '', amount, ...money(amount), anyway: true }, p.branch);
+}
+
+async function correctAsset(): Promise<void> {
+  const p = await random(LIVE_ASSETS);
+  if (!p) return;
+  const lines = (await q('select line_no, price::text as price, gst_rate::text as "gstRate" from purchase_asset where purchase_id = $1 order by line_no', [p.id]))
+    .map((l) => ({ lineNo: l.line_no, price: chance(0.6) ? rupees(50, 900) : l.price, gstRate: l.gstRate }));
+  await put('asset purchase change', `/assets/purchases/${p.id}`, { version: p.version, billNo: '', billState: 'none', billDate: chance(0.1) ? daysAgo(int(0, 40)) : p.billDate, lines }, p.branch);
+}
+
+async function cancelAsset(): Promise<void> {
+  const p = await random(LIVE_ASSETS);
+  if (p) await post('asset purchase cancel', `/assets/purchases/${p.id}/cancel`, { version: p.version, reason: 'Wrong' }, p.branch);
+}
+
+// A repair, service or contract, paid, waiting or with no cost yet; or one that is away comes back.
+async function repair(): Promise<void> {
+  if (chance(0.25)) {
+    const j = await random(`select j.id, a.branch_id as branch from asset_job j join asset a on a.id = j.asset_id where j.kind = 'repair' and j.back_on is null order by j.created_at`);
+    if (j) answer('asset back', await k.owner.patch(`/assets/jobs/${j.id}`, { requestKey: randomUUID(), backOn: today() }, k.at(j.branch)));
+    return;
+  }
+  const a = await random(`select id, branch_id as branch from asset where state <> 'gone' order by no desc limit 12`);
+  if (!a) return;
+  const amount = rupees(1, 400);
+  const expense = { requestKey: randomUUID(), categoryId: pick(categories), costDate: daysAgo(int(0, 30)), amount, pay: chance(0.75) ? money(amount) : null };
+  const kind = pick(['repair', 'repair', 'service', 'contract']);
+  await post('asset repair', `/assets/${a.id}/jobs`, { kind, sentOn: today(), ...(chance(0.6) && { backOn: today() }), ...(chance(0.8) && { expense }) }, a.branch);
+}
+
+async function sellAsset(): Promise<void> {
+  const a = await random(`select id, branch_id as branch, version from asset where state not in ('gone', 'person') order by no desc limit 12`);
+  if (!a) return;
+  const way = pick(['cash', 'cash', 'upi']);
+  const lastCountAt = (await get('/cashbook/here', a.branch))!.lastCountAt;
+  await post('asset sold', `/assets/${a.id}/sell`, { version: a.version, onDay: today(), amount: rupees(10, 500), way, lastCountAt, ...(way === 'cash' && { cash: pick(['now', 'before']) }) }, a.branch);
+}
+
+async function undoAssetSale(): Promise<void> {
+  const s = await random('select id, branch_id as branch from asset_sale where undone_at is null order by created_at desc limit 8');
+  if (s) await post('asset sale undone', `/assets/sales/${s.id}/undo`, { reason: 'No', cashBack: pick(['now', 'wrong']) }, s.branch);
 }
 
 // ─── The cash book ─────────────────────────────────────────────────────────
@@ -457,7 +579,8 @@ async function letAdvanceGo(): Promise<void> {
 const OPS: [weight: number, run: () => Promise<void>][] = [
   [26, sale], [7, giveBack], [5, exchange], [5, cancel], [7, udhaar],
   [9, buy], [6, correctPurchase], [2, cancelPurchase], [8, returnToSupplier], [10, replacement], [2, undoSupplierReturn], [3, paySupplier],
-  [3, () => stockOut(true)], [2, () => stockOut(false)], [2, stockIn], [2, clearShortage],
+  [3, () => stockOut(true)], [2, () => stockOut(false)], [2, stockIn], [2, clearShortage], [7, use], [4, putBack], [3, stocktake],
+  [4, buyAsset], [2, payAsset], [3, correctAsset], [2, cancelAsset], [4, repair], [3, sellAsset], [2, undoAssetSale],
   [3, count], [2, bankCheck], [6, byHand], [5, expense], [5, decide], [2, takeCash],
   [8, mark], [6, payslip], [2, undoPayslip], [4, difference], [4, payStaff], [2, letAdvanceGo],
 ];
@@ -502,12 +625,12 @@ async function worth() {
 
   // Stock taken out for other reasons left the shop without being a loss.
   const out = await q(`select d.value::text as value, d.size::text as size, sum(u.qty)::text as qty from delivery_use u
-    join stock_movement m on m.id = u.movement_id and not m.is_loss join delivery d on d.id = u.delivery_id group by d.id, u.movement_id`);
+    join stock_movement m on m.id = u.movement_id and not m.is_loss and m.type not in ('used', 'used_back') join delivery d on d.id = u.delivery_id group by d.id, u.movement_id`);
   let takenOut = 0n;
   for (const u of out) if (u.value !== null) takenOut += frac(parseMoney(u.value), signedQty(u.qty), signedQty(u.size));
   exact += takenOut;
 
-  // Goods with no price of their own, sold or lost, that the earnings take off at the figure saved: nothing left the
+  // Goods with no price of their own, sold, lost or used, that the earnings take off at the figure saved: nothing left the
   // shop's worth. Net, so what moved from a line to a loss counts at the loss's figure.
   const figures = await q(`
     select l.cost::text as figure, case when l.in_pieces or l.pack_size is null then 1 else l.pack_size end::text as per, sum(u.qty)::text as qty
@@ -515,9 +638,11 @@ async function worth() {
     left join delivery d on d.id = u.delivery_id where d.value is null and l.cost is not null and u.movement_id is null group by l.bill_id, l.line_no, l.cost, l.in_pieces, l.pack_size
     union all
     select m.loss_each::text, coalesce(v.pack, 1)::text, sum(u.qty)::text
-    from delivery_use u join stock_movement m on m.id = u.movement_id and m.is_loss
+    from delivery_use u join stock_movement m on m.id = u.movement_id and (m.is_loss or m.type in ('used', 'used_back'))
     join (select v.id, p.pack_size as pack from variant v join product p on p.id = v.product_id) v on v.id = m.variant_id
-    left join delivery d on d.id = u.delivery_id where d.value is null group by m.id, v.pack`);
+    left join delivery d on d.id = u.delivery_id
+    -- A delivery of size 0: its purchase was cancelled after the goods came back, so it has no price.
+    where (d.value is null or d.size = 0) and m.loss_each is not null group by m.id, v.pack`);
   let atFigure = 0n;
   for (const f of figures) if (signedQty(f.qty) !== 0n) atFigure += frac(parseMoney(f.figure), signedQty(f.qty), signedQty(f.per));
 
@@ -546,10 +671,21 @@ async function worth() {
     return n;
   };
 
+  // Assets are in neither figure: what is owed or was paid for them, and what selling them brought, are set apart.
+  const assetsBought = await sum(`select sum(e.amount) from supplier_entry e join purchase p on p.id = e.purchase_id where e.kind = 'purchase' and p.kind = 'assets'`);
+  const assetsSold = await sum(`select sum(amount) from cash_line where kind in ('asset_sold', 'asset_sold_undone')`);
+  // A drawer's first count is its opening figure, the shop's own money. Where a sale's cash was already in it (the sale
+  // written before that count, or afterwards as from before it, with no other count between), an "already counted" line
+  // of that sale or of its undo met no difference: it is asset money too, and is set apart with the rest.
+  const inOpening = await sum(`select sum(c.amount) from cash_line c join cash_line s on s.asset_sale_id = c.asset_sale_id and s.kind = 'asset_sold'
+    where c.kind = 'already_counted'
+      and (select count(*) from cash_count n where n.branch_id = s.branch_id and n.created_at < s.created_at)
+        = (exists (select 1 from cash_line v where v.covers = s.id))::int`);
+
   const whole =
-    money - own + customersOwe - openCustomers - (owedSuppliers - openSuppliers) - owedStaff + advances - openStaff + waitingTaken - unknownSales - atFigure / ONE + notFinal;
+    assetsBought - assetsSold - inOpening + money - own + customersOwe - openCustomers - (owedSuppliers - openSuppliers) - owedStaff + advances - openStaff + waitingTaken - unknownSales - atFigure / ONE + notFinal;
   // atFigure has its fraction: put back what the whole paise dropped.
-  return { exact: (last: number) => spreadToCome(last).then((s) => exact + (whole + s) * ONE - (atFigure % ONE)) };
+  return { assetsBought, assetsSold, exact: (last: number) => spreadToCome(last).then((s) => exact + (whole + s) * ONE - (atFigure % ONE)) };
 }
 
 const monthNo = (m: string) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7)) - 1;
@@ -571,6 +707,8 @@ async function check(): Promise<void> {
   const last = FIRST + Math.ceil((lastMonth() - FIRST + 1) / 12) * 12 - 1;
   const has = await worth();
   const total = await everything();
+  // Named beside it, the same as what the suppliers' accounts and the cash book hold.
+  expect([total.assetsBought, total.assetsSold], `seed ${SEED}, step ${step}: assets bought and sold`).toEqual([has.assetsBought, has.assetsSold]);
   const diff = total.earned * ONE - (await has.exact(last));
   const size = diff < 0n ? -diff : diff;
   if (size > worst) worst = size;
@@ -592,7 +730,12 @@ async function seed(): Promise<void> {
   await add('Rod', { price: '45', variant: { costPrice: '33.33' } });
   await add('Box', { price: '140', piecePrice: '12.50', packSize: '12', pieceUnitId: k.pcs, unitId: k.box, variant: { costPrice: '100' } }, true);
   await add('Odd', { price: '75' }, false, true);
-  for (const p of products) for (const branch of branches) await stockIn(p, branch);
+  const own = async (name: string, o: Body, pack = false) => {
+    owns.push({ ...(await k.item(name, { price: '0', stock: null, ownUse: true, ...o })), price: '0', pack, unknown: false });
+  };
+  await own('Roll', { variant: { costPrice: '21.37' } });
+  await own('Pins', { packSize: '12', pieceUnitId: k.pcs, unitId: k.box, variant: { costPrice: '35' } }, true);
+  for (const p of [...products, ...owns]) for (const branch of branches) await stockIn(p, branch);
   for (const name of ['North', 'South']) {
     suppliers.push((await post('supplier', '/suppliers', { name, contact: '', phone: '', gstin: '', stateCode: '', address: '', daysToPay: null, note: '' }))!.id);
   }
@@ -604,15 +747,39 @@ async function seed(): Promise<void> {
   for (const [n, branch] of branches.entries()) clerks.set(branch, await k.staff(`clerk${n}`, ['expense.create'], [branch]));
   categories = (await q('select id from expense_category where shop_id = $1 order by name limit 3', [k.shop.shopId])).map((r) => r.id);
   const reasons = await q('select id from stock_reason where shop_id = $1 order by name', [k.shop.shopId]);
-  [lossReason, plainReason] = [reasons[0]!.id, reasons[1]!.id];
+  const kind = async (where: string) => (await one(`select id from stock_reason where shop_id = $1 and ${where} order by name limit 1`, [k.shop.shopId]))!.id as string;
+  [lossReason, plainReason, useReason] = [reasons[0]!.id, await kind('not is_loss and not is_use'), await kind('is_use')];
   bank = (await q('select upi_account_id as id from branch where id = $1', [k.shop.branchId]))[0]!.id;
   for (const [phone, name] of customers) await k.customerRow(phone, name);
+  await soldIntoTheOpening();
+}
+
+// Before any drawer has been counted, which chance seldom meets: a sale, the first count, a sale written as from before
+// it, and the undo of the first one as money that was entered wrong.
+async function soldIntoTheOpening(): Promise<void> {
+  const branch = branches[0]!;
+  await post('asset bought', '/assets/buy', { supplierId: suppliers[0], billNo: '', billState: 'none', billDate: today(), assets: [{ name: 'Desk', howMany: 2, price: '500', gstRate: '0' }] }, branch);
+  const [first, second] = await q('select id, version from asset order by no');
+  const body = { onDay: today(), way: 'cash' };
+  const made = await post('asset sold before the first count', `/assets/${first!.id}/sell`, { ...body, version: first!.version, amount: '300', lastCountAt: null }, branch);
+  await check();
+  await post('count', '/cashbook/counts', { counted: '1000', note: '', openedAt: new Date().toISOString() }, branch);
+  await check();
+  const { lastCountAt } = (await get('/cashbook/here', branch))!;
+  await post('asset sold as from before the first count', `/assets/${second!.id}/sell`, { ...body, version: second!.version, amount: '200', lastCountAt, cash: 'before' }, branch);
+  await check();
+  await post('first count sale undone', `/assets/sales/${made!.saleId}/undo`, { reason: 'No', cashBack: 'wrong' }, branch);
+  await check();
+  const [covers] = await q("select count(*)::int as n from cash_line where kind = 'already_counted' and asset_sale_id is not null");
+  expect(covers!.n, 'both ways left their "already counted" line').toBe(2);
 }
 
 const EACH = [
   'bill', 'return', 'exchange', 'cancel', 'udhaar payment', 'write-off', 'reversal', 'purchase', 'purchase change', 'purchase cancel', 'supplier return',
   'replacement arrived', 'replacement given up', 'supplier return undone', 'supplier payment', 'supplier payment undone', 'loss', 'taken out', 'count corrected',
-  'count', 'bank difference', 'other money in', 'owner or loan money', 'line undone', 'move', 'expense', 'expense waiting', 'cash taken', 'expense cancelled',
+  'used', 'used from goods for sale', 'put back', 'stock counted', 'found corrected the same day', 'found counted lower on a later day', 'count', 'bank difference', 'other money in', 'owner or loan money', 'line undone', 'move', 'expense', 'expense waiting', 'cash taken', 'expense cancelled',
+  'asset bought', 'asset bought and paid', 'asset part payment', 'asset purchase change', 'asset purchase cancel', 'asset repair', 'asset back', 'asset sold', 'asset sale undone',
+  'asset sold before the first count', 'asset sold as from before the first count', 'first count sale undone',
   'spread changed', 'payslip', 'payslip undone', 'difference into advance', 'staff pay', 'staff advance', 'staff back', 'staff payment undone', 'advance let go', 'let go undone',
 ];
 const missing = () => EACH.filter((name) => !done[name]);
@@ -621,11 +788,11 @@ export function addsUp(seedNo: number): void {
   SEED = seedNo;
   rng = mulberry32(SEED);
   describe('random trading, buying, spending and paying', () => {
-    it(`adds up (seed ${SEED}, ${STEPS} steps)`, { timeout: 240_000 }, async () => {
+    it(`adds up (seed ${SEED}, ${STEPS} steps)`, { timeout: 420_000 }, async () => {
       await seed();
       await check();
       // Longer where a kind of step hasn't come up yet, on the last day.
-      for (step = 1; step <= STEPS || (missing().length > 0 && step <= 2 * STEPS); step++) {
+      for (step = 1; step <= STEPS || (missing().length > 0 && step <= 3 * STEPS); step++) {
         vi.setSystemTime(START + Math.floor((Math.min(step, STEPS) * DAYS) / STEPS) * 86_400_000 + step * 1000);
         let r = rng() * WEIGHT;
         await OPS.find((o) => (r -= o[0]) < 0)![1]();
@@ -634,11 +801,14 @@ export function addsUp(seedNo: number): void {
         if (step % EVERY === 0) await check();
       }
       await check();
-      expect(missing(), 'these never happened').toEqual([]);
       console.log({ seed: SEED, steps: step - 1, done, refusals, worstPaise: Number(worst / (ONE / 1000n)) / 1000 });
+      expect(missing(), 'these never happened').toEqual([]);
 
       // The months add up to the whole, the branches to the shop.
       const all = await everything();
+      // Something was used, and counts both put back and found.
+      expect(all.used > 0n).toBe(true);
+      expect(await q("select distinct type from stock_movement where by_count and type <> 'used' order by 1")).toHaveLength(3);
       const each = await Promise.all(branches.map((b) => everything([b])));
       expect(addEarned(each)).toEqual(all);
       const year: Earned[] = [];

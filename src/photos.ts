@@ -4,7 +4,9 @@ import { logActivity } from './audit.ts';
 import type { Tx } from './db/client.ts';
 import { product, productPhoto } from './db/schema.ts';
 import { imageType } from './image-type.ts';
+import { need } from './own-use.ts';
 import { AppError } from './shared/errors.ts';
+import type { Actor } from './shared/staff-rules.ts';
 
 // This module is the only place that reads or writes product_photo. The product route only calls it.
 export const PHOTO_MAX_BYTES = 102_400;
@@ -36,20 +38,21 @@ export async function getPhoto(tx: Tx, productId: string): Promise<Photo | undef
 }
 
 // Locks the product row, so an upload and an archive cannot both finish: the one that runs second sees the other's result.
-// Returns the product's name for the activity log.
-export async function lockLiveProduct(tx: Tx, productId: string): Promise<string> {
+// Refused without the edit right of the product's use. Returns what the activity log needs.
+async function lockLiveProduct(tx: Tx, actor: Actor, productId: string): Promise<{ name: string; type: 'product' | 'consumable' }> {
   const [current] = await tx
-    .select({ name: product.name, archivedAt: product.archivedAt })
+    .select({ name: product.name, ownUse: product.ownUse, archivedAt: product.archivedAt })
     .from(product)
     .where(eq(product.id, productId))
     .for('update');
   if (!current || current.archivedAt !== null) throw new AppError('NOT_FOUND');
-  return current.name;
+  need(actor, current.ownUse, 'edit');
+  return { name: current.name, type: current.ownUse ? 'consumable' : 'product' };
 }
 
 // Writes the photo and logs it, unless the same bytes are already stored. The product's version does not change.
-export async function putPhoto(tx: Tx, shopId: string, actor: string, productId: string, photo: Photo): Promise<void> {
-  const name = await lockLiveProduct(tx, productId);
+export async function putPhoto(tx: Tx, shopId: string, actor: Actor, productId: string, photo: Photo): Promise<void> {
+  const { name, type } = await lockLiveProduct(tx, actor, productId);
   const before = await getPhoto(tx, productId);
   if (before?.bytes.equals(photo.bytes)) return;
   await tx
@@ -60,15 +63,15 @@ export async function putPhoto(tx: Tx, shopId: string, actor: string, productId:
       set: { bytes: photo.bytes, type: photo.type, version: photo.version },
     });
   const notes = before ? `Replaced the photo of ${name}.` : `Added a photo to ${name}.`;
-  await logActivity(tx, { shopId, actor, type: 'product', notes });
+  await logActivity(tx, { shopId, actor: actor.id, type, notes });
 }
 
 // The photo DELETE route: logs a removal only when there was a photo to remove.
-export async function removePhoto(tx: Tx, shopId: string, actor: string, productId: string): Promise<void> {
-  const name = await lockLiveProduct(tx, productId);
+export async function removePhoto(tx: Tx, shopId: string, actor: Actor, productId: string): Promise<void> {
+  const { name, type } = await lockLiveProduct(tx, actor, productId);
   if ((await getPhoto(tx, productId)) === undefined) return;
   await deletePhoto(tx, productId);
-  await logActivity(tx, { shopId, actor, type: 'product', notes: `Removed the photo of ${name}.` });
+  await logActivity(tx, { shopId, actor: actor.id, type, notes: `Removed the photo of ${name}.` });
 }
 
 // Used when a product is archived: the caller has locked the product and writes its own log entry.
