@@ -41,6 +41,7 @@ Every variable is read once at start-up by `src/config.ts`. A missing or invalid
 | `AUTH_POOL_MAX` | no | Connections the auth pool (`vyom_auth`) may open per process. Defaults to `10`. |
 | `PLATFORM_POOL_MAX` | no | Connections the platform pool (`vyom_platform`) may open per process. Defaults to `5`. |
 | `SHOP_POOL_MAX` | no | How many of the shop pool's connections one shop may hold at once. Defaults to `5`, and must be below `APP_POOL_MAX`. A call past that waits up to 5 seconds, then answers `BUSY`. |
+| `ANTHROPIC_API_KEY` | no | Turns on Vyom AI. A key from the [Claude Console](https://platform.claude.com). Without it, everything else works and Vyom AI says that it isn't set up. |
 
 The database URLs must not carry `options`, `lock_timeout`, `statement_timeout` or `idle_in_transaction_session_timeout` parameters: the pools set those time limits, and a URL parameter would replace them. The migration URL is exempt.
 
@@ -272,6 +273,21 @@ Then, the Owner:
 
 Not covered: yearly depreciation, interest and EMI plans, recipes or raw materials, requests for supplies, and bringing in assets from a file.
 
+### Updating to Vyom AI
+
+Vyom AI is an assistant inside Vyom that answers questions about the shop, using Claude by Anthropic. Its migration is `0027`, which follows `0026`.
+
+1. Make an API key in the [Claude Console](https://platform.claude.com) and add it to `.env` in `vyom-api` as `ANTHROPIC_API_KEY=...`. Set a monthly spend limit there as well.
+2. Follow "Updating an installation" above: stop, back up, run `pnpm db:migrate`, start the new API, then build and start the new UI.
+
+**Who may use it.** The Owner, and people with exactly the ready-made Admin rights, get **Use Vyom AI** with the update. For anyone else, tick it in Settings, Logins and roles. It shows a person only what their other rights show them.
+
+**What leaves the shop.** The question, the earlier messages of that chat, the shop's name and branches, and the figures looked up for the answer go to Anthropic, including names of products, customers and staff. Phone numbers, addresses, birthdays and anniversaries are taken out of what is looked up, and so are Indian mobile numbers written into names and notes. A landline in a note, and whatever a person types into the chat, are sent as they are.
+
+**What it costs.** Every question is billed to the key. The model is Claude Sonnet 5.6 ($2 per million tokens read, $10 per million written); it is one line, `MODEL`, in `src/ai.ts`. A person may ask 30 questions a day, by the shop's date (`AI_DAILY` in `src/shared/ai-schemas.ts`). One that Claude couldn't answer at all doesn't count.
+
+It only reads: it can't make a bill or change anything. Chats are kept until the person deletes them, and only that person can open them. If Claude's safety check stops a question, another Claude model is tried (`fallbacks` in `src/ai.ts`).
+
 ## Shop settings and limits
 
 `GET /shop/settings` reads a shop's settings, and `PATCH /shop/settings` changes them. It needs `loyalty.settings` for the loyalty settings and `store.settings` for all others. The start values below are those of "Any shop". Other starter lists differ in the three switches and in the warning days (`expiringSoonDays`).
@@ -407,7 +423,7 @@ Deploy the API before the UI. Keep each API release compatible with the UI relea
 ## Layout
 
 - `src/app.ts`: builds the Fastify app, with the security hooks, error mapping and route registration.
-- `src/routes/`: one module per area (`auth`, `me`, `shop`, `settings`, `lists`, `branches`, `staff`, `products`, `stock`, `import`, `billing`, `bills`, `returns`, `customers`, `cashbook`, `expenses`, `platform`, `public`).
+- `src/routes/`: one module per area (`auth`, `me`, `shop`, `settings`, `lists`, `branches`, `staff`, `products`, `stock`, `import`, `billing`, `bills`, `returns`, `customers`, `cashbook`, `expenses`, `ai`, `platform`, `public`).
 - `src/auth/`: the session guard, login and password handling, and the rate limits.
 - `src/db/`: the connection pools, `withShop`, `withPlatform`, `asAuth`, and the schema.
 - `src/shared/`: validation schemas, permissions and error codes. Code both the API and the UI need lives here.

@@ -53,6 +53,7 @@ describe("catalogue", () => {
   it("shows the keys of the features built so far in the Settings grid, and no others", () => {
     expect(new Set(AVAILABLE_PERMISSIONS)).toEqual(
       new Set<PermissionKey>([
+        "ai.use",
         "store.settings", "store.status", "store.lists", "staff.manage", "activity.view",
         "stock.view", "stock.in", "stock.out", "stock.expiry",
         "items.create", "items.edit", "items.delete", "items.cost",

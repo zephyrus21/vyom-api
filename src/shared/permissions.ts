@@ -1,5 +1,7 @@
 /** Every permission key. The API's requirePermission guard enforces them on each route. */
 export type PermissionKey =
+  // Vyom AI
+  | "ai.use"
   // Dashboard
   | "dashboard.view"
   | "dashboard.profit"
@@ -112,6 +114,12 @@ export interface PermissionGroup {
 
 /** Everything an Owner can hand out, grouped the way the Settings grid shows it. */
 export const PERMISSION_CATALOG: PermissionGroup[] = [
+  {
+    title: "Vyom AI",
+    perms: [
+      { key: "ai.use", label: "Use Vyom AI", hint: "Ask the assistant; it sees only what this person may see" },
+    ],
+  },
   {
     title: "Dashboard",
     perms: [
@@ -276,6 +284,7 @@ export const isPermissionKey = (value: unknown): value is PermissionKey =>
 
 /** Keys whose feature exists so far. The rest stay in the catalogue for later stages. */
 export const AVAILABLE_PERMISSIONS: PermissionKey[] = [
+  "ai.use",
   "store.settings",
   "store.status",
   "store.lists",

@@ -9,7 +9,7 @@ import { sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ASSET_CATEGORIES, EXPENSE_CATEGORIES, STARTER_LISTS, STARTER_REASONS } from '../src/shared/starter-lists.ts';
-import { ROLE_PRESETS, type PermissionKey } from '../src/shared/permissions.ts';
+import { ALL_PERMISSIONS, ROLE_PRESETS, type PermissionKey } from '../src/shared/permissions.ts';
 import { billTotals } from '../src/shared/bill-math.ts';
 import { formatMoney, formatSignedMoney, parseMoney, parseQty } from '../src/shared/decimal.ts';
 import { todayIn } from '../src/shared/stock-rules.ts';
@@ -827,9 +827,9 @@ describe('staff on a database with data from before it', () => {
 
     const after = await all();
     // Of the tables new since then, only the asset categories start with rows: the starter list of 0026.
-    const assets = ['asset', 'asset_counter', 'asset_step', 'asset_file', 'purchase_asset', 'asset_job', 'asset_sale'];
-    expect(Object.keys(after).filter((t) => !(t in before)).sort()).toEqual([...STAFF_TABLES, ...assets, 'asset_category'].sort());
-    for (const table of [...STAFF_TABLES, ...assets]) expect(after[table], table).toEqual([]);
+    const later = ['asset', 'asset_counter', 'asset_step', 'asset_file', 'purchase_asset', 'asset_job', 'asset_sale', 'ai_chat', 'ai_message', 'ai_usage'];
+    expect(Object.keys(after).filter((t) => !(t in before)).sort()).toEqual([...STAFF_TABLES, ...later, 'asset_category'].sort());
+    for (const table of [...STAFF_TABLES, ...later]) expect(after[table], table).toEqual([]);
     const added: Record<string, Record<string, unknown>> = { shop_settings: { staff_see_own: true }, cash_line: { staff_payment_id: null }, app_user: { dashboard: null } };
     for (const [table, rows] of Object.entries(before)) {
       expect(after[table], table).toHaveLength(rows.length);
@@ -991,5 +991,34 @@ describe('for own use on a database with data from before it', () => {
     }
     const forced = await query(DB, "select relname from pg_class where relname in ('product', 'stock_reason', 'stock_movement') and relrowsecurity and relforcerowsecurity");
     expect(forced).toHaveLength(3);
+  });
+});
+
+describe('the right to use Vyom AI on a database with staff from before it', () => {
+  const DB = `${BASE}_ai`;
+
+  it('goes to who has exactly the ready-made Admin rights, and to nobody else', async () => {
+    await createDb(DB);
+    await migrateDb(DB, folderWith(TAGS.slice(0, 27))); // 0000 to 0026
+    await addShops(DB);
+    const admin = ROLE_PRESETS.Admin.filter((key) => key !== 'ai.use');
+    const staff: Record<string, PermissionKey[]> = {
+      admin,
+      reversed: [...admin].reverse(),
+      less: admin.slice(1),
+      more: [...admin, ALL_PERMISSIONS.find((key) => !ROLE_PRESETS.Admin.includes(key))!],
+      manager: ROLE_PRESETS.Manager,
+      nothing: [],
+    };
+    for (const [name, perms] of Object.entries(staff)) {
+      await query(DB, `insert into auth_user (name, email) values ('${name}', '${name}@example.test')`);
+      await query(DB, `insert into app_user (shop_id, auth_user_id, user_id, name, role, perms) select s.id, u.id, '${name}', '${name}', 'Staff', '{${perms.join(',')}}' from shop s, auth_user u where s.slug = 'alpha' and u.email = '${name}@example.test'`);
+    }
+    await migrateDb(DB, DRIZZLE);
+
+    const after = await query(DB, 'select user_id, perms from app_user');
+    expect(Object.fromEntries(after.map((r) => [r.user_id, r.perms]))).toEqual({ ...staff, admin: [...staff.admin!, 'ai.use'], reversed: [...staff.reversed!, 'ai.use'] });
+    const forced = await query(DB, "select relname from pg_class where relname in ('app_user', 'ai_chat', 'ai_message', 'ai_usage') and relrowsecurity and relforcerowsecurity");
+    expect(forced).toHaveLength(4);
   });
 });

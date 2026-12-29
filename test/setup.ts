@@ -22,6 +22,8 @@ Object.assign(process.env, {
   PROXY_SECRET: 'test-proxy-secret-0123456789abcdef',
   BETTER_AUTH_SECRET: 'test-better-auth-secret-0123456789abcdef',
   NODE_ENV: 'test',
+  // A key in the shell must never be used by a test: it costs money and sends data out.
+  ANTHROPIC_API_KEY: '',
 });
 
 // Local compose superuser: only used here to drop and recreate the test database.

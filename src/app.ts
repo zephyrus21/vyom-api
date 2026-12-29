@@ -23,6 +23,7 @@ import { accountLimit } from './auth/account-limit.ts';
 import { loginIpLimit } from './auth/login.ts';
 import { UNSET, guard } from './auth/guard.ts';
 import { config } from './config.ts';
+import { aiRoutes } from './routes/ai.ts';
 import { activityRoutes } from './routes/activity.ts';
 import { assetRoutes } from './routes/assets.ts';
 import { attendanceRoutes } from './routes/attendance.ts';
@@ -297,6 +298,7 @@ export async function buildApp(
   attendanceRoutes(app);
   activityRoutes(app);
   reportRoutes(app);
+  aiRoutes(app);
   publicRoutes(app);
   platformRoutes(app, limit, ipLimit);
 

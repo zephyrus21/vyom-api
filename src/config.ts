@@ -15,6 +15,7 @@ const schema = z.object({
   AUTH_POOL_MAX: poolSize(10),
   PLATFORM_POOL_MAX: poolSize(5),
   SHOP_POOL_MAX: poolSize(5),
+  ANTHROPIC_API_KEY: z.string().trim().optional(), // without it, Vyom AI is off
 });
 
 type Config = z.infer<typeof schema>;

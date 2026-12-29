@@ -3,6 +3,7 @@ import { Writable } from 'node:stream';
 import type { RouteOptions } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp, type App } from '../src/app.ts';
+import { config } from '../src/config.ts';
 import { closeDb, withPlatform, withShop } from '../src/db/client.ts';
 import { activityLog, branch } from '../src/db/schema.ts';
 import { parseMoney } from '../src/shared/decimal.ts';
@@ -22,7 +23,7 @@ import {
 
 // Shop A's people act on the routes. Shop B is the victim: every id and every value below is its own.
 type Run = 'owner' | 'manager';
-type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return' | 'expense' | 'expenseCategory' | 'account' | 'cashLine' | 'bankCheck' | 'supplier' | 'purchase' | 'supplierPayment' | 'supplierReturn' | 'person' | 'payslip' | 'paySettled' | 'staffPayment' | 'letGo' | 'asset' | 'assetCategory' | 'assetJob' | 'assetSale' | 'use';
+type Victim = 'branch' | 'owner' | 'staff' | 'product' | 'variant' | 'batch' | 'list' | 'unit' | 'reason' | 'customer' | 'entry' | 'bill' | 'billNumber' | 'return' | 'expense' | 'expenseCategory' | 'account' | 'cashLine' | 'bankCheck' | 'supplier' | 'purchase' | 'supplierPayment' | 'supplierReturn' | 'person' | 'payslip' | 'paySettled' | 'staffPayment' | 'letGo' | 'asset' | 'assetCategory' | 'assetJob' | 'assetSale' | 'use' | 'chat';
 
 type Case = {
   route: string;
@@ -43,6 +44,7 @@ const BOTH: Run[] = ['owner', 'manager'];
 const NAMES_NO_RECORD = ['POST /lists/:kind', 'GET /cashbook/counts/:no', 'POST /cashbook/counts/:no/note'];
 const OWNER_ONLY: Run[] = ['owner'];
 const MANAGER_PERMISSIONS: PermissionKey[] = [
+  'ai.use',
   'consumables.view',
   'consumables.issue',
   'consumables.adjust',
@@ -232,6 +234,11 @@ const CASES: Case[] = [
   { route: 'GET /reports/:key', label: 'B branch', runs: BOTH, victim: 'branch', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/reports/sales-bills?branch=${id}`) },
   { route: 'GET /reports/:key/file', runs: BOTH, status: 200, send: (c) => c.get('/reports/sales-bills/file') },
   { route: 'GET /reports/:key/file', label: 'B branch', runs: BOTH, victim: 'branch', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/reports/sales-bills/file?branch=${id}`) },
+  { route: 'GET /ai/chats', runs: BOTH, status: 200, send: (c) => c.get('/ai/chats') },
+  { route: 'GET /ai/chats/:id', label: 'B chat', runs: BOTH, victim: 'chat', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.get(`/ai/chats/${id}`) },
+  { route: 'DELETE /ai/chats/:id', label: 'B chat', runs: BOTH, victim: 'chat', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.del(`/ai/chats/${id}`) },
+  // Refused before anything is asked of Claude. test/ai.test.ts has the answers.
+  { route: 'POST /ai/ask', label: 'B chat', runs: BOTH, victim: 'chat', status: 404, code: 'NOT_FOUND', send: (c, _run, id) => c.post('/ai/ask', { chatId: id, question: 'x' }, { 'x-branch-id': aBranchId }) },
   { route: 'GET /activity', runs: BOTH, status: 200, send: (c) => c.get('/activity') },
   { route: 'GET /activity', label: 'B person', runs: BOTH, status: 200, send: (c) => c.get(`/activity?person=${victimIds.staff}`) },
   { route: 'GET /activity', label: 'B branch', runs: BOTH, victim: 'branch', status: 403, code: 'BRANCH_NOT_ALLOWED', send: (c, _run, id) => c.get(`/activity?branch=${id}`) },
@@ -1436,8 +1443,15 @@ beforeAll(async () => {
   [victimIds.assetJob, victimIds.assetSale] = [victimJob as string, victimSale as string];
   const [{ id: ownAsset }] = await asSuperuser("insert into asset (shop_id, branch_id, no, name) values ($1, $2, 900, 'Own crate') returning id", [a.shopId, aBranchId]);
   aAssetId = ownAsset as string;
+  const [{ id: victimChat }] = await asSuperuser("insert into ai_chat (shop_id, user_id, title) select shop_id, id, 'Victim chat title' from app_user where shop_id = $1 and role = 'Owner' returning id", [b.shopId]);
+  await asSuperuser("insert into ai_message (shop_id, chat_id, role, text) values ($1, $2, 'user', 'Victim question')", [b.shopId, victimChat]);
+  victimIds.chat = victimChat as string;
+  config.ANTHROPIC_API_KEY = 'never-used'; // else the question is refused before its chat is looked at
   before = await snapshotVictim(b.shopId);
   victimTokens = [
+    ['chat id', victimChat as string],
+    ['chat title', 'Victim chat title'],
+    ['chat question', 'Victim question'],
     ['bank account id', victimAccount as string],
     ['cash line id', victimLine as string],
     ['cash line note', 'Victim deposit'],
@@ -1515,6 +1529,7 @@ afterAll(async () => {
 
 // Every route that declares branch: true. Each case sends a branch the caller is not assigned to, as a staff member of branch 1.
 const BRANCH_CASES: Record<string, (client: Client, id: string) => Promise<Reply>> = {
+  'POST /ai/ask': (client, id) => client.post('/ai/ask', { chatId: null, question: 'x' }, { 'x-branch-id': id }),
   'POST /branch/status': (client, id) => client.post('/branch/status', { isOpen: false }, { 'x-branch-id': id }),
   'GET /attendance/day': (client, id) => client.get('/attendance/day', { 'x-branch-id': id }),
   'PUT /attendance/day': (client, id) => client.put('/attendance/day', attendanceFor(randomUUID()), { 'x-branch-id': id }),

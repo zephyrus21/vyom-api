@@ -1263,6 +1263,7 @@ const CALLED_ROUTES = [
 ];
 // Routes with no product or stock behind them. Each is listed by its exact "METHOD /path", under the reason for its group.
 const EXEMPT_ROUTES: { why: string; routes: string[] }[] = [
+  { why: "Vyom AI: it reads through the routes tested here, as the person asking; ai.test.ts checks that no cost reaches it", routes: ['GET /ai/chats', 'GET /ai/chats/:id', 'DELETE /ai/chats/:id', 'POST /ai/ask'] },
   {
     why: 'branches',
     routes: ['GET /branches', 'POST /branches', 'PATCH /branches/:id', 'POST /branches/:id/archive'],

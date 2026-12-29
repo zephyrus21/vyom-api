@@ -190,6 +190,13 @@
       "when": 1798450803069,
       "tag": "0026_asset_register",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1798536404609,
+      "tag": "0027_vyom_ai",
+      "breakpoints": true
     }
   ]
 }

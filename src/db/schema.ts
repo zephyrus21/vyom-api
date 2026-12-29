@@ -2022,3 +2022,53 @@ export const assetFile = pgTable(
     check('asset_file_type_check', sql`${t.type} in ('image/png', 'image/jpeg', 'image/webp', 'application/pdf')`),
   ],
 );
+
+// ─── Vyom AI ────────────────────────────────────────────────────────────────
+// A chat belongs to the login that began it, and goes with it. Nobody else is shown it.
+export const aiChat = pgTable(
+  'ai_chat',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    userId: uuid('user_id').notNull(),
+    title: text('title').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique('ai_chat_shop_id_id_key').on(t.shopId, t.id),
+    index('ai_chat_user_idx').on(t.shopId, t.userId, t.updatedAt),
+    foreignKey({ columns: [t.shopId, t.userId], foreignColumns: [appUser.shopId, appUser.id] }).onDelete('cascade'),
+  ],
+);
+
+export const aiMessage = pgTable(
+  'ai_message',
+  {
+    id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(), // their order
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    chatId: uuid('chat_id').notNull(),
+    role: text('role').notNull().$type<'user' | 'assistant'>(),
+    text: text('text').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    index('ai_message_chat_idx').on(t.shopId, t.chatId, t.id),
+    foreignKey({ columns: [t.shopId, t.chatId], foreignColumns: [aiChat.shopId, aiChat.id] }).onDelete('cascade'),
+    check('ai_message_role_check', sql`${t.role} in ('user', 'assistant')`),
+  ],
+);
+
+// Questions asked on a day. Its own table, so that deleting chats gives none back.
+export const aiUsage = pgTable(
+  'ai_usage',
+  {
+    shopId: uuid('shop_id').notNull().references(() => shop.id),
+    userId: uuid('user_id').notNull(),
+    day: date('day', { mode: 'string' }).notNull(),
+    count: integer('count').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.shopId, t.userId, t.day] }),
+    foreignKey({ columns: [t.shopId, t.userId], foreignColumns: [appUser.shopId, appUser.id] }).onDelete('cascade'),
+  ],
+);
