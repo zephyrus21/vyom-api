@@ -364,8 +364,18 @@ export function customerRoutes(app: App): void {
       const [r] = (await tx.execute(sql`select * from (${customerStats(shopId)}) s where id = ${id}::uuid`)).rows;
       if (!r) throw new AppError('NOT_FOUND');
       const loyalty = await loyaltyOf(tx, shopId);
+      const today = await shopToday(tx, shopId);
+      // Counted as `spend` is: a return comes off the month of its bill.
+      const { rows: months } = await tx.execute<{ month: string; spent: string }>(sql`
+        select to_char(m, 'YYYY-MM') as month, coalesce(sum(b.total - coalesce(x.value, 0)), 0.00)::text as spent
+        from generate_series(date_trunc('month', ${today}::timestamp) - interval '11 months', ${today}::timestamp, interval '1 month') m
+        left join bill b on b.shop_id = ${shopId}::uuid and b.customer_id = ${id}::uuid and b.cancelled_at is null
+          and b.bill_date >= m::date and b.bill_date < (m + interval '1 month')::date
+        left join lateral (select sum(r.goods) as value from bill_return r where r.shop_id = b.shop_id and r.bill_id = b.id) x on true
+        group by m order by m`);
       return {
         ...listRow(r, loyalty.enabled, await offersTo(tx, loyalty, shopId, [r])),
+        months,
         gstin: r.gstin as string,
         stateCode: r.state_code as string,
         address: r.address as string,

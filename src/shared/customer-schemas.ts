@@ -110,6 +110,7 @@ export const customerResponse = listRow.extend({
   note: z.string(),
   creditLimit: z.string().nullable(),
   version: z.int(),
+  months: z.array(z.object({ month: z.string(), spent: z.string() })), // the last 12, this one last
 });
 export const owingResponse = z.object({
   total: z.int(),

@@ -147,16 +147,20 @@ async function days(tx: Tx, a: Asked): Promise<DashboardResponse<'days'>> {
   const length = (end - start) / DAY + 1;
   const unit = length > 92 ? 'month' : length > 31 ? 'week' : 'day';
   const sold = await goodsProfit(tx, a.shopId, a.history, a.period, 'day');
-  const items: { from: string; to: string; sales: bigint }[] = [];
+  const was = periodBefore(a.period, a.compare);
+  const soldBefore = await goodsProfit(tx, a.shopId, a.history, was, 'day');
+  const items: { from: string; to: string; sales: bigint; before: bigint | null }[] = [];
   for (let time = start; time <= end; time += DAY) {
     const day = dayAt(time);
     const starts = items.length === 0 || (unit === 'day' || (unit === 'week' ? (time - start) % (7 * DAY) === 0 : day.endsWith('-01')));
-    if (starts) items.push({ from: day, to: day, sales: 0n });
+    if (starts) items.push({ from: day, to: day, sales: 0n, before: null });
     const bucket = items.at(-1)!;
     bucket.to = day;
     bucket.sales += sold.get(day)?.sales ?? 0n;
+    const then = dayAt(Date.parse(was.from) + time - start);
+    if (then <= was.to) bucket.before = (bucket.before ?? 0n) + (soldBefore.get(then)?.sales ?? 0n);
   }
-  return { unit, items: items.map((i) => ({ ...i, sales: signed(i.sales) })) };
+  return { unit, items: items.map((i) => ({ ...i, sales: signed(i.sales), before: i.before === null ? null : signed(i.before) })) };
 }
 
 // The profit beside a name. With no cost known there is none to show, which is not a profit of 0 or of all of it.

@@ -139,6 +139,43 @@ describe('sales', () => {
     expect((await card('figures', '?from=2026-12-22&to=2026-12-28')).before).toBeNull();
   });
 
+  it('puts the days before beside each day, and none where the month before is shorter', async () => {
+    const tea = await k.item('Tea', { stock: '100', variant: { costPrice: '60' } });
+    for (const [day, qty] of [['2026-05-05', '6'], ['2026-10-27', '2'], ['2026-11-10', '5'], ['2026-11-28', '4'], ['2026-12-25', '1'], ['2026-12-28', '3']] as const) {
+      at(day);
+      await k.make([k.line(tea, { qty })]);
+    }
+    const before = (d: Body) => d.items.map((i: Body) => i.before);
+    expect(before(await card('days', '?from=2026-12-26&to=2026-12-28'))).toEqual(['0.00', '0.00', '100.00']); // 23 to 25 December
+    const month = before(await card('days', `${DECEMBER}&compare=month`));
+    expect(month).toHaveLength(28);
+    expect(month.at(-1)).toBe('400.00');
+    expect(before(await card('days', '?from=2026-03-01&to=2026-03-31&compare=month')).slice(-4)).toEqual(['0.00', null, null, null]);
+    const weeks = await card('days', '?from=2026-11-27&to=2026-12-28'); // 32 days, so by week, against 26 October to 26 November
+    expect(before(weeks)).toEqual(['200.00', '0.00', '500.00', '0.00', '0.00']);
+    const months = await card('days', '?from=2026-09-01&to=2026-12-28'); // against 5 May to 31 August
+    expect(before(months)).toEqual(['600.00', '0.00', '0.00', '0.00']);
+  });
+
+  it("gives a customer's spending for the last 12 months, less what came back, adding up to their spending", async () => {
+    const tea = await k.item('Tea', { variant: { costPrice: '60' } });
+    const sell = (day: string, qty: string) => (at(day), k.make([k.line(tea, { qty })], { customer: k.person() }));
+    await sell('2026-01-31', '1');
+    const bill = await sell('2026-10-05', '3');
+    const wrong = await sell('2026-11-05', '5');
+    ok(await k.owner.post(`/bills/${wrong.id}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'give_back', method: 'cash', seenGiveBack: '500.00' }, k.at()));
+    at('2026-12-28');
+    const form = await exchangeForm(k, bill.id, [[1, '1']], []);
+    await post(`/bills/${bill.id}/returns`, { lines: form.back.lines, reason: '', outsideRules: false, give: 'money', method: 'cash', seen: { value: '100.00', lowered: '0.00', give: '100.00', returns: 0 } });
+    await k.make([k.line(tea)], { customer: k.person('9876543211', 'Ravi') });
+    const [{ id }] = (await q("select id from customer where phone = '9876543210'")) as [{ id: string }];
+    const c = ok(await k.owner.get(`/customers/${id}`));
+    expect(c.months).toHaveLength(12);
+    expect(c.months[0]).toEqual({ month: '2026-01', spent: '100.00' });
+    expect(c.months.slice(-3)).toEqual([{ month: '2026-10', spent: '200.00' }, { month: '2026-11', spent: '0.00' }, { month: '2026-12', spent: '0.00' }]);
+    expect(c.spend).toBe('300.00');
+  });
+
   it('groups by week over 31 days and by month over 92', async () => {
     const d = (from: string) => card('days', `?from=${from}&to=2026-12-28`);
     expect(await d('2026-11-28')).toMatchObject({ unit: 'day' });
@@ -182,7 +219,7 @@ describe('an empty shop', () => {
     expect(got.figures.profit).toEqual({ profit: '0.00', knownSales: '0.00', cost: '0.00', unknownSales: '0.00', notFinal: '0.00' });
     expect(got.earned).toMatchObject({ month: '2026-12', earned: '0.00', open: { monthOver: false, unpaidPeople: 0 } });
     expect(got.attention).toEqual({ lines: [] });
-    expect(got.days.items).toEqual([{ from: '2026-12-28', to: '2026-12-28', sales: '0.00' }]);
+    expect(got.days.items).toEqual([{ from: '2026-12-28', to: '2026-12-28', sales: '0.00', before: '0.00' }]);
     expect([got.best.items, got.categories.items, got.bills.items]).toEqual([[], [], []]);
     expect(got.money).toEqual({ drawers: [{ branchId: k.shop.branchId, branchName: 'Main', balance: null }], banks: expect.any(Array) });
     expect(got.udhaar).toEqual({ customers: 0, owed: '0.00' });

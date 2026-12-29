@@ -93,7 +93,7 @@ export const dashboardResponses = {
       }),
     ),
   }),
-  days: z.object({ unit: z.enum(["day", "week", "month"]), items: z.array(z.object({ from: z.string(), to: z.string(), sales: z.string() })) }),
+  days: z.object({ unit: z.enum(["day", "week", "month"]), items: z.array(z.object({ from: z.string(), to: z.string(), sales: z.string(), before: z.string().nullable() })) }), // before: of the same days of the period before; null where that has none
   best: z.object({
     items: z.array(
       z.object({
