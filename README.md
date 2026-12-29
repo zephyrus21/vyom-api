@@ -399,6 +399,8 @@ Use `-it` so the password is typed with echo off. Without a terminal, pipe the p
 
 Deploy the API before the UI. Keep each API release compatible with the UI release before it, so the UI can be rolled out after the API without a break.
 
+Production runs on Cloud Run and Neon. The steps are in `deploy/README.md`.
+
 ## How requests reach the API
 
 - Every call needs `x-proxy-secret` set to `PROXY_SECRET`. `GET /health` is the only exception.
