@@ -549,6 +549,9 @@ describe('what needs doing, by name', () => {
     const ramesh = list.find((c) => c.name === 'Ramesh')!;
     expect(await owing()).toEqual({ customerId: ramesh.id, name: 'Ramesh', amount: ramesh.balance, days: ramesh.days });
     expect(ramesh).toMatchObject({ balance: '500.00', days: 48 });
+    // Without a name the phone number says who it is.
+    await q("update customer set name = '' where id = $1", [ramesh.id]);
+    expect((await owing()).name).toBe('9876500003');
     const blind = await k.staff('blind', without('customers.view'));
     expect(await card('attention', TODAY, blind)).not.toHaveProperty('owing');
   });

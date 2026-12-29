@@ -169,7 +169,7 @@ async function attention(tx: Tx, a: Asked): Promise<DashboardResponse<'attention
   if (!may('customers.view')) return { lines };
   await planWholeShop(tx);
   const [most] = (await owingNow(tx, a.shopId)).filter((c) => c.days >= 30).sort(byAmount);
-  return { lines, owing: most ? { customerId: most.id, name: most.name, amount: formatMoney(most.balance), days: most.days } : null };
+  return { lines, owing: most ? { customerId: most.id, name: most.name || most.phone, amount: formatMoney(most.balance), days: most.days } : null };
 }
 
 // Over 31 days by week (seven days from the first), over 92 by calendar month.
