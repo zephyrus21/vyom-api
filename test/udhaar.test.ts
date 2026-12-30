@@ -340,6 +340,24 @@ describe('the account and who owes', () => {
     expect((await owner.get(`/customers/${id}/entries?before=${randomUUID()}`)).statusCode).toBe(400);
   });
 
+  it('says what was paid back this month, by anyone, less the payments undone', async () => {
+    const paidBack = async () => body(await owner.get('/customers/owing?sort=amount&offset=0'), 200).paidBack;
+    expect(await paidBack()).toBe('0.00');
+    await opening('1000.00');
+    const other = await customer('9876500009', 'Bina');
+    await opening('500.00', '2026-01-05', other);
+    await pay('300.00');
+    // Bina owes nothing any more, and still paid.
+    await pay('500.00', other);
+    const wrong = (await pay('50.00')).id as string;
+    expect(await paidBack()).toBe('850.00');
+    body(await reverse(wrong), 200);
+    expect(await paidBack()).toBe('800.00');
+    // One of an earlier month does not count.
+    await asSuperuser("update customer_entry set on_date = (date_trunc('month', on_date) - interval '1 day')::date where type = 'payment' and amount = -300");
+    expect(await paidBack()).toBe('500.00');
+  });
+
   it('lists who owes with the total, by amount or by the age of the oldest open debt, as accountOf has it', async () => {
     const ravi = await customer('9000000001', 'Ravi');
     const mina = await customer('9000000002', 'Mina');

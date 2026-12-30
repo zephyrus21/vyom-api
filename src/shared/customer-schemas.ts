@@ -115,6 +115,7 @@ export const customerResponse = listRow.extend({
 export const owingResponse = z.object({
   total: z.int(),
   owed: z.string(),
+  paidBack: z.string(), // by all customers since the first of this month, less the payments undone
   items: z.array(z.object({ id: z.uuid(), name: z.string(), phone: z.string(), balance: z.string(), since: z.string(), days: z.int() })),
 });
 export const entriesResponse = z.object({

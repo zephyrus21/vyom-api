@@ -345,9 +345,16 @@ export function customerRoutes(app: App): void {
       return withShop(shopId, async (tx) => {
         const owing = await owingNow(tx, shopId);
         owing.sort(req.query.sort === 'amount' ? byAmount : (a, b) => a.since.localeCompare(b.since) || byAmount(a, b));
+        const month = `${(await shopToday(tx, shopId)).slice(0, 7)}-01`;
+        // A payment is below zero, and what undoes it above: their sum is what was not paid.
+        const [paid] = (await tx.execute(sql`
+          select coalesce(-sum(e.amount), 0.00)::text as amount from customer_entry e
+          left join customer_entry p on p.shop_id = e.shop_id and p.customer_id = e.customer_id and p.id = e.reverses
+          where e.shop_id = ${shopId}::uuid and coalesce(p.type, e.type) = 'payment' and coalesce(p.on_date, e.on_date) >= ${month}::date`)).rows;
         return {
           total: owing.length,
           owed: formatMoney(owing.reduce((s, o) => s + o.balance, 0n)),
+          paidBack: formatMoney(parseMoney(paid!.amount as string)),
           items: owing.slice(req.query.offset, req.query.offset + PAGE).map((o) => ({ ...o, balance: formatMoney(o.balance) })),
         };
       });
