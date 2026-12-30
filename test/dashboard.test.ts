@@ -41,7 +41,7 @@ describe('rights and limits', () => {
 
     const bare = await k.staff('bare', ['dashboard.view']);
     for (const name of ['earned', 'bills', 'money', 'udhaar', 'dues', 'attendance']) refused(await bare.get(`/dashboard/${name}${TODAY}`), 'FORBIDDEN');
-    for (const name of ['figures', 'attention', 'days', 'best', 'categories']) await card(name, TODAY, bare);
+    for (const name of ['figures', 'attention', 'days', 'paid', 'best', 'categories']) await card(name, TODAY, bare);
     for (const [i, right] of (['dashboard.profit', 'salary.view', 'expense.view'] as const).entries()) {
       const c = await k.staff(`earn${i}`, without(right));
       refused(await c.get(`/dashboard/earned${TODAY}`), 'FORBIDDEN');
@@ -103,6 +103,24 @@ describe('sales', () => {
     const figures = await card('figures', '?from=2026-12-26&to=2026-12-28');
     expect(figures).toMatchObject({ sales: '500.00', bills: 2, items: '5' });
     expect(figures.profit).toMatchObject({ profit: '200.00', knownSales: '500.00', cost: '300.00', unknownSales: '0.00' });
+  });
+
+  it('splits the bills by how they were paid, as the report does, with a cancelled bill and other days out', async () => {
+    const tea = await k.item('Tea');
+    at('2026-12-26');
+    await k.make([k.line(tea)]);
+    at('2026-12-28');
+    await k.make([k.line(tea, { qty: '3' })], { customer: k.person(), pay: { udhaar: '100', upi: '150', cash: '50' } });
+    await k.make([k.line(tea)]);
+    const wrong = await k.make([k.line(tea)]);
+    ok(await k.owner.post(`/bills/${wrong.id}/cancel`, { requestKey: randomUUID(), reason: 'x', money: 'give_back', method: 'cash', seenGiveBack: '100.00' }, k.at()));
+
+    const paid = await card('paid', TODAY);
+    expect(paid).toEqual({ bills: 2, ways: [{ method: 'cash', amount: '150.00' }, { method: 'upi', amount: '150.00' }, { method: 'udhaar', amount: '100.00' }] });
+    const report = ok(await k.owner.get(`/reports/sales-payment${TODAY}`)).tables[0].rows as [string, number, string][];
+    expect(report.map((r) => r[2])).toEqual(paid.ways.map((w: Body) => w.amount));
+    const other = await k.secondBranch();
+    expect(await card('paid', `${TODAY}&branch=${other}`)).toEqual({ bills: 0, ways: [] });
   });
 
   it('leaves the GST charged out of the sales', async () => {
@@ -221,6 +239,7 @@ describe('an empty shop', () => {
     expect(got.attention).toEqual({ lines: [], owing: null });
     expect(got.days.items).toEqual([{ from: '2026-12-28', to: '2026-12-28', sales: '0.00', before: '0.00' }]);
     expect([got.best.items, got.categories.items, got.bills.items]).toEqual([[], [], []]);
+    expect(got.paid).toEqual({ bills: 0, ways: [] });
     expect(got.money).toEqual({ drawers: [{ branchId: k.shop.branchId, branchName: 'Main', balance: null }], banks: expect.any(Array) });
     expect(got.udhaar).toEqual({ customers: 0, owed: '0.00' });
     expect(got.dues).toEqual({ suppliers: 0, owed: '0.00', overdue: '0.00', final: true });

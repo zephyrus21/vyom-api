@@ -11,6 +11,7 @@ import { searchBills } from './routes/bills.ts';
 import { byAmount, customerStats, owingNow } from './routes/customers.ts';
 import { planWholeShop, summaryOf } from './routes/products.ts';
 import type { ShopSession } from './auth/guard.ts';
+import { billMethod } from './shared/bill-schemas.ts';
 import type { Card, DashboardResponse } from './shared/dashboard-schemas.ts';
 import { formatMoney, formatSignedMoney, parseMoney } from './shared/decimal.ts';
 import { hasPermission } from './shared/permissions.ts';
@@ -40,12 +41,17 @@ async function branchNames(tx: Tx, a: Asked): Promise<{ branchId: string; branch
   return rows;
 }
 
-async function soldIn(tx: Tx, a: Asked, p: Period) {
-  const goods = (await goodsProfit(tx, a.shopId, a.history, p, 'all')).get('all');
+async function billsIn(tx: Tx, a: Asked, p: Period): Promise<number> {
   const { rows } = await tx.execute<{ n: number }>(sql`
     select count(*)::int as n from bill where shop_id = ${a.shopId}::uuid and branch_id = any(${uuids(a.history)})
       and cancelled_at is null and bill_date between ${p.from}::date and ${p.to}::date`);
-  return { goods: goods ?? NOTHING_SOLD, bills: rows[0]!.n, nothing: !goods && rows[0]!.n === 0 };
+  return rows[0]!.n;
+}
+
+async function soldIn(tx: Tx, a: Asked, p: Period) {
+  const goods = (await goodsProfit(tx, a.shopId, a.history, p, 'all')).get('all');
+  const bills = await billsIn(tx, a, p);
+  return { goods: goods ?? NOTHING_SOLD, bills, nothing: !goods && bills === 0 };
 }
 
 async function figures(tx: Tx, a: Asked): Promise<DashboardResponse<'figures'>> {
@@ -195,6 +201,18 @@ async function days(tx: Tx, a: Asked): Promise<DashboardResponse<'days'>> {
   return { unit, items: items.map((i) => ({ ...i, sales: signed(i.sales), before: i.before === null ? null : signed(i.before) })) };
 }
 
+// How the bills were paid, as the report "Sales by way of payment" has it: what is paid or given back later is not in it.
+async function paid(tx: Tx, a: Asked): Promise<DashboardResponse<'paid'>> {
+  const { rows } = await tx.execute<{ method: (typeof billMethod.options)[number]; amount: string }>(sql`
+    select p.method, sum(p.amount)::text as amount
+    from bill b join bill_payment p on p.shop_id = b.shop_id and p.bill_id = b.id
+    where b.shop_id = ${a.shopId}::uuid and b.branch_id = any(${uuids(a.history)})
+      and b.cancelled_at is null and b.bill_date between ${a.period.from}::date and ${a.period.to}::date
+    group by p.method`);
+  const at = (r: (typeof rows)[number]) => billMethod.options.indexOf(r.method);
+  return { bills: await billsIn(tx, a, a.period), ways: rows.sort((x, y) => at(x) - at(y)) };
+}
+
 // The profit beside a name. With no cost known there is none to show, which is not a profit of 0 or of all of it.
 const profitOf = (a: Asked, g: Goods) =>
   hasPermission(a.user, 'dashboard.profit')
@@ -325,5 +343,5 @@ async function assets(tx: Tx, a: Asked): Promise<DashboardResponse<'assets'>> {
 }
 
 export const ANSWERS: { [C in Card | 'today']: (tx: Tx, a: Asked) => Promise<DashboardResponse<C>> } = {
-  today, figures, earned, attention, days, best, categories, bills, money, udhaar, dues, attendance, consumables, assets,
+  today, figures, earned, attention, days, paid, best, categories, bills, money, udhaar, dues, attendance, consumables, assets,
 };

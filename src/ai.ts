@@ -48,7 +48,7 @@ export function toolsFor(who: Access, reports: Reports): Tool[] {
   if (cards.length > 0) {
     tools.push({
       name: 'dashboard',
-      description: 'Read one card of the dashboard. "figures": sales, bills and, with the right, profit, compared with the days before. "attention": what needs doing now. "earned": what the shop really earned in a month.',
+      description: 'Read one card of the dashboard. "figures": sales, bills and, with the right, profit, compared with the days before. "attention": what needs doing now. "earned": what the shop really earned in a month. "paid": how the bills were paid, by cash, UPI, card and udhaar.',
       input: z.strictObject({ card: z.enum(cards as [string, ...string[]]), from: day, to: day, branch }),
       label: () => 'Dashboard',
       run: ({ card, ...q }, look) => look({ url: `/dashboard/${card}?${query(q)}` }),

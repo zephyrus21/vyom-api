@@ -1,11 +1,12 @@
 // The dashboard's cards: their rights, the saved order, and what each card answers. Money is decimal strings.
 import { z } from "zod";
+import { billMethod } from "./bill-schemas.ts";
 import { billSearchResponse } from "./billing-schemas.ts";
 import type { PermissionKey } from "./permissions.ts";
 import { date } from "./product-schemas.ts";
 
-/** Every card, in the order a person first sees them. A new one goes at the end. */
-export const CARDS = ["figures", "attention", "days", "bills", "best", "earned", "categories", "money", "udhaar", "dues", "attendance", "consumables", "assets"] as const;
+/** Every card, in the order a person first sees them. In an order a person has saved, a new one goes at the end. */
+export const CARDS = ["figures", "attention", "days", "paid", "bills", "best", "earned", "categories", "money", "udhaar", "dues", "attendance", "consumables", "assets"] as const;
 export type Card = (typeof CARDS)[number];
 
 /** What a card needs, besides `dashboard.view`. Each line of "attention" has its own right. */
@@ -14,6 +15,7 @@ export const CARD_NEEDS: Record<Card, PermissionKey[]> = {
   earned: ["dashboard.profit", "salary.view", "expense.view"],
   attention: [],
   days: [],
+  paid: [],
   best: [],
   categories: [],
   bills: ["bill.history"],
@@ -98,6 +100,7 @@ export const dashboardResponses = {
     owing: z.object({ customerId: z.string(), name: z.string(), amount: z.string(), days: z.number() }).nullable().optional(),
   }),
   days: z.object({ unit: z.enum(["day", "week", "month"]), items: z.array(z.object({ from: z.string(), to: z.string(), sales: z.string(), before: z.string().nullable() })) }), // before: of the same days of the period before; null where that has none
+  paid: z.object({ bills: z.number(), ways: z.array(z.object({ method: billMethod, amount: z.string() })) }), // as on the bills, GST included; only the ways used
   best: z.object({
     items: z.array(
       z.object({
