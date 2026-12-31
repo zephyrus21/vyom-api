@@ -71,21 +71,43 @@ export function themeProblem(t: Theme): string | null {
   return HEX.test(t.primary) && HEX.test(t.background) ? null : "Enter colours as # and six hex digits, such as #7c4a1e.";
 }
 
-// Walks white -> primary -> black and takes the first step that meets the target on
+// Walks white -> primary -> black (on dark grounds the other way) and takes the first step that meets the target on
 // every ground. Each step is rounded to #rrggbb before the check, so the target holds
-// for the colour shown. Black always meets the target, so the fallback is unreachable.
-function inkFor(primary: string, grounds: string[], target: number): string {
+// for the colour shown. The far end always meets the target, so the fallback is unreachable.
+function inkFor(primary: string, grounds: string[], target: number, dark = false): string {
+  const [near, far] = dark ? [BLACK, WHITE] : [WHITE, BLACK];
   for (let i = 0; i <= 100; i++) {
-    const shade = i <= 50 ? mix(WHITE, primary, i / 50) : mix(primary, BLACK, (i - 50) / 50);
+    const shade = i <= 50 ? mix(near, primary, i / 50) : mix(primary, far, (i - 50) / 50);
     if (grounds.every((ground) => contrast(shade, ground) >= target)) return shade;
   }
-  return BLACK;
+  return far;
 }
 
 // The shop gives one colour. The greys are the same for every shop; the stored background is not used.
-export function themeTokens(t: Theme): Record<TokenName, string> {
-  const primary = t.primary.toLowerCase();
+export function themeTokens(t: Theme, dark = false): Record<TokenName, string> {
+  const given = t.primary.toLowerCase();
+  const night = "#1c1f22";
+  // In the dark, a dark main colour is lightened until its buttons stand out.
+  const primary = dark && contrast(given, night) < 3 ? inkFor(given, [night], 3, true) : given;
   const onPrimary = contrast(WHITE, primary) >= contrast(BLACK, primary) ? WHITE : BLACK;
+  if (dark) {
+    const surface = "#121416";
+    const tint = mix(night, primary, 0.14);
+    return {
+      primary,
+      "on-primary": onPrimary,
+      "primary-ink": inkFor(primary, [night, surface, tint], 4.5, true),
+      tint,
+      surface,
+      "surface-dark": "#2b2f33",
+      panel: night,
+      ink: "#eceef0",
+      "ink-muted": "#b0b7bd",
+      "ink-light": "#a8b0b6",
+      line: "#3a3f44",
+      "line-soft": "#2b2f33",
+    };
+  }
   const surface = "#f4f5f5";
   // The chosen row.
   const tint = mix(WHITE, primary, 0.1);

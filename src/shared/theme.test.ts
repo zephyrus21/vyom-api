@@ -6,9 +6,9 @@ const HEX = /^#[0-9a-f]{6}$/;
 const MAIN_COLOURS = ["#ffffff", "#000000", "#ffe680", "#808080", "#1f5f99", "#a3182b", "#00ff00"];
 
 // Text must be readable for any main colour a shop can choose.
-function expectReadable(theme: Theme): void {
+function expectReadable(theme: Theme, dark = false): void {
   expect(themeProblem(theme)).toBeNull();
-  const t = themeTokens(theme);
+  const t = themeTokens(theme, dark);
   for (const value of Object.values(t)) expect(value).toMatch(HEX);
   expect(contrast(t["on-primary"], t.primary)).toBeGreaterThanOrEqual(4.5);
   for (const ink of ["primary-ink", "ink", "ink-muted", "ink-light"] as const) {
@@ -51,6 +51,20 @@ describe("any main colour", () => {
 
   it("works out the tint as 10 % of the main colour on white", () => {
     expect(themeTokens({ primary: "#000000", background: "#ffffff" }).tint).toBe("#e6e6e6");
+  });
+});
+
+describe("in the dark", () => {
+  it.each([...MAIN_COLOURS, "#ffee00", "#2e2e2e", ...THEME_PRESETS.map((p) => p.theme.primary)])("%s is readable, and its buttons stand out from the page", (primary) => {
+    const theme = { primary, background: "#fdf6ee" };
+    expectReadable(theme, true);
+    const t = themeTokens(theme, true);
+    expect(contrast(t.primary, t.panel)).toBeGreaterThanOrEqual(3);
+    expect(contrast(t.panel, "#000000")).toBeLessThan(1.5);
+  });
+
+  it("keeps a main colour that already stands out", () => {
+    expect(themeTokens({ primary: "#ffe680", background: "#fdf6ee" }, true).primary).toBe("#ffe680");
   });
 });
 
